@@ -1,0 +1,155 @@
+# srcscope
+
+A read-only, keyboard-driven terminal explorer for large codebases. It indexes a
+workspace in the background, highlights code with Tree-sitter, and lets you move
+through definitions, references, includes, and history with Vim-style keys. When you
+want to change something, it hands the file to your own editor at the exact line.
+
+srcscope never modifies your source files and never executes anything from the
+repository you are reading.
+
+> Status: early development (milestone 1 of 5). Navigation in this build is
+> name-based ("heuristic") and every result says so. Language-server precision,
+> call graphs, UML diagrams, git blame, and AI explanations are planned for later
+> milestones.
+
+## Features in this build
+
+- **Fast startup on big trees**: the file view opens immediately while a parallel
+  walker indexes definitions into a local SQLite cache; later launches re-parse only
+  changed files.
+- **Languages**: Rust, C, C++, Assembly (GNU as / AT&T, NASM, ARM, AArch64, RISC-V,
+  including preprocessed `.S` files), Java, Go, Python, TypeScript/TSX, JavaScript,
+  and Bash. All get syntax highlighting; Rust, C, C++, Assembly, Java, and Go are
+  indexed for navigation.
+- **Navigation**: go to definition (`gd`), declaration (`gD`), alternates when a name
+  has several definitions (`gL`), references (`gr`), the include or import under the
+  cursor (`gf`), header/source toggle (`ga`), jump history (`Ctrl-o` / `Ctrl-i`), and
+  bookmarks (`m` / `'`). C calls resolve into assembly and back.
+- **Reading aids**: sticky scope headers, a definition preview that follows the cursor
+  (`Space p`), hover with doc comments (`K`), an outline, a file tree, and highlighting
+  of other uses of the word under the cursor.
+- **Search**: fuzzy file and symbol pickers, and workspace grep built on ripgrep's
+  search engine, with live filtering of results.
+- **Terminal friendly**: works over SSH and inside tmux, copy via OSC 52, `NO_COLOR`
+  support, three themes.
+- **Mouse or keyboard**: everything works from the keyboard; the mouse adds wheel
+  scrolling, click to place the cursor or open an item, Ctrl+click (or Alt+click) to go
+  to a definition, and drag to select (`y` copies).
+
+## Install
+
+Requirements: Rust 1.90 or newer and a C compiler (the Tree-sitter grammars and the
+bundled SQLite are compiled from source). Linux, macOS, and WSL are supported.
+
+```sh
+cargo install --path .
+```
+
+## Usage
+
+```sh
+srcscope                 # current workspace
+srcscope path/to/repo    # a directory
+srcscope src/main.c:120  # a file at a line (and optional :column)
+```
+
+The workspace root is the nearest directory containing `.git` (or another VCS
+marker), otherwise the nearest build file such as `Cargo.toml` or `go.mod`.
+
+Press `F1` inside the viewer for the full key list. The essentials:
+
+| Keys | Action |
+| :--- | :--- |
+| `h j k l`, `w b e`, `gg G`, `Ctrl-d Ctrl-u`, counts | Vim motions |
+| `gd` / `Enter`, `gD`, `gL` | definition, declaration, other candidates |
+| `gr` | references (in the bottom drawer; `/` filters, `!text` excludes) |
+| `gf`, `ga` | open include/import, header ↔ source |
+| `Ctrl-o`, `Ctrl-i` (`Tab`) | back, forward |
+| `K` | hover; press again to scroll it |
+| `Space f` / `Ctrl-p`, `Space s`, `Space o` | find file, symbol, symbol in file |
+| `Space /` | grep the workspace (regex, smart case) |
+| `Space e`, `Space t`, `Space p` | file tree, outline, definition preview |
+| `]q` / `[q` | next / previous result without leaving the code |
+| `Space E` | open the current position in your editor |
+| `v`, `V`, `yy` | select and copy |
+| `:q` or `ZQ` | quit |
+
+### Mouse
+
+Mouse support is on by default. Every mouse action has a keyboard equivalent.
+
+| Mouse | Action |
+| :--- | :--- |
+| Wheel | scroll the code (`Shift`+wheel scrolls sideways); move the selection in lists |
+| Click | focus a pane, place the cursor, switch tabs, open a file, symbol, or result |
+| Ctrl+click or Alt+click | go to definition (`gd`); `Ctrl-o` comes back |
+| Drag | select text (`y` copies, `Esc` clears) |
+| Click a sticky header | jump to that scope |
+
+While srcscope uses the mouse, your terminal's own click-and-drag selection needs a
+modifier, usually `Shift` (`Option` in iTerm2). Turn mouse support off with `:mouse`, or
+permanently with `mouse = false` under `[ui]`. Some terminals reserve Ctrl+click (xterm
+opens a menu; on macOS it often acts as a right click); use Alt+click or `gd` there.
+
+### How navigation decides
+
+Without a language server, srcscope matches names. Candidates are ranked by
+location (same file, the implementation of an included header, same directory),
+syntax (a call prefers functions, a type position prefers types), qualifiers
+(`Foo::new`), and visibility (`static` C functions in other files rank last). For
+`gd`, a prototype or `extern` declaration never outranks a definition; `gD` prefers
+declarations. It jumps directly only when one candidate clearly leads; otherwise it
+shows a picker. The status bar labels every such result `Heuristic`.
+
+Assembly labels are found in plain and macro-wrapped forms, including Linux
+`SYM_FUNC_START(name)`/`ENTRY(name)`, EDK2 `ASM_PFX(name):`, and Arm Trusted
+Firmware `func name`.
+
+## Configuration
+
+`$XDG_CONFIG_HOME/srcscope/config.toml` (usually `~/.config/srcscope/config.toml`):
+
+```toml
+[editor]
+command = "nvim"            # default: $VISUAL, then $EDITOR, then vi
+
+[ui]
+theme = "tokyonight"        # ansi (default), tokyonight, catppuccin-latte
+color_mode = "auto"         # auto, truecolor, 256, ansi16
+tab_width = 4
+sticky_headers = true
+relative_line_numbers = false
+mouse = true                # wheel, click, drag; false keeps the terminal's own selection
+
+[index]
+max_file_size_bytes = 2097152
+exclude = ["third_party/", "*.generated.c"]
+# Macros that define symbols, e.g. SYSCALL_DEFINE3(open, ...) defines sys_open.
+# definition_macros = [{ pattern = "SYSCALL_DEFINE*", arg = 0, template = "sys_{}", kind = "Function" }]
+
+[performance]
+index_threads = 0           # 0 = derive from CPU count
+interactive_threads = 0
+```
+
+Files listed in `.gitignore` and `.srcscopeignore` are skipped.
+
+## Data stored on your machine
+
+- Index cache: `$XDG_CACHE_HOME/srcscope/<workspace-hash>/` (safe to delete; rebuilt
+  on demand, or run with `--reindex`).
+- Session (last position, bookmarks, jump history): `$XDG_STATE_HOME/srcscope/sessions/`.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

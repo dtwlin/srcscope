@@ -1,0 +1,1212 @@
+//! Rendering: layout, code view, side panes, overlays, and the status bar.
+
+use std::time::Instant;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use regex::Regex;
+
+use crate::index::walker::Phase;
+use crate::model::{LanguageId, SymbolKind};
+use crate::nav::buffer::SourceBuffer;
+use crate::syntax::highlight::{self, HlSpan};
+use crate::text;
+use crate::tui::app::{
+    App, Focus, HitTarget, HlCache, Level, Overlay, PickerKind, PromptKind, Region, SideTab, SyntaxInfo, Tab,
+    WHICH_KEY_DELAY,
+};
+use crate::tui::keys::{BINDINGS, Category};
+use crate::tui::theme::Theme;
+
+/// Screen regions for one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Panes {
+    pub sidebar: Option<Rect>,
+    pub code: Rect,
+    pub preview: Option<Rect>,
+    pub drawer: Option<Rect>,
+    pub drawer_preview: Option<Rect>,
+    pub status: Rect,
+}
+
+pub const MIN_WIDTH: u16 = 40;
+pub const MIN_HEIGHT: u16 = 12;
+const MIN_CODE_WIDTH: u16 = 50;
+const MIN_CODE_HEIGHT: u16 = 12;
+
+/// Computes pane rectangles, protecting a minimum code viewport.
+pub fn compute_layout(area: Rect, app: &App) -> Panes {
+    let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let mut p = Panes { status, code: main, ..Default::default() };
+    if app.layout.zoom {
+        match app.focus {
+            Focus::Sidebar if app.layout.sidebar => p.sidebar = Some(main),
+            Focus::Drawer if app.layout.drawer => p.drawer = Some(main),
+            _ => p.code = main,
+        }
+        if p.sidebar.is_some() || p.drawer.is_some() {
+            p.code = Rect::default();
+        }
+        return p;
+    }
+    let mut right = main;
+    let side_w = app.layout.sidebar_width.min(main.width * 2 / 5);
+    if app.layout.sidebar && main.width >= side_w + MIN_CODE_WIDTH {
+        let [s, r] = Layout::horizontal([Constraint::Length(side_w), Constraint::Min(1)]).areas(main);
+        p.sidebar = Some(s);
+        right = r;
+    }
+    let code_min = MIN_CODE_HEIGHT.max(right.height / 2);
+    let spare = right.height.saturating_sub(code_min);
+    let mut bottom = 0;
+    if app.layout.drawer {
+        let h = app.layout.drawer_height.min(spare);
+        if h >= 5 {
+            bottom = h;
+        }
+    } else if app.layout.preview {
+        let h = 9.min(spare);
+        if h >= 4 {
+            bottom = h;
+        }
+    }
+    if bottom > 0 {
+        let [c, b] = Layout::vertical([Constraint::Min(1), Constraint::Length(bottom)]).areas(right);
+        p.code = c;
+        if app.layout.drawer {
+            if app.layout.preview && b.width >= 100 {
+                let [l, r] = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(b);
+                p.drawer = Some(l);
+                p.drawer_preview = Some(r);
+            } else {
+                p.drawer = Some(b);
+            }
+        } else {
+            p.preview = Some(b);
+        }
+    } else {
+        p.code = right;
+    }
+    p
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    // Clickable regions, in drawing order: later entries (overlays) are on top.
+    let mut hits: Vec<Region> = Vec::new();
+    f.render_widget(Block::default().style(app.theme.base), area);
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let msg = format!("Terminal too small (min {MIN_WIDTH}x{MIN_HEIGHT})");
+        f.render_widget(Paragraph::new(msg).style(app.theme.warn), area);
+        app.hits = hits;
+        return;
+    }
+    let panes = compute_layout(area, app);
+    if let Some(r) = panes.sidebar {
+        draw_sidebar(f, app, r, &mut hits);
+    }
+    if panes.code.width > 0 {
+        draw_code(f, app, panes.code, &mut hits);
+    }
+    if let Some(r) = panes.preview {
+        draw_definition_preview(f, app, r);
+        hits.push(Region::new(r, HitTarget::DefinitionPreview));
+    }
+    if let Some(r) = panes.drawer {
+        draw_drawer(f, app, r, &mut hits);
+    }
+    if let Some(r) = panes.drawer_preview {
+        // Context-sensitive: browsing results shows the selected hit; reading code shows
+        // the definition under the cursor (Space p).
+        if app.focus == Focus::Drawer {
+            draw_hit_preview(f, app, r);
+            hits.push(Region::new(r, HitTarget::HitPreview));
+        } else {
+            draw_definition_preview(f, app, r);
+            hits.push(Region::new(r, HitTarget::DefinitionPreview));
+        }
+    }
+    draw_status(f, app, panes.status);
+    draw_which_key(f, app, panes.status);
+    match &app.overlay {
+        Some(Overlay::Picker(_)) => draw_picker(f, app, area, &mut hits),
+        Some(Overlay::Hover(_)) => draw_hover(f, app, panes.code, &mut hits),
+        Some(Overlay::Help { .. }) => draw_help(f, app, area, &mut hits),
+        None => {}
+    }
+    app.hits = hits;
+}
+
+// ----- shared helpers -----------------------------------------------------------------
+
+fn pane_block<'a>(theme: &Theme, title: Vec<Span<'a>>, right: Option<Line<'a>>, focused: bool) -> Block<'a> {
+    let (border, ty) =
+        if focused { (theme.border_focus, BorderType::Thick) } else { (theme.border, BorderType::Plain) };
+    let mut b = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ty)
+        .border_style(border)
+        .style(theme.base)
+        .title(Line::from(title));
+    if let Some(r) = right {
+        b = b.title_top(r.right_aligned());
+    }
+    b
+}
+
+fn title_style(theme: &Theme, focused: bool) -> Style {
+    if focused { theme.title_focus } else { theme.title }
+}
+
+/// Regions for tab labels drawn as consecutive spans in a pane's top border, which
+/// starts one cell after the corner.
+fn push_tab_regions(hits: &mut Vec<Region>, area: Rect, labels: &[(String, HitTarget)]) {
+    let mut x = area.x + 1;
+    for (label, target) in labels {
+        let w = text::line_width(label, 4) as u16;
+        let r = Rect::new(x, area.y, w, 1).intersection(area);
+        if !r.is_empty() {
+            hits.push(Region::new(r, *target));
+        }
+        x = x.saturating_add(w);
+    }
+}
+
+fn spinner() -> char {
+    const FRAMES: [char; 4] = ['-', '\\', '|', '/'];
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    FRAMES[(ms / 120 % 4) as usize]
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let fits = text::line_width(s, 4) <= max;
+    let limit = if fits { max } else { max.saturating_sub(1) };
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = text::cells(c, w, 4);
+        if w + cw > limit {
+            break;
+        }
+        match text::special(c) {
+            Some(rep) => out.push_str(&rep),
+            None if c == '\t' => out.push(' '),
+            None => out.push(c),
+        }
+        w += cw;
+    }
+    if !fits && max > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// Renders one source line with syntax spans and overlays, clipped to the viewport.
+/// Work is proportional to the visible columns plus the overlays that intersect them.
+#[allow(clippy::too_many_arguments)]
+fn styled_line(
+    textline: &str,
+    spans: &[HlSpan],
+    theme: &Theme,
+    base: Style,
+    left: usize,
+    width: usize,
+    tab: usize,
+    overlays: &[(usize, usize, Style)],
+) -> Vec<Span<'static>> {
+    let vis = text::visible_bytes(textline, left, width, tab);
+    styled_line_vis(textline, vis, spans, theme, base, left, width, tab, overlays)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn styled_line_vis(
+    textline: &str,
+    vis: (usize, usize, usize),
+    spans: &[HlSpan],
+    theme: &Theme,
+    base: Style,
+    left: usize,
+    width: usize,
+    tab: usize,
+    overlays: &[(usize, usize, Style)],
+) -> Vec<Span<'static>> {
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_style = base;
+    let push = |s: &str, st: Style, out: &mut Vec<Span<'static>>, cur: &mut String, cur_style: &mut Style| {
+        if st != *cur_style && !cur.is_empty() {
+            out.push(Span::styled(std::mem::take(cur), *cur_style));
+        }
+        *cur_style = st;
+        cur.push_str(s);
+    };
+    let (first, last, mut col) = vis;
+    let overlays: Vec<(usize, usize, Style)> =
+        overlays.iter().copied().filter(|&(s, e, _)| s < last && e > first).collect();
+    let mut si = spans.partition_point(|sp| (sp.end as usize) <= first);
+    let mut used = 0usize;
+    for (off, c) in textline[first..].char_indices() {
+        let b = first + off;
+        if used >= width {
+            break;
+        }
+        while si < spans.len() && (spans[si].end as usize) <= b {
+            si += 1;
+        }
+        let mut st = base;
+        if let Some(sp) = spans.get(si)
+            && (sp.start as usize) <= b
+        {
+            st = st.patch(theme.syntax(sp.kind));
+        }
+        for &(s, e, o) in &overlays {
+            if s <= b && b < e {
+                st = st.patch(o);
+            }
+        }
+        let w = text::cells(c, col, tab);
+        let visible = (col + w).min(left.saturating_add(width)) - col.max(left);
+        let shown: String = if c == '\t' || col < left {
+            " ".repeat(visible)
+        } else if let Some(rep) = text::special(c) {
+            st = st.patch(theme.suspicious);
+            rep.chars().take(visible).collect()
+        } else if visible < w {
+            " ".repeat(visible)
+        } else {
+            c.to_string()
+        };
+        push(&shown, st, &mut out, &mut cur, &mut cur_style);
+        used += visible;
+        col += w;
+    }
+    if !cur.is_empty() {
+        out.push(Span::styled(cur, cur_style));
+    }
+    if used < width {
+        out.push(Span::styled(" ".repeat(width - used), base));
+    }
+    out
+}
+
+/// Highlights `[first, first+count)` of a buffer with whatever syntax data is cached.
+fn spans_for(buf: &SourceBuffer, syn: Option<&SyntaxInfo>, first: usize, count: usize) -> Vec<Vec<HlSpan>> {
+    let last = (first + count).min(buf.line_count());
+    match syn {
+        Some(s) if s.tree.is_some() => highlight::highlight_tree(buf.lang, s.tree.as_ref().unwrap(), buf, first, last),
+        Some(s) if s.asm.is_some() => {
+            let (d, states) = s.asm.as_ref().unwrap();
+            highlight::highlight_asm(buf, *d, states, first, last)
+        }
+        _ => vec![Vec::new(); last.saturating_sub(first)],
+    }
+}
+
+/// Lines of a buffer for previews, with an optional emphasized line.
+fn preview_lines(
+    app: &App,
+    buf: &SourceBuffer,
+    first: usize,
+    rows: usize,
+    width: usize,
+    mark: Option<usize>,
+) -> Vec<Line<'static>> {
+    let syn = app.syntax_for(buf).map(|a| a.as_ref());
+    let spans = spans_for(buf, syn, first, rows);
+    let digits = (first + rows).to_string().len().max(3);
+    let tab = app.tab_width();
+    (0..rows)
+        .map(|i| {
+            let l = first + i;
+            if l >= buf.line_count() {
+                return Line::from("");
+            }
+            let is_mark = mark == Some(l);
+            let base = if is_mark { app.theme.base.patch(app.theme.cursor_line) } else { app.theme.base };
+            let gutter = if is_mark { app.theme.gutter_current } else { app.theme.gutter };
+            let mut v = vec![Span::styled(format!("{:>digits$} ", l + 1), gutter)];
+            let empty = Vec::new();
+            v.extend(styled_line(
+                buf.line(l),
+                spans.get(i).unwrap_or(&empty),
+                &app.theme,
+                base,
+                0,
+                width.saturating_sub(digits + 1),
+                tab,
+                &[],
+            ));
+            Line::from(v)
+        })
+        .collect()
+}
+
+// ----- code view ----------------------------------------------------------------------
+
+fn breadcrumb(app: &App, buf: &SourceBuffer) -> String {
+    let Some(syn) = app.syntax_for(buf) else { return String::new() };
+    let line = app.code.cur.line as u32;
+    syn.extract
+        .symbols
+        .iter()
+        .filter(|s| s.kind != SymbolKind::Field && s.start_line <= line && line <= s.end_line)
+        .min_by_key(|s| s.end_line - s.start_line)
+        .map(|s| format!(" › {}", s.qualified_name))
+        .unwrap_or_default()
+}
+
+fn sticky_lines(app: &App, buf: &SourceBuffer, top: usize, max: usize) -> Vec<usize> {
+    if max == 0 || top == 0 {
+        return Vec::new();
+    }
+    let Some(syn) = app.syntax_for(buf) else { return Vec::new() };
+    if let Some(tree) = &syn.tree {
+        return highlight::sticky_headers(buf.lang, tree, buf, top, max);
+    }
+    if buf.lang == LanguageId::Assembly {
+        let t = top as u32;
+        return syn
+            .extract
+            .symbols
+            .iter()
+            .filter(|s| s.start_line < t && t <= s.end_line)
+            .min_by_key(|s| s.end_line - s.start_line)
+            .map(|s| vec![s.start_line as usize])
+            .unwrap_or_default();
+    }
+    Vec::new()
+}
+
+fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
+    hits.push(Region::new(area, HitTarget::CodeFrame));
+    let focused = app.focus == Focus::Code && app.overlay.is_none() && app.prompt.is_none();
+    let theme = app.theme.clone();
+    let Some(buf) = app.code.buf.clone() else {
+        let block = pane_block(&theme, vec![Span::styled(" srcscope ", title_style(&theme, focused))], None, focused);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        draw_welcome(f, app, inner);
+        return;
+    };
+    let rel = app.rel(&buf.path);
+    let crumb = breadcrumb(app, &buf);
+    let (back, fwd) = app.jumps.depth();
+    let mut right = vec![];
+    if back + fwd > 0 {
+        right.push(Span::styled(format!(" [←{back} | →{fwd}] "), theme.dim));
+    }
+    right.push(Span::styled(" RO ", theme.dim));
+    let title = vec![Span::styled(
+        format!(" {}{} ", text::sanitize_inline(&rel), text::sanitize_inline(&crumb)),
+        title_style(&theme, focused),
+    )];
+    let block = pane_block(&theme, title, Some(Line::from(right)), focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if buf.binary || buf.too_large {
+        let msg = if buf.binary { "binary file — not displayed" } else { "file too large to display" };
+        f.render_widget(Paragraph::new(format!("{msg} ({} bytes)", buf.stamp.size)).style(theme.dim), inner);
+        return;
+    }
+    let digits = buf.line_count().to_string().len().max(3);
+    let gutter = digits + 2;
+    let content_w = (inner.width as usize).saturating_sub(gutter);
+    let max_sticky = if !app.cfg.ui.sticky_headers || inner.height < 14 {
+        0
+    } else if inner.height <= 24 {
+        2
+    } else {
+        3
+    };
+    let height = inner.height as usize;
+    let mut sticky = sticky_lines(app, &buf, app.code.top, max_sticky);
+    app.scroll_to_cursor(height - sticky.len(), content_w);
+    let again = sticky_lines(app, &buf, app.code.top, max_sticky);
+    let len_changed = again.len() != sticky.len();
+    sticky = again;
+    if len_changed {
+        app.scroll_to_cursor(height - sticky.len(), content_w);
+    }
+    let rows = height - sticky.len();
+    let top = app.code.top;
+    let tab = app.tab_width();
+    let left = app.code.left;
+    let cur = app.code.cur;
+    for (i, &line) in sticky.iter().enumerate() {
+        hits.push(Region::new(Rect::new(inner.x, inner.y + i as u16, inner.width, 1), HitTarget::Sticky { line }));
+    }
+    if rows > 0 {
+        let text_rows = Rect::new(inner.x, inner.y + sticky.len() as u16, inner.width, rows as u16);
+        hits.push(Region::new(text_rows, HitTarget::CodeText { gutter: gutter as u16 }));
+    }
+
+    // Highlight spans for the visible window (cached per buffer revision and window).
+    let has_syntax = app.syntax_for(&buf).is_some();
+    let valid = app
+        .hl_cache
+        .as_ref()
+        .is_some_and(|c| c.rev == buf.rev && c.has_syntax == has_syntax && c.top == top && c.rows == rows);
+    if !valid {
+        let syn = app.syntax_for(&buf).cloned();
+        let lines = spans_for(&buf, syn.as_deref(), top, rows);
+        app.hl_cache = Some(HlCache { rev: buf.rev, has_syntax, top, rows, lines });
+    }
+
+    // Overlays: selection, search matches, other occurrences of the word under the cursor.
+    let visual = app.code.visual.map(|(a, lw)| if a <= cur { (a, cur, lw) } else { (cur, a, lw) });
+    let word = text::ident_at(buf.line(cur.line), cur.col, buf.lang)
+        .map(|(s, e)| buf.line(cur.line)[s..e].to_string())
+        .filter(|w| w.len() >= 2);
+    let search = app.search.as_ref().filter(|s| s.show && s.rev == buf.rev);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
+    for &h in &sticky {
+        let spans = spans_for(&buf, app.syntax_for(&buf).map(|a| a.as_ref()), h, 1);
+        let mut v = vec![Span::styled(format!("{:>digits$}  ", h + 1), theme.gutter.patch(theme.sticky))];
+        v.extend(styled_line(buf.line(h), &spans[0], &theme, theme.base.patch(theme.sticky), 0, content_w, tab, &[]));
+        lines.push(Line::from(v));
+    }
+    let hl = app.hl_cache.as_ref().map(|c| &c.lines);
+    let empty = Vec::new();
+    for i in 0..rows {
+        let l = top + i;
+        if l >= buf.line_count() {
+            lines.push(Line::from(Span::styled(format!("{:>digits$}", "~"), theme.dim)));
+            continue;
+        }
+        let textline = buf.line(l);
+        let is_cur = l == cur.line;
+        let base = if is_cur && focused { theme.base.patch(theme.cursor_line) } else { theme.base };
+        let num = if app.cfg.ui.relative_line_numbers && !is_cur { l.abs_diff(cur.line) } else { l + 1 };
+        let mark = app.marks.iter().find(|(_, m)| m.path == buf.path && m.line == l).map(|(c, _)| *c).unwrap_or(' ');
+        let gstyle = if is_cur { theme.gutter_current } else { theme.gutter };
+        let mut overlays: Vec<(usize, usize, Style)> = Vec::new();
+        // Only occurrences that can intersect the visible columns: a minified line can
+        // hold tens of thousands of them.
+        let vis @ (vis_first, vis_last, _) = buf.visible_bytes(l, left, content_w, tab);
+        if let Some(w) = &word {
+            let lo = text::clamp_to_boundary(textline, vis_first.saturating_sub(w.len()));
+            let mut hi = (vis_last + w.len()).min(textline.len());
+            while !textline.is_char_boundary(hi) {
+                hi += 1;
+            }
+            let mut from = lo;
+            while let Some(off) = textline[from..hi].find(w.as_str()) {
+                let s = from + off;
+                let e = s + w.len();
+                let ok = textline[..s].chars().next_back().is_none_or(|c| !text::is_ident_char(buf.lang, c))
+                    && textline[e..].chars().next().is_none_or(|c| !text::is_ident_char(buf.lang, c));
+                if ok {
+                    overlays.push((s, e, theme.word));
+                }
+                from = e;
+            }
+        }
+        if let Some(s) = search {
+            // Matches are sorted and non-overlapping, so their ends are sorted too.
+            let start = s.matches.partition_point(|m| (m.0, m.2) <= (l, vis_first));
+            for m in s.matches[start..].iter().take_while(|m| m.0 == l && m.1 < vis_last) {
+                overlays.push((m.1, m.2, theme.search));
+            }
+        }
+        if let Some((a, b, lw)) = visual
+            && a.line <= l
+            && l <= b.line
+        {
+            let (s, e) = if lw {
+                (0, usize::MAX)
+            } else {
+                let s = if l == a.line { text::clamp_to_boundary(textline, a.col) } else { 0 };
+                let e = if l == b.line {
+                    let bc = text::clamp_to_boundary(textline, b.col);
+                    bc + textline[bc..].chars().next().map(char::len_utf8).unwrap_or(1)
+                } else {
+                    usize::MAX
+                };
+                (s, e)
+            };
+            overlays.push((s, e, theme.selection));
+        }
+        let mut v = vec![Span::styled(format!("{num:>digits$}{mark} "), gstyle)];
+        v.extend(styled_line_vis(
+            textline,
+            vis,
+            hl.and_then(|h| h.get(i)).unwrap_or(&empty),
+            &theme,
+            base,
+            left,
+            content_w,
+            tab,
+            &overlays,
+        ));
+        lines.push(Line::from(v));
+    }
+    f.render_widget(Paragraph::new(lines).style(theme.base), inner);
+    if focused && cur.line >= top && cur.line < top + rows {
+        let x = buf.display_col(cur.line, cur.col, tab).saturating_sub(left);
+        if x < content_w {
+            let y = inner.y + (sticky.len() + cur.line - top) as u16;
+            f.set_cursor_position((inner.x + (gutter + x) as u16, y));
+        }
+    }
+}
+
+fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let mut lines = vec![
+        Line::from(Span::styled("srcscope — read-only source explorer", t.base.add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled(text::sanitize_inline(&app.root.display().to_string()), t.dim)),
+        Line::from(""),
+        Line::from(index_text(app)),
+        Line::from(""),
+    ];
+    for (k, d) in [
+        ("Space f / Ctrl-p", "find file"),
+        ("Space s", "find symbol"),
+        ("Space /", "grep the workspace"),
+        ("Space e", "file tree"),
+        ("F1", "all key bindings"),
+        (":q", "quit"),
+    ] {
+        lines.push(Line::from(vec![Span::styled(format!("{k:>18}  "), t.matched), Span::styled(d, t.base)]));
+    }
+    let h = lines.len() as u16;
+    let y = area.y + area.height.saturating_sub(h) / 3;
+    let r = Rect { y, height: h.min(area.height), ..area };
+    f.render_widget(Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center), r);
+}
+
+fn index_text(app: &App) -> String {
+    if app.index_read_only {
+        return format!("index: shared read-only · {} files", app.arena.live_files());
+    }
+    match app.index_progress() {
+        None => "index: disabled".into(),
+        Some((Phase::Starting | Phase::Loading, ..)) => format!("{} loading index", spinner()),
+        Some((Phase::Walking, seen, indexed, unchanged)) => {
+            format!("{} indexing: {seen} files seen, {indexed} parsed, {unchanged} unchanged", spinner())
+        }
+        Some((Phase::Done, ..)) => app.index_summary.clone().unwrap_or_else(|| "index ready".into()),
+        Some((Phase::ReadOnly, ..)) => format!("index: shared read-only · {} files", app.arena.live_files()),
+        Some((Phase::Failed, ..)) => "index: failed (see message)".into(),
+    }
+}
+
+// ----- side panes ---------------------------------------------------------------------
+
+fn list_window(sel: usize, len: usize, height: usize) -> usize {
+    if height == 0 || len <= height { 0 } else { sel.saturating_sub(height / 2).min(len - height) }
+}
+
+fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
+    let t = &app.theme;
+    let focused = app.focus == Focus::Sidebar && app.overlay.is_none();
+    let tab =
+        |name: &str, on: bool| Span::styled(format!(" {name} "), if on { title_style(t, focused) } else { t.dim });
+    let title = vec![
+        tab("Files", app.layout.side_tab == SideTab::Files),
+        tab("Outline", app.layout.side_tab == SideTab::Outline),
+    ];
+    hits.push(Region::new(area, HitTarget::SidebarFrame));
+    push_tab_regions(
+        hits,
+        area,
+        &[
+            (" Files ".into(), HitTarget::SidebarTab(SideTab::Files)),
+            (" Outline ".into(), HitTarget::SidebarTab(SideTab::Outline)),
+        ],
+    );
+    let hint = focused.then(|| Line::from(Span::styled(" Tab:switch q:close ", t.dim)));
+    let block = pane_block(t, title, None, focused).title_bottom(hint.unwrap_or_default());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let width = inner.width as usize;
+    let height = inner.height as usize;
+    let lines: Vec<Line> = match app.layout.side_tab {
+        SideTab::Files => {
+            let current = app.code.buf.as_ref().map(|b| b.path.clone());
+            let start = list_window(app.tree.sel, app.tree.rows.len(), height);
+            hits.push(Region::new(inner, HitTarget::SidebarList { first: start }));
+            app.tree
+                .rows
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(height)
+                .map(|(i, r)| {
+                    let label = if r.more > 0 {
+                        format!("{}… {} more", "  ".repeat(r.depth), r.more)
+                    } else {
+                        let icon = if r.dir {
+                            if app.tree.expanded.contains(&r.path) { "▾ " } else { "▸ " }
+                        } else {
+                            "  "
+                        };
+                        format!("{}{icon}{}", "  ".repeat(r.depth), r.name)
+                    };
+                    let mut st = if r.dir { t.base.add_modifier(Modifier::BOLD) } else { t.base };
+                    if current.as_ref() == Some(&r.path) {
+                        st = st.patch(t.matched);
+                    }
+                    if i == app.tree.sel {
+                        st = st.patch(t.list_selected);
+                    }
+                    Line::from(Span::styled(format!("{:<width$}", clip(&label, width)), st))
+                })
+                .collect()
+        }
+        SideTab::Outline => {
+            let outline = app.outline();
+            if outline.is_empty() {
+                vec![Line::from(Span::styled(" no symbols", t.dim))]
+            } else {
+                let start = list_window(app.outline_sel, outline.len(), height);
+                hits.push(Region::new(inner, HitTarget::SidebarList { first: start }));
+                outline
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(height)
+                    .map(|(i, (d, s))| {
+                        let label = format!("{}{} {}", "  ".repeat(*d), s.kind.icon(), s.name);
+                        let st = if i == app.outline_sel { t.list_selected } else { t.base };
+                        Line::from(Span::styled(format!("{:<width$}", clip(&label, width)), st))
+                    })
+                    .collect()
+            }
+        }
+    };
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
+    let t = &app.theme;
+    let focused = app.focus == Focus::Drawer && app.overlay.is_none() && app.prompt.is_none();
+    let active = app.drawer.active();
+    let label = |name: &str, tb: Tab| {
+        let l = app.drawer.list(tb);
+        let count = if l.busy {
+            format!(" {}", spinner())
+        } else if l.hits.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", l.view.len())
+        };
+        format!(" {name}{count} ")
+    };
+    let labels = [(label("References", Tab::References), Tab::References), (label("Grep", Tab::Grep), Tab::Grep)];
+    let title: Vec<Span> = labels
+        .iter()
+        .map(|(s, tb)| Span::styled(s.clone(), if *tb == active { title_style(t, focused) } else { t.dim }))
+        .collect();
+    hits.push(Region::new(area, HitTarget::DrawerFrame));
+    push_tab_regions(hits, area, &labels.map(|(s, tb)| (s, HitTarget::DrawerTab(tb))));
+    let hint = if app.layout.preview && area.width < 100 {
+        Line::from(Span::styled(" preview needs a wider terminal while the drawer is open ", t.warn))
+    } else if focused {
+        Line::from(Span::styled(" Enter:open /:filter [ ]:tab ]q [q:step q:close ", t.dim))
+    } else {
+        Line::default()
+    };
+    let block = pane_block(t, title, None, focused).title_bottom(hint);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let list = app.drawer.list(active);
+    let width = inner.width as usize;
+    let mut status = if list.busy {
+        format!("{} searching for '{}'…", spinner(), list.query)
+    } else if let Some(e) = &list.error {
+        format!("error: {e}")
+    } else if list.query.is_empty() {
+        match active {
+            Tab::References => "gr on an identifier lists its references".into(),
+            Tab::Grep => "Space / searches the workspace".into(),
+        }
+    } else {
+        let mut s = format!("'{}': {} result(s)", list.query, list.view.len());
+        if list.hidden > 0 {
+            s.push_str(&format!(" · {} in comments/strings hidden", list.hidden));
+        }
+        if list.truncated {
+            s.push_str(" · truncated at 2000");
+        }
+        if active == Tab::References {
+            s.push_str(" · Heuristic (text match)");
+        }
+        s
+    };
+    if !list.filter.is_empty() {
+        status.push_str(&format!(" · filter: {}", list.filter));
+    }
+    let mut lines = vec![Line::from(Span::styled(clip(&status, width), t.dim))];
+    let height = (inner.height as usize).saturating_sub(1);
+    let start = list_window(list.sel, list.view.len(), height);
+    if height > 0 {
+        let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
+        hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
+    }
+    let re = match active {
+        Tab::References => Regex::new(&format!(r"\b{}\b", regex::escape(&list.query))).ok(),
+        Tab::Grep => {
+            let smart = if list.query.chars().any(char::is_uppercase) {
+                list.query.clone()
+            } else {
+                format!("(?i){}", list.query)
+            };
+            Regex::new(&smart).ok()
+        }
+    };
+    for (row, &hi) in list.view.iter().enumerate().skip(start).take(height) {
+        let h = &list.hits[hi];
+        let loc = format!("{}:{}:{} ", h.rel_path, h.line + 1, h.col + 1);
+        let sel = row == list.sel;
+        let base = if sel { t.base.patch(t.list_selected) } else { t.base };
+        let badge = if active == Tab::References && h.in_comment_or_string.is_none() { "[?] " } else { "" };
+        let mut v =
+            vec![Span::styled(clip(&loc, width / 2), base.patch(t.dim)), Span::styled(badge, base.patch(t.heuristic))];
+        let used = loc.chars().count().min(width / 2) + badge.len();
+        let text_w = width.saturating_sub(used);
+        let body = h.text.trim_start();
+        let trim = h.text.len() - body.len();
+        let overlays: Vec<(usize, usize, Style)> = re
+            .as_ref()
+            .map(|r| r.find_iter(&h.text).map(|m| (m.start(), m.end(), t.matched)).collect())
+            .unwrap_or_default();
+        let shifted: Vec<(usize, usize, Style)> =
+            overlays.iter().filter(|o| o.0 >= trim).map(|o| (o.0 - trim, o.1 - trim, o.2)).collect();
+        v.extend(styled_line(body, &[], t, base, 0, text_w, app.tab_width(), &shifted));
+        lines.push(Line::from(v));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_hit_preview(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let hit = app.drawer.list(app.drawer.active()).selected().cloned();
+    let title = hit.as_ref().map(|h| format!(" {}:{} ", h.rel_path, h.line + 1)).unwrap_or_else(|| " preview ".into());
+    let block = pane_block(t, vec![Span::styled(text::sanitize_inline(&title), t.title)], None, false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let Some(h) = hit else { return };
+    let Some(buf) = app.buffers.peek(&app.root.join(h.rel_path.as_ref())) else {
+        f.render_widget(Paragraph::new("press Enter to open").style(t.dim), inner);
+        return;
+    };
+    let rows = inner.height as usize;
+    let first = (h.line as usize).saturating_sub(rows / 3);
+    f.render_widget(
+        Paragraph::new(preview_lines(app, &buf, first, rows, inner.width as usize, Some(h.line as usize))),
+        inner,
+    );
+}
+
+fn draw_definition_preview(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let target = app.preview.target.clone();
+    let title = match &target {
+        Some(p) => {
+            let n = if p.total > 1 { format!(" 1/{}", p.total) } else { String::new() };
+            format!(
+                " {} {} — {}:{} · {}{n} ",
+                p.cand.kind.label(),
+                p.cand.display_name(),
+                p.cand.rel_path,
+                p.cand.line + 1,
+                p.provenance.label()
+            )
+        }
+        None => " definition preview ".into(),
+    };
+    let block = pane_block(
+        t,
+        vec![Span::styled(text::sanitize_inline(&title), t.title)],
+        Some(Line::from(Span::styled(" Space p:close ", t.dim))),
+        false,
+    );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let Some(p) = target else {
+        f.render_widget(Paragraph::new("move the cursor onto an identifier").style(t.dim), inner);
+        return;
+    };
+    let Some(buf) = app.buffers.peek(&p.cand.path) else { return };
+    let first = p.cand.line.saturating_sub(1);
+    f.render_widget(
+        Paragraph::new(preview_lines(app, &buf, first, inner.height as usize, inner.width as usize, Some(p.cand.line))),
+        inner,
+    );
+}
+
+// ----- status bar, prompt, which-key ----------------------------------------------------
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let width = area.width as usize;
+    if let Some(p) = &app.prompt {
+        let prefix = match p.kind {
+            PromptKind::Command => ":",
+            PromptKind::Search(true) => "/",
+            PromptKind::Search(false) => "?",
+            PromptKind::Grep => "grep (regex)> ",
+            PromptKind::Filter => "filter (!x excludes)> ",
+        };
+        let shown = format!("{prefix}{}", text::sanitize_inline(&p.text));
+        let x = text::line_width(&shown, 4).min(width.saturating_sub(1));
+        f.render_widget(Paragraph::new(clip(&shown, width)).style(t.status), area);
+        f.set_cursor_position((area.x + x as u16, area.y));
+        return;
+    }
+    let mode = match app.code.visual {
+        Some((_, true)) => " V-LINE ",
+        Some((_, false)) => " VISUAL ",
+        None => " NORMAL ",
+    };
+    // (priority, text, style): lower priority numbers are dropped first.
+    let mut left: Vec<(u8, String, Style)> = vec![(9, mode.into(), t.status_mode)];
+    if let Some(buf) = &app.code.buf {
+        left.push((
+            8,
+            format!(
+                " {}:{}:{} ",
+                text::sanitize_inline(&app.rel(&buf.path)),
+                app.code.cur.line + 1,
+                buf.char_col_1based(app.code.cur.line, app.code.cur.col, app.tab_width())
+            ),
+            t.status,
+        ));
+        left.push((3, format!(" {} ", buf.lang.name()), t.status));
+    }
+    if !app.keys.pending.is_empty() || app.keys.count.is_some() {
+        let c = app.keys.count.map(|c| c.to_string()).unwrap_or_default();
+        left.push((7, format!(" {c}{} ", app.keys.pending.join("")), t.info));
+    }
+    if let Some(toast) = &app.toast {
+        let st = match toast.level {
+            Level::Info => t.info,
+            Level::Warn => t.warn,
+            Level::Error => t.error,
+        };
+        left.push((7, format!(" {} ", toast.text), st));
+    }
+    let mut right: Vec<(u8, String, Style)> = Vec::new();
+    if let Some((i, n)) = app.search_position() {
+        right.push((6, format!(" [{i}/{n}] "), t.info));
+    }
+    right.push((4, format!(" {} ", index_text(app)), t.dim.patch(t.status)));
+    right.push((2, " Local ".into(), t.heuristic));
+    right.push((1, " F1 help ".into(), t.dim.patch(t.status)));
+    let total = |v: &[(u8, String, Style)]| v.iter().map(|s| s.1.chars().count()).sum::<usize>();
+    while total(&left) + total(&right) > width {
+        let lowest = left.iter().chain(right.iter()).map(|s| s.0).min().unwrap_or(9);
+        if lowest >= 9 {
+            break;
+        }
+        if let Some(i) = right.iter().position(|s| s.0 == lowest) {
+            right.remove(i);
+        } else if let Some(i) = left.iter().position(|s| s.0 == lowest) {
+            left.remove(i);
+        }
+    }
+    let used = total(&left) + total(&right);
+    let mut spans: Vec<Span> = left.into_iter().map(|(_, s, st)| Span::styled(s, st)).collect();
+    spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), t.status));
+    spans.extend(right.into_iter().map(|(_, s, st)| Span::styled(s, st)));
+    f.render_widget(Paragraph::new(Line::from(spans)).style(t.status), area);
+}
+
+fn draw_which_key(f: &mut Frame, app: &App, status: Rect) {
+    if app.keys.pending.is_empty() || app.keys.since.is_none_or(|s| Instant::now().duration_since(s) < WHICH_KEY_DELAY)
+    {
+        return;
+    }
+    let items = app.keys.continuations();
+    if items.is_empty() {
+        return;
+    }
+    let t = &app.theme;
+    let cell = 30usize;
+    let cols = (status.width as usize / cell).max(1);
+    let rows = items.len().div_ceil(cols).min(8);
+    let area =
+        Rect { x: status.x, y: status.y.saturating_sub(rows as u16 + 2), width: status.width, height: rows as u16 + 2 };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(t.border_focus)
+        .style(t.popup)
+        .title(Span::styled(format!(" {} … ", app.keys.pending.join(" ")), t.title_focus));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    let mut lines = Vec::new();
+    for r in 0..rows {
+        let mut spans = Vec::new();
+        for c in 0..cols {
+            if let Some((k, d)) = items.get(c * rows + r) {
+                spans.push(Span::styled(format!("{k:>9} "), t.matched));
+                spans.push(Span::styled(format!("{:<width$}", clip(d, cell - 10), width = cell - 10), t.popup));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+// ----- overlays -------------------------------------------------------------------------
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2));
+    let h = h.min(area.height.saturating_sub(2));
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
+}
+
+fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
+    let Some(Overlay::Picker(p)) = &app.overlay else { return };
+    let t = &app.theme;
+    let box_area = centered(area, 140.min(area.width * 9 / 10), 34.min(area.height * 8 / 10));
+    f.render_widget(Clear, box_area);
+    hits.push(Region::new(box_area, HitTarget::PickerFrame));
+    let show_preview = box_area.width >= 90 && p.kind != PickerKind::Themes;
+    let (list_area, prev_area) = if show_preview {
+        let [l, r] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(box_area);
+        (l, Some(r))
+    } else {
+        (box_area, None)
+    };
+    let busy = if p.busy { format!(" {}", spinner()) } else { String::new() };
+    let block = pane_block(
+        t,
+        vec![Span::styled(format!(" {}{busy} ", text::sanitize_inline(&p.title)), t.title_focus)],
+        None,
+        true,
+    )
+    .title_bottom(Line::from(Span::styled(" Enter:open Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview ", t.dim)));
+    let inner = block.inner(list_area);
+    f.render_widget(block, list_area);
+    let [input, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    let prompt = format!("> {}", text::sanitize_inline(&p.input));
+    f.render_widget(Paragraph::new(prompt.clone()).style(t.base.add_modifier(Modifier::BOLD)), input);
+    f.set_cursor_position((input.x + text::line_width(&prompt, 4).min(input.width as usize - 1) as u16, input.y));
+    let width = list.width as usize;
+    let height = list.height as usize;
+    let start = list_window(p.sel, p.items.len(), height);
+    hits.push(Region::new(list, HitTarget::PickerList { first: start }));
+    let mut lines = Vec::new();
+    if p.items.is_empty() {
+        let msg = match p.kind {
+            PickerKind::Symbols if p.input.is_empty() => "type to search indexed symbols",
+            PickerKind::Files if p.input.is_empty() => "type to search files (recent files appear here)",
+            _ if p.busy => "searching…",
+            _ => "no matches",
+        };
+        lines.push(Line::from(Span::styled(msg, t.dim)));
+    }
+    for (i, item) in p.items.iter().enumerate().skip(start).take(height) {
+        let sel = i == p.sel;
+        let base = if sel { t.base.patch(t.list_selected) } else { t.base };
+        let label = clip(&item.label, width.saturating_sub(2));
+        let mut spans = vec![Span::styled(if sel { "▌" } else { " " }, base.patch(t.matched))];
+        let (dir_end, _) = label.rfind('/').map(|i| (i + 1, ())).unwrap_or((0, ()));
+        for (byte, ch) in label.char_indices() {
+            let mut st = if p.kind == PickerKind::Files && byte < dir_end { base.patch(t.dim) } else { base };
+            if item.matches.contains(&byte) {
+                st = st.patch(t.matched);
+            }
+            spans.push(Span::styled(ch.to_string(), st));
+        }
+        let used = label.chars().count() + 1;
+        if !item.detail.is_empty() && used + 2 < width {
+            spans.push(Span::styled(format!("  {}", clip(&item.detail, width - used - 2)), base.patch(t.dim)));
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(lines), list);
+    if let Some(r) = prev_area {
+        draw_picker_preview(f, app, r);
+        hits.push(Region::new(r, HitTarget::PickerPreview));
+    }
+}
+
+fn draw_picker_preview(f: &mut Frame, app: &App, area: Rect) {
+    let Some(Overlay::Picker(p)) = &app.overlay else { return };
+    let t = &app.theme;
+    let block = pane_block(t, vec![Span::styled(" preview ", t.title)], None, false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let Some(item) = p.items.get(p.sel) else { return };
+    let Some(path) = &item.path else { return };
+    // Uncached files are loaded here on every frame, so only small ones are previewed.
+    const PREVIEW_LOAD_LIMIT: u64 = 1 << 20;
+    let buf = match app.buffers.peek(path) {
+        Some(b) => b,
+        None => match std::fs::metadata(path) {
+            Ok(m) if m.len() > PREVIEW_LOAD_LIMIT => {
+                f.render_widget(Paragraph::new("large file: press Enter to open").style(t.dim), inner);
+                return;
+            }
+            _ => match SourceBuffer::load(path) {
+                Ok(b) => std::sync::Arc::new(b),
+                Err(e) => {
+                    f.render_widget(Paragraph::new(format!("cannot read: {e}")).style(t.error), inner);
+                    return;
+                }
+            },
+        },
+    };
+    if buf.binary {
+        f.render_widget(Paragraph::new("binary file").style(t.dim), inner);
+        return;
+    }
+    let rows = inner.height as usize;
+    let target = item.pos.map(|(l, _)| l);
+    let anchor = target.unwrap_or(0).saturating_sub(rows / 3) as isize + p.preview_scroll;
+    let first = anchor.clamp(0, buf.line_count().saturating_sub(1) as isize) as usize;
+    f.render_widget(Paragraph::new(preview_lines(app, &buf, first, rows, inner.width as usize, target)), inner);
+}
+
+fn draw_hover(f: &mut Frame, app: &App, code: Rect, hits: &mut Vec<Region>) {
+    let Some(Overlay::Hover(h)) = &app.overlay else { return };
+    let t = &app.theme;
+    let width = 90.min(code.width.saturating_sub(4)).max(20);
+    let body: Vec<(String, bool)> =
+        h.doc.iter().map(|d| (d.clone(), true)).chain(h.sig.iter().map(|s| (s.clone(), false))).collect();
+    let height = (body.len() as u16 + 2).min(16).min(code.height.saturating_sub(2)).max(3);
+    let cursor_row = code.y + 1 + app.code.cur.line.saturating_sub(app.code.top) as u16;
+    let y = if cursor_row + 1 + height <= code.y + code.height {
+        cursor_row + 1
+    } else {
+        cursor_row.saturating_sub(height).max(code.y)
+    };
+    let area = Rect { x: code.x + 2, y, width, height };
+    f.render_widget(Clear, area);
+    let hint = if h.focused { " j/k:scroll Esc:close " } else { " K:focus Esc:close " };
+    let block = pane_block(
+        t,
+        vec![Span::styled(format!(" {} ", clip(&h.title, width as usize - 4)), t.title_focus)],
+        None,
+        h.focused,
+    )
+    .style(t.popup)
+    .title_bottom(Line::from(Span::styled(hint, t.dim)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    hits.push(Region::new(area, HitTarget::Hover { max_scroll: body.len().saturating_sub(inner.height as usize) }));
+    let lines: Vec<Line> = body
+        .iter()
+        .skip(h.scroll)
+        .map(|(s, doc)| {
+            let st = if *doc {
+                t.popup.patch(t.syntax(crate::model::HighlightKind::DocComment))
+            } else {
+                t.popup.add_modifier(Modifier::BOLD)
+            };
+            Line::from(Span::styled(clip(s.trim_end(), inner.width as usize), st))
+        })
+        .collect();
+    let _ = h.lang;
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_help(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
+    let Some(Overlay::Help { scroll }) = &app.overlay else { return };
+    let t = &app.theme;
+    let r = centered(area, 100, area.height.saturating_sub(4));
+    f.render_widget(Clear, r);
+    let block = pane_block(t, vec![Span::styled(" Key bindings ", t.title_focus)], None, true)
+        .style(t.popup)
+        .title_bottom(Line::from(Span::styled(" j/k:scroll Esc:close ", t.dim)));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let mut lines: Vec<Line> = Vec::new();
+    for cat in [Category::Motion, Category::Navigate, Category::Search, Category::Panes, Category::Other] {
+        lines.push(Line::from(Span::styled(cat.title(), t.matched.add_modifier(Modifier::UNDERLINED))));
+        let mut seen: Vec<&str> = Vec::new();
+        for b in BINDINGS.iter().filter(|b| b.category == cat) {
+            if seen.contains(&b.desc) {
+                continue;
+            }
+            seen.push(b.desc);
+            let keys: Vec<String> = BINDINGS
+                .iter()
+                .filter(|o| o.desc == b.desc && o.category == cat)
+                .map(|o| o.keys.replace(' ', ""))
+                .collect();
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:<24}", keys.join(", ")), t.popup.add_modifier(Modifier::BOLD)),
+                Span::styled(b.desc, t.popup),
+            ]));
+        }
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(Span::styled("In panes", t.matched.add_modifier(Modifier::UNDERLINED))));
+    for s in [
+        "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
+        "  Drawer: j/k move · Enter open · / filter (!text excludes) · [ ] switch tab · q close",
+        "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
+        "  Mouse: wheel scrolls · click focuses, places the cursor, or opens · Ctrl+click or Alt+click = gd",
+        "         drag selects (y copies) · Shift+drag uses the terminal's own selection · :mouse toggles",
+        "  Commands: :N  :e(dit)  :reload  :reindex  :theme [name]  :mouse [on|off]  :sticky  :rnu  :noh  :q",
+    ] {
+        lines.push(Line::from(Span::styled(s, t.popup)));
+    }
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    hits.push(Region::new(r, HitTarget::Help { max_scroll }));
+    let skip = (*scroll).min(max_scroll);
+    f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::theme::{ColorMode, Theme};
+
+    #[test]
+    fn styled_line_clips_and_sanitizes() {
+        let (theme, _) = Theme::named("ansi", ColorMode::Ansi16);
+        let spans = styled_line("\tab\u{1b}c漢d", &[], &theme, Style::default(), 0, 12, 4, &[]);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "    ab^[c漢d");
+        let spans = styled_line("abcdef", &[], &theme, Style::default(), 2, 3, 4, &[]);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "cde");
+        // A wide character straddling the left edge becomes a space.
+        let spans = styled_line("漢x", &[], &theme, Style::default(), 1, 2, 4, &[]);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, " x");
+    }
+
+    #[test]
+    fn clip_respects_width() {
+        assert_eq!(clip("hello world", 5), "hell…");
+        assert_eq!(clip("hi", 5), "hi");
+        assert_eq!(clip("a\u{202e}b", 20), "a<U+202E>b");
+    }
+
+    /// The viewport far right on a long line with thousands of overlays must not cost
+    /// (columns left of the viewport) x (overlays).
+    #[test]
+    fn styled_line_far_right_with_many_overlays_is_fast() {
+        let (theme, _) = Theme::named("ansi", ColorMode::Ansi16);
+        let line = "function a(){return 1};".repeat(5_000);
+        let overlays: Vec<(usize, usize, Style)> =
+            line.match_indices("return").map(|(s, w)| (s, s + w.len(), theme.word)).collect();
+        let t = std::time::Instant::now();
+        let spans = styled_line(&line, &[], &theme, Style::default(), line.len() - 150, 150, 4, &overlays);
+        let took = t.elapsed();
+        assert_eq!(spans.iter().map(|s| s.content.chars().count()).sum::<usize>(), 150);
+        assert!(took < std::time::Duration::from_millis(100), "styled_line took {took:?}");
+        // Same text and styles as a straightforward render of the visible part.
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, &line[line.len() - 150..]);
+        assert!(spans.iter().any(|s| s.content.contains("return") && s.style == Style::default().patch(theme.word)));
+    }
+
+    #[test]
+    fn visible_bytes_maps_columns_with_tabs_and_wide_chars() {
+        assert_eq!(text::visible_bytes("abcdef", 2, 3, 4), (2, 5, 2));
+        assert_eq!(text::visible_bytes("\tab", 2, 3, 4), (0, 2, 0), "a tab straddling the left edge is visible");
+        assert_eq!(text::visible_bytes("漢字x", 1, 2, 4), (0, 6, 0));
+        assert_eq!(text::visible_bytes("ab", 5, 3, 4), (2, 2, 2), "nothing visible past the end");
+    }
+}

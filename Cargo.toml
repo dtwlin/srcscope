@@ -1,0 +1,53 @@
+[package]
+name = "srcscope"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Read-only, keyboard-driven terminal source code explorer for large multi-language codebases"
+license = "Apache-2.0"
+repository = "https://github.com/dtwlin/srcscope"
+readme = "README.md"
+keywords = ["tui", "code-navigation", "tree-sitter", "vim", "source-code"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "srcscope"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+frizbee = "0.13"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+ratatui = { version = "0.30", features = ["crossterm_0_29"] }
+rayon = "1.12"
+regex = "1.13"
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+shlex = "2.0"
+tempfile = "3"
+toml = "1.2"
+tree-sitter = "0.27"
+tree-sitter-bash = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-language = "0.1"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"

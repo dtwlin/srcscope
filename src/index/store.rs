@@ -1,0 +1,947 @@
+//! Persistent symbol index (SQLite, WAL mode).
+//!
+//! One `srcscope` process per workspace holds `index.lock` and is the only writer; other
+//! processes open the database read-only. Schema or extractor changes produce a new
+//! versioned file name instead of rewriting a database another process may have open.
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+use crate::config::cache_dir;
+use crate::model::{FileExtract, LanguageId};
+use crate::nav::buffer::DiskStamp;
+use crate::util::{create_private_dir, fnv1a64_hex};
+
+pub const SCHEMA_VERSION: u32 = 1;
+/// Bump whenever extractor or assembly-scanner output changes, forcing a re-index.
+pub const EXTRACTOR_VERSION: u32 = 1;
+
+const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY,
+    rel_path TEXT NOT NULL UNIQUE,
+    lang INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    line_count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS symbols (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    owner_type TEXT,
+    kind INTEGER NOT NULL,
+    visibility INTEGER NOT NULL DEFAULT 0,
+    is_declaration INTEGER NOT NULL DEFAULT 0,
+    line INTEGER NOT NULL,
+    col INTEGER NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    signature TEXT NOT NULL,
+    parent_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS call_edges (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    callee_name TEXT NOT NULL,
+    qualifier TEXT,
+    enclosing_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+    line INTEGER NOT NULL,
+    col INTEGER NOT NULL,
+    edge_kind INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS file_imports (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    raw_path TEXT NOT NULL,
+    imported_name TEXT,
+    line INTEGER NOT NULL,
+    system INTEGER NOT NULL DEFAULT 0
+);
+";
+
+/// Indexes required for foreign-key maintenance; cheap to keep during bulk loads
+/// because their keys arrive in increasing order.
+const FK_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
+CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_edges_file ON call_edges(file_id);
+CREATE INDEX IF NOT EXISTS idx_edges_enclosing ON call_edges(enclosing_symbol_id, edge_kind);
+CREATE INDEX IF NOT EXISTS idx_imports_file ON file_imports(file_id);
+";
+
+/// Lookup indexes with random keys; built once after a cold bulk load.
+const LOOKUP_INDEX_STMTS: [&str; 3] = [
+    "CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)",
+    "CREATE INDEX IF NOT EXISTS idx_symbols_owner ON symbols(owner_type)",
+    "CREATE INDEX IF NOT EXISTS idx_edges_callee ON call_edges(callee_name, edge_kind)",
+];
+
+/// A file row as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRow {
+    pub id: i64,
+    pub rel_path: String,
+    pub lang: LanguageId,
+    pub stamp: DiskStamp,
+}
+
+/// A symbol row as needed by the in-memory arena.
+#[derive(Clone, Debug)]
+pub struct SymbolRow {
+    pub file_id: i64,
+    pub name: String,
+    pub owner_type: Option<String>,
+    pub kind: u8,
+    pub visibility: u8,
+    pub is_declaration: bool,
+    pub line: u32,
+    pub col: u32,
+}
+
+/// One extracted file ready to be written.
+#[derive(Clone, Debug)]
+pub struct IndexedFile {
+    pub rel_path: String,
+    pub lang: LanguageId,
+    pub stamp: DiskStamp,
+    pub line_count: u32,
+    pub extract: FileExtract,
+}
+
+pub struct Store {
+    pub dir: PathBuf,
+    pub db_path: PathBuf,
+    pub read_only: bool,
+    /// True when the cache directory was unusable and the index lives in a private
+    /// temporary directory for this run only.
+    pub ephemeral: bool,
+    /// Held for the life of the process when we are the writer. Never deleted on exit:
+    /// unlinking a lock file lets a second process lock a new inode.
+    _lock: File,
+    readers: Arc<ReaderPool>,
+    /// Owns (and on drop removes) the temporary directory of an ephemeral index.
+    _temp: Option<tempfile::TempDir>,
+}
+
+impl Store {
+    /// Opens the index for `root` under the cache directory. When that is unavailable
+    /// (no `$HOME`, an unwritable or lock-less file system), the index is built in a
+    /// fresh private temporary directory with an unpredictable name and discarded on
+    /// exit. A predictable shared path is never used: another local user could plant
+    /// files or symlinks there.
+    pub fn open(root: &Path, reader_conns: usize) -> Result<Store> {
+        Self::open_or_wipe(root, reader_conns, false)
+    }
+
+    /// Like [`Store::open`], optionally wiping the primary database (while holding
+    /// `index.lock`) before schema initialization.
+    pub fn open_or_wipe(root: &Path, reader_conns: usize, wipe: bool) -> Result<Store> {
+        Self::open_with(cache_dir().as_deref(), root, reader_conns, wipe)
+    }
+
+    fn open_with(cache: Option<&Path>, root: &Path, reader_conns: usize, wipe: bool) -> Result<Store> {
+        let hash = fnv1a64_hex(root.as_os_str().as_encoded_bytes());
+        let primary = match cache {
+            Some(dir) => Self::open_in_or_wipe(&dir.join(&hash), reader_conns, wipe),
+            None => Err(anyhow::anyhow!("no cache directory ($HOME is not set)")),
+        };
+        match primary {
+            Ok(s) => Ok(s),
+            Err(primary) => {
+                let mut builder = tempfile::Builder::new();
+                builder.prefix("srcscope-index-");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    builder.permissions(std::fs::Permissions::from_mode(0o700));
+                }
+                let temp = builder.tempdir().with_context(|| format!("index unavailable ({primary:#})"))?;
+                let mut store = Self::open_in_or_wipe(temp.path(), reader_conns, false)
+                    .with_context(|| format!("index unavailable ({primary:#})"))?;
+                store.ephemeral = true;
+                store._temp = Some(temp);
+                Ok(store)
+            }
+        }
+    }
+
+    pub fn open_in(dir: &Path, reader_conns: usize) -> Result<Store> {
+        Self::open_in_or_wipe(dir, reader_conns, false)
+    }
+
+    /// Like [`Store::open_in`], optionally wiping the database while holding `index.lock`
+    /// before initializing the schema. Also self-heals a corrupted database file.
+    pub fn open_in_or_wipe(dir: &Path, reader_conns: usize, wipe: bool) -> Result<Store> {
+        create_private_dir(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+        let lock =
+            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("index.lock"))?;
+        let read_only = match lock.try_lock() {
+            Ok(()) => false,
+            Err(TryLockError::WouldBlock) => true,
+            Err(TryLockError::Error(e)) => return Err(e).context("cannot lock index"),
+        };
+        let db_path = dir.join(format!("index-v{SCHEMA_VERSION}-{EXTRACTOR_VERSION}.db"));
+        if !read_only {
+            remove_stale_versions(dir, &db_path);
+            if wipe {
+                remove_db_files(&db_path);
+            }
+            // Runs on the UI thread: only cheap schema work here. Lookup indexes missing
+            // after an interrupted first index are built later by the index thread.
+            if let Err(e) = init_schema(&db_path) {
+                if is_corrupt_sqlite_error(&e) {
+                    remove_db_files(&db_path);
+                    init_schema(&db_path)?;
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+        let readers = Arc::new(ReaderPool::new(db_path.clone(), reader_conns.max(1)));
+        Ok(Store { dir: dir.to_path_buf(), db_path, read_only, ephemeral: false, _lock: lock, readers, _temp: None })
+    }
+
+    pub fn writer(&self) -> Result<Writer> {
+        anyhow::ensure!(!self.read_only, "index is owned by another srcscope process");
+        Writer::open(&self.db_path, None)
+    }
+
+    pub fn writer_cancellable(&self, cancel: Arc<AtomicBool>) -> Result<Writer> {
+        anyhow::ensure!(!self.read_only, "index is owned by another srcscope process");
+        Writer::open(&self.db_path, Some(cancel))
+    }
+
+    /// Closes cached readers, removes a corrupted database (while still holding
+    /// `index.lock`), and initializes a fresh empty schema.
+    pub fn reset_corrupt(&self) -> Result<()> {
+        anyhow::ensure!(!self.read_only, "cannot reset a read-only index");
+        self.readers.clear();
+        remove_db_files(&self.db_path);
+        init_schema(&self.db_path)
+    }
+
+    pub fn readers(&self) -> Arc<ReaderPool> {
+        self.readers.clone()
+    }
+
+    /// All file rows (empty when the database does not exist yet).
+    pub fn load_files(&self) -> Result<Vec<FileRow>> {
+        let Some(conn) = self.readers.get()? else { return Ok(Vec::new()) };
+        let mut stmt = conn.prepare("SELECT id, rel_path, lang, mtime_ns, size FROM files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FileRow {
+                id: r.get(0)?,
+                rel_path: r.get(1)?,
+                lang: LanguageId::from_u8(r.get::<_, i64>(2)? as u8),
+                stamp: DiskStamp { mtime_ns: r.get(3)?, size: r.get::<_, i64>(4)? as u64 },
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Streams symbol rows ordered by file to `f`.
+    pub fn for_each_symbol(&self, mut f: impl FnMut(SymbolRow)) -> Result<()> {
+        let Some(conn) = self.readers.get()? else { return Ok(()) };
+        let mut stmt = conn.prepare(
+            "SELECT file_id, name, owner_type, kind, visibility, is_declaration, line, col FROM symbols ORDER BY file_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            f(SymbolRow {
+                file_id: r.get(0)?,
+                name: r.get(1)?,
+                owner_type: r.get(2)?,
+                kind: r.get::<_, i64>(3)? as u8,
+                visibility: r.get::<_, i64>(4)? as u8,
+                is_declaration: r.get::<_, i64>(5)? != 0,
+                line: r.get::<_, i64>(6)? as u32,
+                col: r.get::<_, i64>(7)? as u32,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads all file rows and streams all symbol rows in one consistent read transaction,
+    /// registering the connection's SQLite interrupt handle and progress handler for sticky
+    /// cancellation. Returns `Ok(None)` when cancelled.
+    pub fn read_all_cancellable(
+        &self,
+        cancel: &Arc<AtomicBool>,
+        interrupts: &Mutex<Vec<rusqlite::InterruptHandle>>,
+        mut on_symbol: impl FnMut(&HashMap<i64, FileRow>, SymbolRow),
+    ) -> Result<Option<HashMap<i64, FileRow>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let Some(mut conn) = self.readers.get()? else {
+            return Ok(Some(HashMap::new()));
+        };
+        {
+            let mut slot = interrupts.lock().unwrap_or_else(|e| e.into_inner());
+            slot.push(conn.get_interrupt_handle());
+            if cancel.load(Ordering::Relaxed) {
+                for h in slot.iter() {
+                    h.interrupt();
+                }
+                return Ok(None);
+            }
+        }
+        let c = cancel.clone();
+        conn.progress_handler(1024, Some(move || c.load(Ordering::Relaxed)))?;
+        install_cancellable_busy_handler(&mut conn, cancel.clone())?;
+        struct ReaderGuard<'a, 'b> {
+            conn: PooledConn<'a>,
+            in_tx: bool,
+            _phantom: std::marker::PhantomData<&'b ()>,
+        }
+        impl Drop for ReaderGuard<'_, '_> {
+            fn drop(&mut self) {
+                // Clear progress_handler and cancellable busy_handler before ROLLBACK so
+                // rollback is never interrupted and the pooled connection retains no stale closure.
+                let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+                let _ = self.conn.busy_timeout(Duration::from_secs(5));
+                if self.in_tx {
+                    let _ = self.conn.execute_batch("ROLLBACK;");
+                }
+            }
+        }
+        let mut guard = ReaderGuard { conn, in_tx: false, _phantom: std::marker::PhantomData };
+        let run = (|| -> Result<Option<HashMap<i64, FileRow>>> {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            guard.conn.execute_batch("BEGIN DEFERRED;")?;
+            guard.in_tx = true;
+            let files: HashMap<i64, FileRow> = {
+                let mut stmt = guard.conn.prepare("SELECT id, rel_path, lang, mtime_ns, size FROM files")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok(FileRow {
+                        id: r.get(0)?,
+                        rel_path: r.get(1)?,
+                        lang: LanguageId::from_u8(r.get::<_, i64>(2)? as u8),
+                        stamp: DiskStamp { mtime_ns: r.get(3)?, size: r.get::<_, i64>(4)? as u64 },
+                    })
+                })?;
+                let mut map = HashMap::new();
+                for (n, row) in rows.enumerate() {
+                    if n.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    let row = row?;
+                    map.insert(row.id, row);
+                }
+                map
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let mut stmt = guard.conn.prepare(
+                "SELECT file_id, name, owner_type, kind, visibility, is_declaration, line, col FROM symbols ORDER BY file_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut n = 0u32;
+            while let Some(r) = rows.next()? {
+                n = n.wrapping_add(1);
+                if n.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                on_symbol(
+                    &files,
+                    SymbolRow {
+                        file_id: r.get(0)?,
+                        name: r.get(1)?,
+                        owner_type: r.get(2)?,
+                        kind: r.get::<_, i64>(3)? as u8,
+                        visibility: r.get::<_, i64>(4)? as u8,
+                        is_declaration: r.get::<_, i64>(5)? != 0,
+                        line: r.get::<_, i64>(6)? as u32,
+                        col: r.get::<_, i64>(7)? as u32,
+                    },
+                );
+            }
+            Ok((!cancel.load(Ordering::Relaxed)).then_some(files))
+        })();
+        match run {
+            Ok(files) => Ok(files),
+            Err(e) if cancel.load(Ordering::Relaxed) || is_interrupted_sqlite_error(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn remove_db_files(db_path: &Path) {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(os));
+    }
+}
+
+pub fn is_corrupt_sqlite_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+            matches!(
+                e.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            )
+        })
+    })
+}
+
+pub fn is_interrupted_sqlite_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted))
+    })
+}
+
+fn interrupted_err() -> anyhow::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT), None).into()
+}
+
+fn remove_stale_versions(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let keep_name = keep.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let base = name.trim_end_matches("-wal").trim_end_matches("-shm").trim_end_matches("-journal");
+        if base.starts_with("index-v") && base.ends_with(".db") && base != keep_name {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Small blocking pool of read connections. Connections are opened read-write with
+/// `query_only` so WAL shared-memory files can be created, while writes stay impossible.
+pub struct ReaderPool {
+    path: PathBuf,
+    max: usize,
+    state: Mutex<(Vec<Connection>, usize)>,
+    available: Condvar,
+}
+
+pub struct PooledConn<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl std::ops::Deref for PooledConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("connection present until drop")
+    }
+}
+
+impl std::ops::DerefMut for PooledConn<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("connection present until drop")
+    }
+}
+
+impl Drop for PooledConn<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.0.push(c);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+impl ReaderPool {
+    fn new(path: PathBuf, max: usize) -> ReaderPool {
+        ReaderPool { path, max, state: Mutex::new((Vec::new(), 0)), available: Condvar::new() }
+    }
+
+    /// Closes all idle pooled connections (used before deleting/recreating a corrupt DB).
+    pub fn clear(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = st.0.len();
+        st.0.clear();
+        st.1 = st.1.saturating_sub(closed);
+        self.available.notify_all();
+    }
+
+    /// Borrows a connection; `None` when the database file does not exist yet.
+    pub fn get(&self) -> Result<Option<PooledConn<'_>>> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(conn) = st.0.pop() {
+                return Ok(Some(PooledConn { pool: self, conn: Some(conn) }));
+            }
+            if st.1 < self.max {
+                st.1 += 1;
+                drop(st);
+                return match open_reader(&self.path) {
+                    Ok(conn) => Ok(Some(PooledConn { pool: self, conn: Some(conn) })),
+                    Err(e) => {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.1 -= 1;
+                        self.available.notify_one();
+                        Err(e)
+                    }
+                };
+            }
+            st = self.available.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON; PRAGMA mmap_size = 268435456;")?;
+    Ok(conn)
+}
+
+fn install_cancellable_busy_handler(conn: &mut Connection, cancel: Arc<AtomicBool>) -> rusqlite::Result<()> {
+    // Sleeps in short steps (1..=20 ms) up to 5 s total, aborting promptly on `cancel`.
+    // Prevents `PRAGMA wal_checkpoint(TRUNCATE)` and lock waits from stalling shutdown/reindex.
+    const MAX_WAIT_MS: u64 = 5_000;
+    let mut waited_ms = 0u64;
+    conn.busy_handler(Some(move |retries: i32| {
+        if retries == 0 {
+            waited_ms = 0;
+        }
+        if cancel.load(Ordering::Relaxed) || waited_ms >= MAX_WAIT_MS {
+            return false;
+        }
+        let step = match retries {
+            0 => 1,
+            1 => 2,
+            2 => 5,
+            3..=5 => 10,
+            _ => 20,
+        }
+        .min(MAX_WAIT_MS - waited_ms);
+        std::thread::sleep(Duration::from_millis(step));
+        waited_ms += step;
+        !cancel.load(Ordering::Relaxed)
+    }))
+}
+
+/// Creates the tables and foreign-key indexes if needed (cheap; never builds the
+/// lookup indexes, whose cost grows with the index size).
+fn init_schema(path: &Path) -> Result<()> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.execute_batch(TABLES)?;
+    conn.execute_batch(FK_INDEXES)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO meta(key, value) VALUES ('extractor_version', ?1)",
+        params![EXTRACTOR_VERSION.to_string()],
+    )?;
+    Ok(())
+}
+
+/// The single write connection.
+pub struct Writer {
+    conn: Connection,
+    bulk: bool,
+    /// Lookup indexes are missing (the first index was interrupted); built in `finish`.
+    needs_lookup: bool,
+    next_symbol_id: i64,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+impl Writer {
+    fn open(path: &Path, cancel: Option<Arc<AtomicBool>>) -> Result<Writer> {
+        let mut conn = Connection::open(path)?;
+        if let Some(c) = &cancel {
+            install_cancellable_busy_handler(&mut conn, c.clone())?;
+            let c = c.clone();
+            conn.progress_handler(1024, Some(move || c.load(Ordering::Relaxed)))?;
+        } else {
+            conn.busy_timeout(Duration::from_secs(5))?;
+        }
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;",
+        )?;
+        conn.execute_batch(TABLES)?;
+        conn.execute_batch(FK_INDEXES)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('extractor_version', ?1)",
+            params![EXTRACTOR_VERSION.to_string()],
+        )?;
+        let empty: bool = conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM files)", [], |r| r.get(0))?;
+        let lookup_count: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_symbols_name', 'idx_symbols_owner', 'idx_edges_callee')",
+            [],
+            |r| r.get(0),
+        )?;
+        let max_id: Option<i64> = conn.query_row("SELECT max(id) FROM symbols", [], |r| r.get(0)).optional()?.flatten();
+        Ok(Writer {
+            conn,
+            bulk: empty,
+            needs_lookup: !empty && lookup_count < LOOKUP_INDEX_STMTS.len() as i64,
+            next_symbol_id: max_id.unwrap_or(0) + 1,
+            cancel,
+        })
+    }
+
+    fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(interrupted_err());
+        }
+        Ok(())
+    }
+
+    pub fn is_bulk(&self) -> bool {
+        self.bulk
+    }
+
+    pub fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.conn.get_interrupt_handle()
+    }
+
+    pub fn existing_files(&self) -> Result<HashMap<String, FileRow>> {
+        let mut stmt = self.conn.prepare("SELECT id, rel_path, lang, mtime_ns, size FROM files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FileRow {
+                id: r.get(0)?,
+                rel_path: r.get(1)?,
+                lang: LanguageId::from_u8(r.get::<_, i64>(2)? as u8),
+                stamp: DiskStamp { mtime_ns: r.get(3)?, size: r.get::<_, i64>(4)? as u64 },
+            })
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let row = row?;
+            map.insert(row.rel_path.clone(), row);
+        }
+        Ok(map)
+    }
+
+    /// Writes a batch in one transaction and returns the file id of each input file.
+    pub fn write_batch(&mut self, files: &[IndexedFile]) -> Result<Vec<i64>> {
+        self.check_cancelled()?;
+        let cancel = self.cancel.clone();
+        let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::with_capacity(files.len());
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO files(rel_path, lang, mtime_ns, size, line_count) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(rel_path) DO UPDATE SET lang = excluded.lang, mtime_ns = excluded.mtime_ns,
+                 size = excluded.size, line_count = excluded.line_count RETURNING id",
+            )?;
+            let mut del_edges = tx.prepare_cached("DELETE FROM call_edges WHERE file_id = ?1")?;
+            let mut del_imports = tx.prepare_cached("DELETE FROM file_imports WHERE file_id = ?1")?;
+            let mut del_symbols = tx.prepare_cached("DELETE FROM symbols WHERE file_id = ?1")?;
+            let mut ins_symbol = tx.prepare_cached(
+                "INSERT INTO symbols(id, file_id, name, qualified_name, owner_type, kind, visibility, is_declaration,
+                 line, col, start_line, end_line, signature, parent_symbol_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            let mut set_parent = tx.prepare_cached("UPDATE symbols SET parent_symbol_id = ?1 WHERE id = ?2")?;
+            let mut ins_edge = tx.prepare_cached(
+                "INSERT INTO call_edges(file_id, callee_name, qualifier, enclosing_symbol_id, line, col, edge_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let mut ins_import = tx.prepare_cached(
+                "INSERT INTO file_imports(file_id, raw_path, imported_name, line, system) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for f in files {
+                if cancelled() {
+                    return Err(interrupted_err());
+                }
+                let file_id: i64 = upsert.query_row(
+                    params![f.rel_path, f.lang as u8, f.stamp.mtime_ns, f.stamp.size as i64, f.line_count],
+                    |r| r.get(0),
+                )?;
+                if !self.bulk {
+                    del_edges.execute([file_id])?;
+                    del_imports.execute([file_id])?;
+                    del_symbols.execute([file_id])?;
+                }
+                let base = self.next_symbol_id;
+                let n = f.extract.symbols.len() as i64;
+                self.next_symbol_id += n;
+                let in_file = |idx: Option<u32>| idx.map(i64::from).filter(|&i| i < n).map(|i| base + i);
+                let mut late_parents = Vec::new();
+                for (i, s) in f.extract.symbols.iter().enumerate() {
+                    if i.is_multiple_of(512) && cancelled() {
+                        return Err(interrupted_err());
+                    }
+                    let id = base + i as i64;
+                    let parent = in_file(s.parent);
+                    let parent_now = parent.filter(|&p| p < id);
+                    if parent.is_some() && parent_now.is_none() {
+                        late_parents.push((parent, id));
+                    }
+                    ins_symbol.execute(params![
+                        id,
+                        file_id,
+                        s.name,
+                        s.qualified_name,
+                        s.owner_type,
+                        s.kind as u8,
+                        s.visibility as u8,
+                        s.is_declaration,
+                        s.line,
+                        s.col,
+                        s.start_line,
+                        s.end_line,
+                        s.signature,
+                        parent_now,
+                    ])?;
+                }
+                for (parent, id) in late_parents {
+                    set_parent.execute(params![parent, id])?;
+                }
+                for (i, c) in f.extract.calls.iter().enumerate() {
+                    if i.is_multiple_of(512) && cancelled() {
+                        return Err(interrupted_err());
+                    }
+                    ins_edge.execute(params![
+                        file_id,
+                        c.callee,
+                        c.qualifier,
+                        in_file(c.enclosing),
+                        c.line,
+                        c.col,
+                        c.kind as u8
+                    ])?;
+                }
+                for imp in &f.extract.imports {
+                    ins_import.execute(params![file_id, imp.raw_path, imp.imported_name, imp.line, imp.system])?;
+                }
+                ids.push(file_id);
+            }
+        }
+        if cancelled() {
+            return Err(interrupted_err());
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    pub fn delete_files(&mut self, ids: &[i64]) -> Result<()> {
+        self.check_cancelled()?;
+        let cancel = self.cancel.clone();
+        let tx = self.conn.transaction()?;
+        {
+            let mut del = tx.prepare_cached("DELETE FROM files WHERE id = ?1")?;
+            for id in ids {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(interrupted_err());
+                }
+                del.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ends a load: builds lookup indexes if they are missing and truncates the WAL.
+    pub fn finish(&mut self) -> Result<()> {
+        self.check_cancelled()?;
+        if self.bulk || self.needs_lookup {
+            for stmt in LOOKUP_INDEX_STMTS {
+                self.check_cancelled()?;
+                self.conn.execute_batch(stmt)?;
+            }
+            self.bulk = false;
+            self.needs_lookup = false;
+        }
+        self.check_cancelled()?;
+        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.check_cancelled()?;
+        Ok(())
+    }
+
+    /// Number of foreign-key violations (tests and diagnostics).
+    pub fn foreign_key_violations(&self) -> Result<usize> {
+        let mut stmt = self.conn.prepare("PRAGMA foreign_key_check")?;
+        let n = stmt.query_map([], |_| Ok(()))?.count();
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{EdgeKind, ExtractedCall, ExtractedImport, ExtractedSymbol, SymbolKind, Visibility};
+
+    fn sym(name: &str, line: u32, parent: Option<u32>) -> ExtractedSymbol {
+        ExtractedSymbol {
+            name: name.into(),
+            qualified_name: name.into(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            is_declaration: false,
+            owner_type: None,
+            line,
+            col: 0,
+            start_line: line,
+            end_line: line + 1,
+            signature: format!("fn {name}()"),
+            parent,
+        }
+    }
+
+    fn file(rel: &str, symbols: Vec<ExtractedSymbol>) -> IndexedFile {
+        IndexedFile {
+            rel_path: rel.into(),
+            lang: LanguageId::Rust,
+            stamp: DiskStamp { mtime_ns: 1, size: 2 },
+            line_count: 10,
+            extract: FileExtract {
+                calls: vec![ExtractedCall {
+                    callee: "x".into(),
+                    qualifier: None,
+                    line: 1,
+                    col: 0,
+                    kind: EdgeKind::Call,
+                    enclosing: Some(0),
+                }],
+                imports: vec![ExtractedImport { raw_path: "a::b".into(), imported_name: None, line: 0, system: false }],
+                symbols,
+            },
+        }
+    }
+
+    #[test]
+    fn writes_updates_and_deletes_with_valid_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        assert!(!store.read_only);
+        let mut w = store.writer().unwrap();
+        assert!(w.is_bulk());
+        // Child before parent (parent index 1 > child index 0) exercises the late-parent path.
+        let ids = w
+            .write_batch(&[
+                file("a.rs", vec![sym("child", 3, Some(1)), sym("parent", 1, None)]),
+                file("b.rs", vec![sym("b", 0, None)]),
+            ])
+            .unwrap();
+        w.finish().unwrap();
+        assert_eq!(w.foreign_key_violations().unwrap(), 0);
+
+        // Re-index a.rs with different content, then delete b.rs.
+        w.write_batch(&[file("a.rs", vec![sym("only", 5, None)])]).unwrap();
+        w.delete_files(&[ids[1]]).unwrap();
+        assert_eq!(w.foreign_key_violations().unwrap(), 0);
+
+        let files = store.load_files().unwrap();
+        assert_eq!(files.len(), 1);
+        let mut names = Vec::new();
+        store.for_each_symbol(|s| names.push(s.name)).unwrap();
+        assert_eq!(names, vec!["only"]);
+    }
+
+    #[test]
+    fn second_process_is_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open_in(dir.path(), 1).unwrap();
+        let second = Store::open_in(dir.path(), 1).unwrap();
+        assert!(!first.read_only);
+        assert!(second.read_only);
+        assert!(second.writer().is_err());
+        assert!(second.load_files().unwrap().is_empty());
+    }
+
+    /// `Store::open` runs on the UI thread. After a first index that never reached
+    /// `finish` (the user quit early), it must not build the lookup indexes there; the
+    /// index thread's next `finish` does.
+    #[test]
+    fn open_defers_lookup_indexes_after_an_interrupted_first_index() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = Store::open_in(dir.path(), 1).unwrap();
+            let mut w = store.writer().unwrap();
+            assert!(w.is_bulk());
+            w.write_batch(&[file("a.rs", vec![sym("f", 1, None)])]).unwrap();
+            // No finish(): the process exited during the first index.
+        }
+        let count = |path: &Path| -> i64 {
+            Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'index'
+                     AND name IN ('idx_symbols_name', 'idx_symbols_owner', 'idx_edges_callee')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let store = Store::open_in(dir.path(), 1).unwrap();
+        assert_eq!(count(&store.db_path), 0, "Store::open_in built lookup indexes synchronously");
+        let mut w = store.writer().unwrap();
+        assert!(!w.is_bulk());
+        assert_eq!(count(&store.db_path), 0, "opening the writer does not build them either");
+        w.finish().unwrap();
+        assert_eq!(count(&store.db_path), 3, "finish builds the missing lookup indexes");
+    }
+
+    #[test]
+    fn unusable_cache_falls_back_to_a_private_temporary_index() {
+        let scratch = tempfile::tempdir().unwrap();
+        let not_a_dir = scratch.path().join("cache-is-a-file");
+        std::fs::write(&not_a_dir, "x").unwrap();
+        for cache in [None, Some(not_a_dir.as_path())] {
+            let store = Store::open_with(cache, Path::new("/some/repo"), 1, false).unwrap();
+            assert!(store.ephemeral && !store.read_only);
+            let dir = store.dir.clone();
+            assert!(dir.file_name().unwrap().to_string_lossy().starts_with("srcscope-index-"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode & 0o077, 0, "temporary index dir is accessible to others: {mode:o}");
+            }
+            store.writer().unwrap().write_batch(&[file("a.rs", vec![sym("f", 1, None)])]).unwrap();
+            drop(store);
+            assert!(!dir.exists(), "the temporary index is removed on exit");
+        }
+    }
+
+    #[test]
+    fn stale_versions_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index-v0-9.db"), "old").unwrap();
+        std::fs::write(dir.path().join("index-v0-9.db-wal"), "old").unwrap();
+        let store = Store::open_in(dir.path(), 1).unwrap();
+        assert!(!dir.path().join("index-v0-9.db").exists());
+        assert!(!dir.path().join("index-v0-9.db-wal").exists());
+        assert!(store.db_path.exists());
+    }
+
+    #[test]
+    fn corrupt_primary_db_self_heals_and_wipes_cleanly() {
+        let cache = tempfile::tempdir().unwrap();
+        let repo = Path::new("/some/repo");
+        let hash = fnv1a64_hex(repo.as_os_str().as_encoded_bytes());
+        let idx_dir = cache.path().join(&hash);
+        std::fs::create_dir_all(&idx_dir).unwrap();
+        let db = idx_dir.join(format!("index-v{SCHEMA_VERSION}-{EXTRACTOR_VERSION}.db"));
+        std::fs::write(&db, b"not a valid sqlite database").unwrap();
+
+        // Both normal open and wipe open recover on the primary cache (not ephemeral /tmp).
+        let store = Store::open_with(Some(cache.path()), repo, 1, true).unwrap();
+        assert!(!store.ephemeral && !store.read_only);
+        store.writer().unwrap().write_batch(&[file("a.rs", vec![sym("f", 1, None)])]).unwrap();
+        drop(store);
+
+        std::fs::write(&db, b"corrupted again").unwrap();
+        let store = Store::open_with(Some(cache.path()), repo, 1, false).unwrap();
+        assert!(!store.ephemeral && !store.read_only);
+        assert!(store.load_files().unwrap().is_empty());
+    }
+}
