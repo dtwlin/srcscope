@@ -14,10 +14,14 @@ srcscope is designed for reading code you may not trust.
   characters in source files, file names, and search results are shown as visible
   placeholders such as `^[` or `<U+202E>`, never sent raw.
 - **Editor launch never uses a shell.** The editor command is split into words, and the
-  file path is passed after `--`, so file names such as `-c!cmd` are not interpreted as
-  options.
-- **Clipboard.** Copying uses a local clipboard tool or the OSC 52 terminal sequence;
-  payloads larger than 64 KiB are truncated.
+  file path is absolute and, for editors that accept it, passed after `--`, so file names
+  such as `-c!cmd` are not interpreted as options.
+- **Clipboard.** Copying pipes the text to a local clipboard tool (`pbcopy`, `wl-copy`, or
+  `xclip`) or, on remote sessions and when no tool works, sends it to the terminal with the
+  OSC 52 sequence, truncated to 64 KiB.
+- **Diagnostic log.** Off unless requested (`--log-file` or `SRCSCOPE_LOG`). The file is
+  created readable by its owner only, rotated at 8 MiB, and control characters in
+  messages are made visible.
 
 Planned features that change this model (language servers, AI explanations, diagram
 export) will be opt-in and documented here before they ship.

@@ -8,6 +8,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
+use super::picker::scroll_preview;
 use super::{App, Focus, Level, Overlay, PromptKind, SideTab, Tab};
 use crate::tui::view::{self, Cursor};
 
@@ -398,9 +399,12 @@ impl App {
             MouseEventKind::ScrollUp => -WHEEL_LINES,
             _ => 0,
         };
+        let preview_range = self.picker_preview_range();
         let Some(Overlay::Picker(p)) = &mut self.overlay else { return };
         match (ev.kind, inside) {
-            (_, Some(r)) if wheel != 0 && r.target == HitTarget::PickerPreview => p.preview_scroll += wheel,
+            (_, Some(r)) if wheel != 0 && r.target == HitTarget::PickerPreview => {
+                p.preview_scroll = scroll_preview(p.preview_scroll, wheel, preview_range);
+            }
             (_, Some(_)) if wheel != 0 => {
                 p.sel = step(p.sel, wheel, p.items.len());
                 p.preview_scroll = 0;

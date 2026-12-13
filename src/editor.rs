@@ -49,7 +49,8 @@ pub fn build(
     }
     let program = words.remove(0);
     let mut args = words;
-    let abs: PathBuf = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let abs: PathBuf =
+        path.canonicalize().unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     let p = abs.to_string_lossy().into_owned();
     let base = Path::new(&program).file_name().and_then(|n| n.to_str()).unwrap_or(&program).to_string();
     let has_wait = args.iter().any(|a| a == "--wait" || a == "-w");
@@ -125,6 +126,12 @@ mod tests {
             let dashdash = cmd.args.iter().position(|a| a == "--").unwrap();
             assert!(cmd.args[dashdash + 1].ends_with(name));
             assert_eq!(cmd.args.len(), dashdash + 2);
+            // Editors that take `path:line:col` without `--` get an absolute path, which
+            // cannot start with `-` or `+`, even for a file that does not exist.
+            for editor in ["subl", "zed", "code"] {
+                let last = build(editor, p, 1, 1, false).unwrap().args.pop().unwrap();
+                assert!(last.starts_with('/'), "{editor}: {last}");
+            }
         }
     }
 }

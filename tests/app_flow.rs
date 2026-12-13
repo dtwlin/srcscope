@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 
-use common::{fixture, write};
+use common::{fixture, index_done, write};
 use srcscope::tui::app::{Focus, Overlay};
 
 #[test]
@@ -248,10 +248,7 @@ fn reindex_full_after_deletion_leaves_no_stale_or_duplicate_symbols() {
     write(&f.root, "src/extra.c", "int extra_unique_fn(void) { return 7; }\n");
     f.keys(":reindex!");
     f.key(KeyCode::Enter);
-    assert!(f.pump(
-        |a| matches!(a.index_progress(), Some((srcscope::index::walker::Phase::Done, ..))) && a.index_summary.is_some(),
-        20
-    ));
+    assert!(f.pump(index_done, 20));
     assert_eq!(f.app.arena.lookup("extra_unique_fn").len(), 1);
 
     // Delete the highest-id file (`extra.c`) and a middle file (`util.c`), then `:reindex!`.
@@ -259,14 +256,7 @@ fn reindex_full_after_deletion_leaves_no_stale_or_duplicate_symbols() {
     std::fs::remove_file(f.root.join("src/util.c")).unwrap();
     f.keys(":reindex!");
     f.key(KeyCode::Enter);
-    assert!(
-        f.pump(
-            |a| matches!(a.index_progress(), Some((srcscope::index::walker::Phase::Done, ..)))
-                && a.index_summary.is_some(),
-            20
-        ),
-        "full reindex did not complete"
-    );
+    assert!(f.pump(index_done, 20), "full reindex did not complete");
     assert!(f.app.arena.lookup("extra_unique_fn").is_empty(), "deleted file symbol survived :reindex!");
     assert_eq!(f.app.arena.lookup("helper").len(), 1, "only util.h declaration should remain");
     assert_eq!(f.app.arena.lookup("main").len(), 1, "live symbol must not be duplicated");
@@ -298,10 +288,9 @@ fn opening_a_deeply_nested_file_does_not_freeze_the_ui() {
     let mut f = fixture("src/main.c");
     write(&f.root, ".gitignore", "ignored_dir/\n*.ign\n");
     write(&f.root, "ignored_dir/secret.c", "int x;\n");
-    let mut rel = String::new();
-    for i in 0..220 {
-        rel.push_str(&format!("d{i}/"));
-    }
+    // Deep nesting with short names: macOS limits paths to 1,024 bytes (PATH_MAX), and the
+    // canonical temp root on CI runners is already about 70 bytes long.
+    let rel = "d/".repeat(220);
     write(&f.root, &format!("{rel}leaf.c"), "int deep_leaf(void) { return 1; }\n");
     write(&f.root, &format!("{rel}skip.ign"), "ignored\n");
     f.app.layout.sidebar = true;
@@ -477,11 +466,18 @@ fn reindex_during_active_index_does_not_demote_sole_process_to_read_only() {
         app.toast.as_ref().map(|t| &t.text)
     );
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !matches!(app.index_progress(), Some((Phase::Done, ..))) && Instant::now() < deadline {
+    while !index_done(&app) && Instant::now() < deadline {
         if let Ok(ev) = rx.recv_timeout(Duration::from_millis(10)) {
             app.handle_event(ev);
         }
     }
+    // The store is reopened asynchronously, so check the outcome after the restart, too.
+    assert!(index_done(&app), "the re-index did not finish");
+    assert!(
+        !app.index_read_only,
+        ":reindex! demoted the sole srcscope instance to read-only (toast={:?})",
+        app.toast.as_ref().map(|t| &t.text)
+    );
     assert_eq!(app.arena.lookup("alpha").len(), 1);
     assert!(app.arena.lookup("sym_0_0").is_empty(), "wiped symbols must not survive :reindex!");
 }
@@ -489,7 +485,6 @@ fn reindex_during_active_index_does_not_demote_sole_process_to_read_only() {
 #[test]
 fn reindex_recovers_from_corrupted_sqlite_index_db() {
     use srcscope::config::Config;
-    use srcscope::index::walker::Phase;
     use srcscope::tui::app::{App, AppOptions};
     use srcscope::workspace::resolve_target;
     use std::sync::mpsc;
@@ -525,7 +520,52 @@ fn reindex_recovers_from_corrupted_sqlite_index_db() {
         app.toast.as_ref().map(|t| &t.text)
     );
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !matches!(app.index_progress(), Some((Phase::Done, ..))) && Instant::now() < deadline {
+    while !index_done(&app) && Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(10)) {
+            app.handle_event(ev);
+        }
+    }
+    assert_eq!(app.arena.lookup("alpha").len(), 1);
+}
+
+/// The index service sets its progress flag to Done before the app has handled the queued
+/// batches. Waiting must use `index_done`, which also requires the final `Done` event.
+#[test]
+fn index_done_waits_for_queued_batches_not_just_the_progress_flag() {
+    use srcscope::config::Config;
+    use srcscope::index::walker::Phase;
+    use srcscope::tui::app::{App, AppOptions};
+    use srcscope::workspace::resolve_target;
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    write(&root, "a.c", "int alpha(void) { return 1; }\n");
+    let target = resolve_target(Some(root.join("a.c").to_str().unwrap()), &root).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(
+        AppOptions {
+            target,
+            cfg: Config::default(),
+            config_error: None,
+            editor: Some("true".into()),
+            theme: Some("ansi".into()),
+            reindex: false,
+            width: 120,
+            data_dir: Some(data.path().to_path_buf()),
+        },
+        tx,
+    );
+    // The test thread falls behind: the walker finishes before any event is handled.
+    let t = Instant::now();
+    while !matches!(app.index_progress(), Some((Phase::Done, ..))) && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(matches!(app.index_progress(), Some((Phase::Done, ..))), "the walker did not finish");
+    assert!(!index_done(&app), "no event handled yet, so indexing is not done for the app");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !index_done(&app) && Instant::now() < deadline {
         if let Ok(ev) = rx.recv_timeout(Duration::from_millis(10)) {
             app.handle_event(ev);
         }
@@ -567,4 +607,129 @@ fn backward_search_question_and_hash_search_backward() {
     f.ctrl('c');
     assert!(f.app.overlay.is_none());
     assert_eq!(f.app.theme.name, before, "Ctrl-c in theme picker must restore original theme");
+}
+
+/// Path of the picker's selected item.
+fn picker_selection(app: &srcscope::tui::app::App) -> Option<std::path::PathBuf> {
+    match &app.overlay {
+        Some(Overlay::Picker(p)) => p.items.get(p.sel).and_then(|i| i.path.clone()),
+        _ => None,
+    }
+}
+
+fn preview_of(app: &srcscope::tui::app::App, path: &std::path::Path) -> Option<&'static str> {
+    use srcscope::tui::app::PreviewFile;
+    let pv = app.picker_preview.as_ref().filter(|pv| pv.path == path)?;
+    Some(match pv.file {
+        PreviewFile::Loading => "loading",
+        PreviewFile::Ready(_) => "ready",
+        PreviewFile::TooLarge => "too large",
+        PreviewFile::Failed(_) => "failed",
+    })
+}
+
+#[test]
+fn picker_preview_loads_off_the_render_path_and_follows_the_selection() {
+    use srcscope::tui::app::{AppEvent, PreviewFile};
+    let mut f = fixture("src/main.c");
+    f.key(KeyCode::Char(' '));
+    f.key(KeyCode::Char('f'));
+    f.keys("util");
+    // `pump` stops right after the results arrive, before the preview load reports back.
+    assert!(f.pump(|a| matches!(&a.overlay, Some(Overlay::Picker(p)) if !p.busy && p.items.len() >= 2), 10));
+    let first = picker_selection(&f.app).unwrap();
+    assert!(f.app.buffers.peek(&first).is_none(), "the previewed file is not in the buffer cache");
+    assert_eq!(preview_of(&f.app, &first), Some("loading"));
+    let screen = f.render(160, 48);
+    assert!(screen.contains("loading…"), "{screen}");
+    assert!(f.app.buffers.peek(&first).is_none(), "drawing must not load files");
+    assert!(f.pump(|a| preview_of(a, &first) == Some("ready"), 10));
+    let text = |p: &std::path::Path| if p.ends_with("util.c") { "return x * 2;" } else { "int helper(int x);" };
+    let screen = f.render(160, 48);
+    assert!(screen.contains(text(&first)), "{screen}");
+
+    // Moving the selection previews the other file; a late result for the first is ignored.
+    f.key(KeyCode::Down);
+    let second = picker_selection(&f.app).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(preview_of(&f.app, &second), Some("loading"));
+    f.app.handle_event(AppEvent::PreviewLoaded { path: first.clone(), file: PreviewFile::Failed("stale".into()) });
+    assert_eq!(preview_of(&f.app, &second), Some("loading"), "a stale result must not replace the preview");
+    assert!(f.pump(|a| preview_of(a, &second) == Some("ready"), 10));
+    let screen = f.render(160, 48);
+    assert!(screen.contains(text(&second)), "{screen}");
+    f.key(KeyCode::Esc);
+    assert!(f.app.picker_preview.is_none(), "closing the picker drops the preview");
+}
+
+#[test]
+fn picker_preview_reports_large_and_unreadable_files() {
+    let mut f = fixture("src/main.c");
+    write(&f.root, "gen/huge.txt", &"x".repeat((1 << 20) + 1));
+    write(&f.root, "gen/gone.txt", "soon deleted\n");
+    f.keys(":reindex");
+    f.key(KeyCode::Enter);
+    assert!(f.pump(|a| !a.index_restarting() && index_done(a), 30), "re-index did not finish");
+    let open_on = |f: &mut common::Fixture, query: &str| {
+        f.key(KeyCode::Char(' '));
+        f.key(KeyCode::Char('f'));
+        f.keys(query);
+        assert!(f.pump(|a| picker_selection(a).is_some_and(|p| p.ends_with(query)), 10), "{query} not listed");
+    };
+
+    open_on(&mut f, "huge.txt");
+    let huge = picker_selection(&f.app).unwrap();
+    assert!(f.pump(|a| preview_of(a, &huge) == Some("too large"), 10));
+    let screen = f.render(160, 48);
+    assert!(screen.contains("large file: press Enter to open"), "{screen}");
+    f.key(KeyCode::Esc);
+
+    std::fs::remove_file(f.root.join("gen/gone.txt")).unwrap();
+    open_on(&mut f, "gone.txt");
+    let gone = picker_selection(&f.app).unwrap();
+    assert!(f.pump(|a| preview_of(a, &gone) == Some("failed"), 10));
+    let screen = f.render(160, 48);
+    assert!(screen.contains("cannot read:"), "{screen}");
+}
+
+/// The preview pane's debounced load (`tick`) can evict the picker's file from the buffer
+/// cache; the picker preview must then load it itself instead of showing "loading…" forever.
+#[test]
+fn picker_preview_resyncs_after_a_debounced_preview_load() {
+    let mut f = fixture("src/main.c");
+    f.key(KeyCode::Char(' '));
+    f.key(KeyCode::Char('f'));
+    f.keys("main.c");
+    assert!(f.pump(|a| picker_selection(a).is_some_and(|p| p.ends_with("src/main.c")), 10));
+    let main = picker_selection(&f.app).unwrap();
+    assert!(f.app.buffers.peek(&main).is_some(), "the open file is cached, so no preview load starts");
+    assert_eq!(preview_of(&f.app, &main), None);
+    // Simulate the eviction, then let the debounce timer fire.
+    f.app.buffers.remove(&main);
+    f.app.preview.due = Some(Instant::now());
+    f.app.tick();
+    assert_eq!(preview_of(&f.app, &main), Some("loading"), "tick must re-sync the picker preview");
+    assert!(f.pump(|a| preview_of(a, &main) == Some("ready"), 10));
+}
+
+#[test]
+fn reindex_runs_off_the_ui_thread_and_queues_repeats() {
+    let mut f = fixture("src/main.c");
+    f.keys(":reindex");
+    f.key(KeyCode::Enter);
+    assert!(f.app.index_restarting(), "the old index service must be stopped off the UI thread");
+    assert!(f.render(200, 30).contains("restarting index"));
+    // Requests made meanwhile merge into one queued restart; a wipe requested by any of them
+    // (`:reindex!`) survives a later plain `:reindex`.
+    f.keys(":reindex!");
+    f.key(KeyCode::Enter);
+    assert_eq!(f.app.toast.as_ref().map(|t| t.text.as_str()), Some("re-index queued"));
+    f.keys(":reindex");
+    f.key(KeyCode::Enter);
+    assert!(f.pump(|a| !a.index_restarting() && index_done(a), 30), "queued re-index did not complete");
+    // Only a wipe re-parses files that did not change.
+    let summary = f.app.index_summary.clone().unwrap_or_default();
+    assert!(summary.contains(" 0 unchanged"), "the queued restart must wipe the index: {summary}");
+    assert_eq!(f.app.arena.lookup("helper").len(), 2, "prototype and definition after the wipe");
+    assert!(!f.app.index_read_only);
 }

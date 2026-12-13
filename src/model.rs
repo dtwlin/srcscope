@@ -220,6 +220,20 @@ pub enum EdgeKind {
     TypeRef = 3,
 }
 
+impl EdgeKind {
+    /// Every kind (the values stored in the index).
+    pub const ALL: [EdgeKind; 3] = [EdgeKind::Call, EdgeKind::Branch, EdgeKind::TypeRef];
+
+    pub fn from_u8(v: u8) -> Option<EdgeKind> {
+        match v {
+            1 => Some(EdgeKind::Call),
+            2 => Some(EdgeKind::Branch),
+            3 => Some(EdgeKind::TypeRef),
+            _ => None,
+        }
+    }
+}
+
 /// A definition or declaration found in one file.
 ///
 /// Coordinates are 0-based; columns are UTF-8 byte offsets within the line.
@@ -396,6 +410,21 @@ mod tests {
         }
         assert!(SymbolKind::from_u8(0).is_none());
         assert!(SymbolKind::from_u8(17).is_none());
+    }
+
+    #[test]
+    fn edge_kind_roundtrip() {
+        // A new variant breaks this match; add it to `EdgeKind::ALL` as well.
+        let _ = |k: EdgeKind| match k {
+            EdgeKind::Call | EdgeKind::Branch | EdgeKind::TypeRef => (),
+        };
+        for k in EdgeKind::ALL {
+            assert_eq!(EdgeKind::from_u8(k as u8), Some(k));
+        }
+        assert!(EdgeKind::from_u8(0).is_none());
+        for v in EdgeKind::TypeRef as u8 + 1..=u8::MAX {
+            assert!(EdgeKind::from_u8(v).is_none(), "{v}");
+        }
     }
 
     #[test]

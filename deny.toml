@@ -25,6 +25,8 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+# The allow list is a policy, not an inventory: entries no dependency uses yet are fine.
+unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "allow"

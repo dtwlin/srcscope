@@ -4,14 +4,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ignore::{WalkBuilder, WalkState};
 
 use crate::index::arena::{Arena, ArenaSym, FileUpdate};
-use crate::index::store::{FileRow, IndexedFile, Store, Writer};
+use crate::index::store::{FileRow, IndexReader, IndexedFile, Store, Writer};
 use crate::model::{FileExtract, LanguageId, MacroRule, SymbolKind, Visibility};
 use crate::nav::buffer::DiskStamp;
 use crate::syntax::{self, languages};
@@ -24,8 +24,68 @@ const BATCH_FILES: usize = 1000;
 const BATCH_ROWS: usize = 200_000;
 /// Extracted files that may wait for the writer; walker threads block beyond this.
 const IN_FLIGHT_FILES: usize = 2048;
+/// Extracted rows that may wait for the writer (memory bound for dense files); walker
+/// threads block beyond this. Larger than `BATCH_ROWS` plus the largest possible file, so
+/// the writer can always reach its next flush.
+const IN_FLIGHT_ROWS: usize = 2 * BATCH_ROWS;
 /// Maximum delay before a partial batch is written, so results appear quickly.
 const BATCH_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Counts work admitted into the walker-to-writer pipeline and blocks producers while it
+/// exceeds a capacity. An item larger than the capacity is admitted when the pipeline is
+/// empty, so progress never stalls.
+struct WeightGate {
+    used: Mutex<usize>,
+    freed: Condvar,
+    capacity: usize,
+}
+
+impl WeightGate {
+    fn new(capacity: usize) -> WeightGate {
+        WeightGate { used: Mutex::new(0), freed: Condvar::new(), capacity }
+    }
+
+    /// Waits until `weight` fits. Returns `false` (admitting nothing) if `stopped()`
+    /// becomes true while waiting.
+    fn acquire(&self, weight: usize, stopped: impl Fn() -> bool) -> bool {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used > 0 && used.saturating_add(weight) > self.capacity {
+            if stopped() {
+                return false;
+            }
+            used = self.freed.wait_timeout(used, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *used = used.saturating_add(weight);
+        true
+    }
+
+    fn release(&self, weight: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(weight);
+        self.freed.notify_all();
+    }
+}
+
+/// Pipeline weight of an extracted file: its rows plus one for the file itself.
+fn weight(f: &IndexedFile) -> usize {
+    1 + f.extract.symbols.len() + f.extract.calls.len() + f.extract.imports.len()
+}
+
+/// Back-pressure and batching of the walker-to-writer pipeline in `full_walk`. Production
+/// uses `Pipeline::default()`; tests pass a tiny gate and a short interval to exercise
+/// back-pressure on a few small files.
+struct Pipeline {
+    /// Bounds the rows waiting for the writer (`IN_FLIGHT_ROWS`).
+    gate: Arc<WeightGate>,
+    /// Maximum delay before a partial batch is written (`BATCH_INTERVAL`).
+    batch_interval: Duration,
+}
+
+impl Default for Pipeline {
+    fn default() -> Pipeline {
+        Pipeline { gate: Arc::new(WeightGate::new(IN_FLIGHT_ROWS)), batch_interval: BATCH_INTERVAL }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct IndexSettings {
@@ -102,6 +162,7 @@ pub struct IndexService {
     interrupts: Arc<Mutex<Vec<rusqlite::InterruptHandle>>>,
     pub progress: Arc<Progress>,
     pub read_only: bool,
+    reader: IndexReader,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -112,12 +173,18 @@ impl IndexService {
         let cancel = Arc::new(AtomicBool::new(false));
         let interrupts = Arc::new(Mutex::new(Vec::new()));
         let read_only = store.read_only;
+        let reader = store.reader();
         let (p, c, ir) = (progress.clone(), cancel.clone(), interrupts.clone());
         let handle = std::thread::Builder::new()
             .name("srcscope-index".into())
             .spawn(move || run(settings, store, notify, rx, p, c, ir))
             .expect("spawn index thread");
-        IndexService { cmd: tx, cancel, interrupts, progress, read_only, handle: Some(handle) }
+        IndexService { cmd: tx, cancel, interrupts, progress, read_only, reader, handle: Some(handle) }
+    }
+
+    /// Read-only queries (call sites, imports) against this service's index.
+    pub fn reader(&self) -> IndexReader {
+        self.reader.clone()
     }
 
     /// Re-indexes specific files (after an external edit).
@@ -262,10 +329,7 @@ fn git_exclude_safe(dir: &Path) -> bool {
         return false;
     }
     let dir_gd = dir.join(raw);
-    if dir_gd != cwd_gd && !validate_gitdir_candidate(&dir_gd) {
-        return false;
-    }
-    true
+    dir_gd == cwd_gd || validate_gitdir_candidate(&dir_gd)
 }
 
 /// True when the ignore and git-exclude files in `dir` are safe to read. The walker reads
@@ -284,10 +348,23 @@ pub fn walk_builder(root: &Path, excludes: &[String], threads: usize) -> WalkBui
         b.git_ignore(true).git_exclude(true).add_custom_ignore_filename(".srcscopeignore");
     } else {
         // Unsafe ignore or git-exclude files at the root or above it: read no repo ignore files.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!(
+                "ignore files at or above {} are not regular files of reasonable size; .gitignore rules are not applied",
+                root.display()
+            );
+        });
         b.git_ignore(false).git_exclude(false).ignore(false).parents(false);
     }
     // Never descend into a directory whose ignore or git-exclude files are unsafe to read.
-    b.filter_entry(|e| !e.file_type().is_some_and(|t| t.is_dir()) || ignore_files_safe(e.path()));
+    b.filter_entry(|e| {
+        let safe = !e.file_type().is_some_and(|t| t.is_dir()) || ignore_files_safe(e.path());
+        if !safe {
+            log::debug!("skipping {}: unsafe ignore or git-exclude file", e.path().display());
+        }
+        safe
+    });
     if !excludes.is_empty() {
         let mut ob = ignore::overrides::OverrideBuilder::new(root);
         for g in excludes {
@@ -360,7 +437,8 @@ fn run_writable_once(
         return WritableAttempt::Cancelled;
     }
     progress.set(Phase::Walking);
-    let (indexed, unchanged, removed) = match full_walk(settings, &mut writer, existing, notify, progress, cancel) {
+    let walked = full_walk(settings, &mut writer, existing, notify, progress, cancel, Pipeline::default());
+    let (indexed, unchanged, removed) = match walked {
         Ok(stats) => stats,
         Err(e) if cancel.load(Ordering::Relaxed) || crate::index::store::is_interrupted_sqlite_error(&e) => {
             return WritableAttempt::Cancelled;
@@ -415,6 +493,7 @@ fn run(
         WritableAttempt::Done(w) => w,
         WritableAttempt::Cancelled => return,
         WritableAttempt::Corrupt(first_err) => {
+            log::warn!("index database is corrupt; rebuilding it: {first_err:#}");
             // Self-heal once when a data or index page outside page 1 is corrupted.
             if let Err(reset_err) = store.reset_corrupt() {
                 progress.set(Phase::Failed);
@@ -585,33 +664,37 @@ fn full_walk(
     notify: &Notify,
     progress: &Arc<Progress>,
     cancel: &Arc<AtomicBool>,
+    pipeline: Pipeline,
 ) -> anyhow::Result<(usize, usize, usize)> {
+    let Pipeline { gate, batch_interval } = pipeline;
     let existing = Arc::new(existing);
     let (tx, rx) = mpsc::sync_channel::<Work>(IN_FLIGHT_FILES);
     // Walk-local stop flag so a flush error halts worker threads without mutating the
     // service-wide `cancel` flag (which would suppress corrupt-DB self-healing).
     let walk_stop = Arc::new(AtomicBool::new(false));
     let walker = {
-        let (settings, existing, progress, cancel, walk_stop) =
-            (settings.clone(), existing.clone(), progress.clone(), cancel.clone(), walk_stop.clone());
+        let (settings, existing, progress, cancel, walk_stop, gate) =
+            (settings.clone(), existing.clone(), progress.clone(), cancel.clone(), walk_stop.clone(), gate.clone());
         std::thread::Builder::new()
             .name("srcscope-walk".into())
-            .spawn(move || walk(&settings, &existing, tx, &progress, &cancel, &walk_stop))?
+            .spawn(move || walk(&settings, &existing, tx, &progress, &cancel, &walk_stop, &gate))?
     };
     let mut seen: HashSet<i64> = HashSet::new();
     let mut pending: Vec<IndexedFile> = Vec::new();
     let mut last_flush = Instant::now();
     let (mut indexed, mut unchanged) = (0usize, 0usize);
     let mut pending_rows = 0usize;
+    let mut pending_weight = 0usize;
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(rx);
             let _ = walker.join();
             return Ok((indexed, unchanged, 0));
         }
-        match rx.recv_timeout(BATCH_INTERVAL) {
+        match rx.recv_timeout(batch_interval) {
             Ok(Work::Indexed(f)) => {
                 pending_rows += f.extract.symbols.len() + f.extract.calls.len() + f.extract.imports.len();
+                pending_weight += weight(&f);
                 pending.push(f);
             }
             Ok(Work::Unchanged(id)) => {
@@ -629,7 +712,7 @@ fn full_walk(
         }
         if pending.len() >= BATCH_FILES
             || pending_rows >= BATCH_ROWS
-            || (!pending.is_empty() && last_flush.elapsed() >= BATCH_INTERVAL)
+            || (!pending.is_empty() && last_flush.elapsed() >= batch_interval)
         {
             match flush(writer, &mut pending, &mut seen, notify) {
                 Ok(n) => indexed += n,
@@ -640,6 +723,7 @@ fn full_walk(
                     return Err(e);
                 }
             }
+            gate.release(std::mem::take(&mut pending_weight));
             pending_rows = 0;
             last_flush = Instant::now();
         }
@@ -763,6 +847,7 @@ fn extract_text_cancellable(
         return (None, FileExtract::default());
     }
     let Some(tree) = parsers.parse_cancellable(lang, text.as_bytes(), cancel) else {
+        log::debug!("{} parse skipped (time budget, cancellation, or unsafe input)", lang.name());
         return (None, FileExtract::default());
     };
     let extract = if lang.is_indexed() {
@@ -820,8 +905,9 @@ fn walk(
     progress: &Progress,
     cancel: &AtomicBool,
     walk_stop: &AtomicBool,
+    gate: &WeightGate,
 ) {
-    let mut builder = VisitorBuilder { settings, existing, tx, progress, cancel, walk_stop };
+    let mut builder = VisitorBuilder { settings, existing, tx, progress, cancel, walk_stop, gate };
     walk_builder(&settings.root, &settings.excludes, settings.threads).build_parallel().visit(&mut builder);
 }
 
@@ -832,6 +918,7 @@ struct VisitorBuilder<'s> {
     progress: &'s Progress,
     cancel: &'s AtomicBool,
     walk_stop: &'s AtomicBool,
+    gate: &'s WeightGate,
 }
 
 impl<'s> ignore::ParallelVisitorBuilder<'s> for VisitorBuilder<'s> {
@@ -843,6 +930,7 @@ impl<'s> ignore::ParallelVisitorBuilder<'s> for VisitorBuilder<'s> {
             progress: self.progress,
             cancel: self.cancel,
             walk_stop: self.walk_stop,
+            gate: self.gate,
             parsers: Parsers::default(),
             listed: Vec::new(),
             lowered: false,
@@ -859,6 +947,7 @@ struct Visitor<'s> {
     progress: &'s Progress,
     cancel: &'s AtomicBool,
     walk_stop: &'s AtomicBool,
+    gate: &'s WeightGate,
     parsers: Parsers,
     listed: Vec<Arc<str>>,
     /// `build()` runs on the spawning thread, so priority is lowered on the first visit.
@@ -914,8 +1003,16 @@ impl ignore::ParallelVisitor for Visitor<'_> {
         }
         match read_and_extract(path, &rel, self.settings, &mut self.parsers, Some(self.cancel)) {
             ExtractResult::Indexed(f) if !self.stopped() => {
+                let w = weight(&f);
+                if !self.gate.acquire(w, || self.stopped()) {
+                    return WalkState::Quit;
+                }
                 self.progress.indexed.fetch_add(1, Ordering::Relaxed);
-                self.send(Work::Indexed(f))
+                let state = self.send(Work::Indexed(f));
+                if state == WalkState::Quit {
+                    self.gate.release(w);
+                }
+                state
             }
             ExtractResult::Indexed(_) | ExtractResult::Cancelled => WalkState::Quit,
             ExtractResult::Skip => WalkState::Continue,
@@ -1004,6 +1101,8 @@ mod tests {
     struct Collected {
         arena: Arena,
         files: Vec<Arc<str>>,
+        /// Number of files in each `Batch` event, in order.
+        batch_sizes: Vec<usize>,
         done: bool,
         errors: Vec<String>,
     }
@@ -1015,7 +1114,10 @@ mod tests {
             let mut st = s.lock().unwrap();
             match e {
                 IndexEvent::Loaded(a) => st.arena = *a,
-                IndexEvent::Batch(u) => st.arena.apply(u),
+                IndexEvent::Batch(u) => {
+                    st.batch_sizes.push(u.len());
+                    st.arena.apply(u)
+                }
                 IndexEvent::Removed(ids) => st.arena.remove(&ids),
                 IndexEvent::Files(f) => st.files.extend(f),
                 IndexEvent::Done { .. } => st.done = true,
@@ -1031,6 +1133,65 @@ mod tests {
             assert!(Instant::now() < deadline, "indexing timed out");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cond()
+    }
+
+    fn settings(root: &Path, threads: usize) -> IndexSettings {
+        IndexSettings {
+            root: root.to_path_buf(),
+            max_file_size: 1 << 20,
+            excludes: Vec::new(),
+            macro_rules: Vec::new(),
+            threads,
+        }
+    }
+
+    /// A workspace of C files `f{i}.c`, each defining `funcs` functions `f{i}_{j}` that
+    /// call their predecessor, plus one include.
+    fn heavy_workspace(files: usize, funcs: usize) -> (tempfile::TempDir, PathBuf) {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        for i in 0..files {
+            let mut src = format!("#include \"mod{i}.h\"\n\n");
+            for j in 0..funcs {
+                let call = if j > 0 { format!("f{i}_{}(x)", j - 1) } else { "x".to_string() };
+                src.push_str(&format!("int f{i}_{j}(int x) {{\n    return {call} + {j};\n}}\n\n"));
+            }
+            std::fs::write(root.join(format!("f{i}.c")), src).unwrap();
+        }
+        (ws, root)
+    }
+
+    type WalkOutcome = (anyhow::Result<(usize, usize, usize)>, Store);
+
+    /// Runs `full_walk` into an empty `store` on its own thread, so a stalled pipeline fails
+    /// the test instead of hanging it.
+    fn spawn_full_walk(
+        settings: IndexSettings,
+        store: Store,
+        pipeline: Pipeline,
+        notify: Notify,
+        progress: Arc<Progress>,
+        cancel: Arc<AtomicBool>,
+    ) -> mpsc::Receiver<WalkOutcome> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = store.writer_cancellable(cancel.clone()).and_then(|mut writer| {
+                full_walk(&settings, &mut writer, HashMap::new(), &notify, &progress, &cancel, pipeline)
+            });
+            let _ = tx.send((result, store));
+        });
+        rx
     }
 
     #[test]
@@ -1286,5 +1447,147 @@ mod tests {
         assert!(rel.is_relative());
         std::fs::write(sub3.join(".git"), format!("gitdir: {}\n", rel.display())).unwrap();
         assert!(!git_exclude_safe(&sub3), "CWD-relative gitdir FIFO trap must be rejected");
+    }
+
+    #[test]
+    fn weight_gate_blocks_producers_until_the_writer_releases() {
+        let gate = Arc::new(WeightGate::new(10));
+        assert!(gate.acquire(6, || false));
+        assert!(gate.acquire(4, || false), "exactly at capacity");
+        let (tx, rx) = mpsc::channel();
+        let g = gate.clone();
+        let h = std::thread::spawn(move || {
+            let ok = g.acquire(3, || false);
+            let _ = tx.send(ok);
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "a full pipeline must block producers");
+        gate.release(6);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "release must wake blocked producers");
+        h.join().unwrap();
+
+        // An item larger than the capacity is admitted on its own; a stop request abandons the wait.
+        let gate = WeightGate::new(10);
+        assert!(gate.acquire(25, || false), "oversized items pass when the pipeline is empty");
+        let stop = AtomicBool::new(false);
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert!(!gate.acquire(1, || stop.load(Ordering::Relaxed)), "a stopped walk must not wait forever");
+        });
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A gate smaller than one file's weight (and than a batch) admits each file alone into
+    /// an empty pipeline, so the walk finishes only if every flush releases what it wrote.
+    #[test]
+    fn full_walk_indexes_every_file_through_a_gate_smaller_than_one_file() {
+        const FILES: usize = 32;
+        const FUNCS: usize = 16;
+        // Below any file's weight (more than FUNCS rows) and far below a batch.
+        const CAPACITY: usize = 4;
+        let (_ws, root) = heavy_workspace(FILES, FUNCS);
+        let cache = tempfile::tempdir().unwrap();
+        let store = Store::open_in(cache.path(), 1).unwrap();
+        let (notify, state) = collector();
+        // With one file in flight no batch fills up, so the timed flush must release it; a
+        // short interval keeps the test fast.
+        let pipeline = Pipeline { gate: Arc::new(WeightGate::new(CAPACITY)), batch_interval: Duration::from_millis(1) };
+        let progress = Arc::new(Progress::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = spawn_full_walk(settings(&root, 4), store, pipeline, notify, progress.clone(), cancel.clone());
+        let Ok((result, store)) = done.recv_timeout(Duration::from_secs(10)) else {
+            cancel.store(true, Ordering::Relaxed);
+            panic!("walk stalled after admitting {} of {FILES} files", progress.indexed.load(Ordering::Relaxed));
+        };
+        assert_eq!(result.unwrap(), (FILES, 0, 0));
+        let st = state.lock().unwrap();
+        assert!(st.errors.is_empty(), "{:?}", st.errors);
+        assert_eq!(st.batch_sizes, vec![1; FILES], "the gate lets one file at a time into the pipeline");
+        let missing: Vec<String> = (0..FILES)
+            .flat_map(|i| (0..FUNCS).map(move |j| format!("f{i}_{j}")))
+            .filter(|name| st.arena.lookup(name).is_empty())
+            .collect();
+        assert!(missing.is_empty(), "symbols missing from the arena: {missing:?}");
+        assert_eq!(st.arena.live_symbols(), FILES * FUNCS);
+        assert_eq!(store.load_files().unwrap().len(), FILES);
+        let mut stored = 0;
+        store.for_each_symbol(|_| stored += 1).unwrap();
+        assert_eq!(stored, FILES * FUNCS);
+    }
+
+    /// Cancelling while every walker thread waits on a full gate ends the walk promptly, and
+    /// the refused producers neither take capacity nor send their files.
+    #[test]
+    fn cancel_while_producers_wait_on_the_gate_ends_the_walk_without_leaking_capacity() {
+        const THREADS: usize = 2;
+        const CAPACITY: usize = 4;
+        let (_ws, root) = heavy_workspace(8, 4);
+        let cache = tempfile::tempdir().unwrap();
+        let store = Store::open_in(cache.path(), 1).unwrap();
+        let (notify, state) = collector();
+        let gate = Arc::new(WeightGate::new(CAPACITY));
+        // Stands in for rows the writer has not flushed yet: no file fits until they are released.
+        assert!(gate.acquire(CAPACITY, || false));
+        let pipeline = Pipeline { gate: gate.clone(), batch_interval: BATCH_INTERVAL };
+        let progress = Arc::new(Progress::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = spawn_full_walk(settings(&root, THREADS), store, pipeline, notify, progress.clone(), cancel.clone());
+        // Each walker thread takes one file, extracts it, and then waits on the gate. `seen`
+        // counts a file before its extraction, so leave the threads time to reach the gate.
+        assert!(wait_until(Duration::from_secs(10), || progress.seen.load(Ordering::Relaxed) >= THREADS));
+        std::thread::sleep(Duration::from_millis(100));
+
+        let t = Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        let finished = done.recv_timeout(Duration::from_secs(5));
+        let elapsed = t.elapsed();
+        if finished.is_err() {
+            // Let a walk wedged on the gate drain so its threads do not outlive the test.
+            gate.release(CAPACITY);
+        }
+        let (result, store) = finished.expect("walk deadlocked after cancel");
+        assert!(elapsed < Duration::from_secs(2), "cancelling took {elapsed:?}");
+        assert_eq!(result.unwrap(), (0, 0, 0));
+        assert_eq!(progress.indexed.load(Ordering::Relaxed), 0, "a refused producer sent its file");
+        assert_eq!(*gate.used.lock().unwrap(), CAPACITY, "refused producers changed the admitted weight");
+        assert!(state.lock().unwrap().errors.is_empty());
+        assert!(store.load_files().unwrap().is_empty());
+    }
+
+    /// A producer whose send fails because the writer stopped receiving gives back exactly
+    /// the weight it took and stops the walk.
+    #[test]
+    fn visitor_returns_its_weight_when_the_writer_stopped_receiving() {
+        let (_ws, root) = heavy_workspace(1, 4);
+        let settings = settings(&root, 1);
+        let entry =
+            walk_builder(&root, &[], 1).build().flatten().find(|e| e.file_type().is_some_and(|t| t.is_file())).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        let existing = HashMap::new();
+        let progress = Progress::default();
+        let (cancel, walk_stop) = (AtomicBool::new(false), AtomicBool::new(false));
+        let gate = WeightGate::new(1_000);
+        // Weight of other work in flight, which the failed send must leave alone.
+        assert!(gate.acquire(1, || false));
+        let mut visitor = Visitor {
+            settings: &settings,
+            existing: &existing,
+            tx,
+            progress: &progress,
+            cancel: &cancel,
+            walk_stop: &walk_stop,
+            gate: &gate,
+            parsers: Parsers::default(),
+            listed: Vec::new(),
+            // Keeps the test thread's priority.
+            lowered: true,
+        };
+        assert_eq!(ignore::ParallelVisitor::visit(&mut visitor, Ok(entry)), WalkState::Quit);
+        assert_eq!(progress.indexed.load(Ordering::Relaxed), 1, "the file was admitted before its send failed");
+        assert_eq!(*gate.used.lock().unwrap(), 1, "a failed send must return exactly its own weight");
     }
 }

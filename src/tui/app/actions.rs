@@ -1,0 +1,491 @@
+use std::sync::atomic::Ordering;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::{App, CodeState, Focus, HitTarget, Level, Overlay, PickerKind, Prompt, PromptKind, SideTab};
+use crate::nav::buffer::SourceBuffer;
+use crate::tui::keys::{Action, Align, Motion, Resolved};
+use crate::tui::view::{self, Cursor};
+
+impl App {
+    // ----- key dispatch ----------------------------------------------------------------
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        self.dispatch_key(key);
+        self.sync_picker_preview();
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent) {
+        self.dirty = true;
+        if self.prompt.is_some() {
+            return self.prompt_key(key);
+        }
+        match &self.overlay {
+            Some(Overlay::Picker(_)) => return self.picker_key(key),
+            Some(Overlay::Help { .. }) => return self.help_key(key),
+            Some(Overlay::Hover(h)) if h.focused => return self.hover_key(key),
+            Some(Overlay::Hover(_)) => {
+                let is_k = key.code == KeyCode::Char('K') && self.keys.is_idle();
+                if !is_k {
+                    self.overlay = None;
+                }
+                if key.code == KeyCode::Esc {
+                    return;
+                }
+            }
+            None => {}
+        }
+        if self.keys.is_idle() {
+            if self.code.visual.is_some() && self.focus == Focus::Code && key.code == KeyCode::Char('y') {
+                return self.do_action(Action::Yank, None);
+            }
+            let handled = match self.focus {
+                Focus::Drawer if self.layout.drawer => self.drawer_key(key),
+                Focus::Sidebar if self.layout.sidebar => self.sidebar_key(key),
+                _ => false,
+            };
+            if handled {
+                return;
+            }
+        }
+        match self.keys.feed(&key) {
+            Resolved::Pending => {}
+            Resolved::Unknown(seq) => self.toast(Level::Info, format!("no binding for {seq} — press F1 for help")),
+            Resolved::Action(a, count) => {
+                if self.focus != Focus::Code && is_code_action(&a) {
+                    self.focus = Focus::Code;
+                }
+                self.do_action(a, count);
+            }
+        }
+    }
+
+    fn do_action(&mut self, action: Action, count: Option<usize>) {
+        let n = count.unwrap_or(1);
+        match action {
+            Action::Move(m) => self.motion(m, count),
+            Action::Align(a) => {
+                let rows = self.code.rows.max(1);
+                let line = self.code.cur.line;
+                self.code.top = match a {
+                    Align::Center => line.saturating_sub(rows / 2),
+                    Align::Top => line,
+                    Align::Bottom => line.saturating_sub(rows.saturating_sub(1)),
+                };
+            }
+            Action::Definition => self.goto_definition(false),
+            Action::Declaration => self.goto_definition(true),
+            Action::Alternates => self.show_alternates(),
+            Action::OpenReference => self.open_reference(),
+            Action::ToggleHeader => self.toggle_header(),
+            Action::References => self.find_references(),
+            Action::Hover => self.hover(),
+            Action::JumpBack => {
+                if let Some(cur) = self.current_location() {
+                    match self.jumps.back(cur) {
+                        Some(loc) => self.goto_location(&loc),
+                        None => self.toast(Level::Info, "at the oldest jump".into()),
+                    }
+                }
+            }
+            Action::JumpForward => match self.jumps.forward() {
+                Some(loc) => self.goto_location(&loc),
+                None => self.toast(Level::Info, "at the newest jump".into()),
+            },
+            Action::SetMark(c) => {
+                if let Some(loc) = self.current_location() {
+                    self.marks.insert(c, loc);
+                    self.toast(Level::Info, format!("bookmark '{c}' set"));
+                }
+            }
+            Action::GotoMark(c) => match self.marks.get(&c).cloned() {
+                Some(loc) => {
+                    self.record_jump();
+                    self.goto_location(&loc);
+                    self.center_if_offscreen();
+                }
+                None => self.toast(Level::Warn, format!("bookmark '{c}' is not set")),
+            },
+            Action::NextHit => self.step_hit(1),
+            Action::PrevHit => self.step_hit(-1),
+            Action::SearchPrompt(fwd) => {
+                self.prompt = Some(Prompt { kind: PromptKind::Search(fwd), text: String::new() })
+            }
+            Action::SearchNext => self.search_step(true, n),
+            Action::SearchPrev => self.search_step(false, n),
+            Action::SearchWord(fwd) => self.search_word(fwd),
+            Action::FindFile => self.open_picker(PickerKind::Files),
+            Action::FindSymbol => self.open_picker(PickerKind::Symbols),
+            Action::FindOutline => self.open_picker(PickerKind::Outline),
+            Action::ThemePicker => self.open_picker(PickerKind::Themes),
+            Action::GrepPrompt => self.prompt = Some(Prompt { kind: PromptKind::Grep, text: String::new() }),
+            Action::Visual(linewise) => {
+                self.code.visual = match self.code.visual {
+                    Some((_, lw)) if lw == linewise => None,
+                    Some((a, _)) => Some((a, linewise)),
+                    None => Some((self.code.cur, linewise)),
+                }
+            }
+            Action::YankLine => self.yank_lines(n),
+            Action::Yank => self.yank_selection(),
+            Action::FocusPane(p) => self.focus_pane(p),
+            Action::FocusDir(d) => self.focus_dir(d),
+            Action::FocusCycle => self.focus_cycle(),
+            Action::Zoom => self.layout.zoom = !self.layout.zoom,
+            Action::Resize(c) => match c {
+                '<' => self.layout.sidebar_width = self.layout.sidebar_width.saturating_sub(4).max(16),
+                '>' => self.layout.sidebar_width = (self.layout.sidebar_width + 4).min(80),
+                '+' => self.layout.drawer_height = (self.layout.drawer_height + 2).min(60),
+                _ => self.layout.drawer_height = self.layout.drawer_height.saturating_sub(2).max(5),
+            },
+            Action::ToggleFiles => self.toggle_sidebar(SideTab::Files),
+            Action::ToggleOutline => self.toggle_sidebar(SideTab::Outline),
+            Action::TogglePreview => {
+                self.layout.preview = !self.layout.preview;
+                if self.layout.preview {
+                    self.preview.key = None;
+                    self.update_preview();
+                }
+            }
+            Action::Edit => self.request_editor(),
+            Action::Command => self.prompt = Some(Prompt { kind: PromptKind::Command, text: String::new() }),
+            Action::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            Action::Quit => self.quit = true,
+            Action::CloseOrHint => {
+                if self.layout.drawer {
+                    self.layout.drawer = false;
+                    self.focus = Focus::Code;
+                } else if self.layout.preview {
+                    self.layout.preview = false;
+                } else {
+                    self.toast(Level::Info, "read-only viewer: press :q or ZQ to quit".into());
+                }
+            }
+            Action::Escape => {
+                if self.code.visual.is_some() {
+                    self.code.visual = None;
+                } else if self.search.as_ref().is_some_and(|s| s.show) {
+                    if let Some(s) = &mut self.search {
+                        s.show = false;
+                    }
+                } else {
+                    self.focus = Focus::Code;
+                }
+            }
+            Action::Cancel => {
+                self.cancel_jobs();
+                self.code.visual = None;
+                self.focus = Focus::Code;
+            }
+            Action::Later(what, m) => {
+                self.toast(Level::Info, format!("{what} arrives in milestone {m}; not in this build"))
+            }
+        }
+        self.preview_touch();
+    }
+
+    fn cancel_jobs(&mut self) {
+        for c in [self.fuzzy_cancel.take(), self.search_cancel.take()].into_iter().flatten() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.drawer.refs.busy = false;
+        self.drawer.grep.busy = false;
+    }
+
+    // ----- motions ---------------------------------------------------------------------
+
+    fn motion(&mut self, m: Motion, count: Option<usize>) {
+        let Some(buf) = self.code.buf.clone() else { return };
+        let n = count.unwrap_or(1);
+        let tab = self.tab_width();
+        let c = self.code.cur;
+        let rows = self.code.rows.max(1);
+        let mut keep_x = None;
+        let want_x = |code: &CodeState| code.want_x.unwrap_or_else(|| buf.display_col(c.line, c.col, tab));
+        let new = match m {
+            Motion::Left => view::left(&buf, c, n),
+            Motion::Right => view::right(&buf, c, n),
+            Motion::Up => {
+                let wx = want_x(&self.code);
+                keep_x = Some(wx);
+                view::vertical(&buf, c, -(n as isize), wx, tab)
+            }
+            Motion::Down => {
+                let wx = want_x(&self.code);
+                keep_x = Some(wx);
+                view::vertical(&buf, c, n as isize, wx, tab)
+            }
+            Motion::WordFwd(big) => repeat_until_fixed(c, n, |c| view::word_fwd(&buf, c, big)),
+            Motion::WordBack(big) => repeat_until_fixed(c, n, |c| view::word_back(&buf, c, big)),
+            Motion::WordEnd(big) => repeat_until_fixed(c, n, |c| view::word_end(&buf, c, big)),
+            Motion::LineStart => Cursor::new(c.line, 0),
+            Motion::FirstNonBlank => Cursor::new(c.line, view::first_non_blank(&buf, c.line)),
+            Motion::LineEnd => {
+                let line = (c.line + n - 1).min(buf.line_count() - 1);
+                Cursor::new(line, view::line_end(&buf, line))
+            }
+            Motion::Top | Motion::Bottom => {
+                let line = match (m, count) {
+                    (_, Some(l)) => l.saturating_sub(1),
+                    (Motion::Top, None) => 0,
+                    _ => buf.line_count() - 1,
+                };
+                self.record_jump();
+                Cursor::new(line, view::first_non_blank(&buf, line.min(buf.line_count() - 1)))
+            }
+            Motion::MatchBracket => match view::match_bracket(&buf, c) {
+                Some(p) => p,
+                None => c,
+            },
+            Motion::PrevSymbol | Motion::NextSymbol => {
+                // The n-th definition start after (before) the cursor line, clamped to the
+                // last (first) one, found by binary search so large counts stay cheap.
+                let starts = self.symbol_lines(&buf);
+                let line = if m == Motion::NextSymbol {
+                    let i = starts.partition_point(|&l| l <= c.line);
+                    if i >= starts.len() {
+                        c.line
+                    } else {
+                        starts[i.saturating_add(n.saturating_sub(1)).min(starts.len() - 1)]
+                    }
+                } else {
+                    let i = starts.partition_point(|&l| l < c.line);
+                    if i == 0 { c.line } else { starts[i.saturating_sub(n)] }
+                };
+                Cursor::new(line, view::first_non_blank(&buf, line))
+            }
+            Motion::PrevParagraph => Cursor::new(repeat_until_fixed(c.line, n, |l| view::paragraph(&buf, l, false)), 0),
+            Motion::NextParagraph => Cursor::new(repeat_until_fixed(c.line, n, |l| view::paragraph(&buf, l, true)), 0),
+            Motion::HalfDown | Motion::HalfUp | Motion::PageDown | Motion::PageUp => {
+                let wx = want_x(&self.code);
+                keep_x = Some(wx);
+                let amount = match m {
+                    Motion::HalfDown | Motion::HalfUp => (rows / 2).max(1),
+                    _ => rows.saturating_sub(2).max(1),
+                } * n;
+                let delta =
+                    if matches!(m, Motion::HalfDown | Motion::PageDown) { amount as isize } else { -(amount as isize) };
+                let max_top = buf.line_count().saturating_sub(1);
+                let top = isize::try_from(self.code.top.min(max_top)).unwrap_or(isize::MAX);
+                self.code.top = top.saturating_add(delta).clamp(0, max_top as isize) as usize;
+                view::vertical(&buf, c, delta, wx, tab)
+            }
+        };
+        self.code.cur = view::clamp(&buf, new);
+        self.code.want_x = keep_x;
+    }
+
+    fn symbol_lines(&self, buf: &SourceBuffer) -> Vec<usize> {
+        let mut v: Vec<usize> = self
+            .syntax_for(buf)
+            .map(|s| {
+                s.extract
+                    .symbols
+                    .iter()
+                    .filter(|s| s.kind != crate::model::SymbolKind::Field)
+                    .map(|s| s.start_line as usize)
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Keeps the cursor inside the viewport (called before drawing).
+    pub fn scroll_to_cursor(&mut self, rows: usize, cols: usize) {
+        self.code.rows = rows;
+        self.code.cols = cols;
+        let Some(buf) = &self.code.buf else { return };
+        let line = self.code.cur.line;
+        let rows = rows.max(1);
+        let max_top = buf.line_count().saturating_sub(1);
+        self.code.top = self.code.top.min(max_top);
+        if line < self.code.top {
+            self.code.top = line;
+        } else if line >= self.code.top + rows {
+            self.code.top = line + 1 - rows;
+        }
+        let x = buf.display_col(line, self.code.cur.col, self.tab_width());
+        let cols = cols.max(1);
+        if x < self.code.left {
+            self.code.left = x.saturating_sub(4);
+        } else if x >= self.code.left + cols {
+            self.code.left = x + 8 - cols.min(x + 8);
+        }
+    }
+
+    // ----- yank --------------------------------------------------------------------------
+
+    fn yank_lines(&mut self, n: usize) {
+        let Some(buf) = self.code.buf.clone() else { return };
+        let start = self.code.cur.line.min(buf.line_count().saturating_sub(1));
+        let end = start.saturating_add(n).min(buf.line_count());
+        let text: Vec<&str> = (start..end).map(|l| buf.line(l)).collect();
+        self.copy_text(text.join("\n") + "\n", end.saturating_sub(start));
+    }
+
+    fn yank_selection(&mut self) {
+        let (Some(buf), Some((anchor, linewise))) = (self.code.buf.clone(), self.code.visual) else { return };
+        let anchor = view::clamp(&buf, anchor);
+        let cur = view::clamp(&buf, self.code.cur);
+        let (a, b) = if anchor <= cur { (anchor, cur) } else { (cur, anchor) };
+        let text = if linewise {
+            (a.line..=b.line).map(|l| buf.line(l)).collect::<Vec<_>>().join("\n") + "\n"
+        } else {
+            let start = buf.line_start(a.line) + a.col;
+            let end_line = buf.line(b.line);
+            let end_col = b.col + end_line[b.col..].chars().next().map(char::len_utf8).unwrap_or(0);
+            let end = (buf.line_start(b.line) + end_col).min(buf.text.len()).max(start);
+            buf.text[start..end].to_string()
+        };
+        self.code.visual = None;
+        self.drag = None;
+        self.code.cur = a;
+        self.copy_text(text, b.line - a.line + 1);
+    }
+
+    fn copy_text(&mut self, text: String, lines: usize) {
+        self.clipboard_request = Some(text);
+        self.toast(Level::Info, format!("copied {lines} line(s)"));
+    }
+
+    // ----- panes -------------------------------------------------------------------------
+
+    fn toggle_sidebar(&mut self, tab: SideTab) {
+        if self.layout.sidebar && self.layout.side_tab == tab {
+            self.layout.sidebar = false;
+            if self.focus == Focus::Sidebar {
+                self.focus = Focus::Code;
+            }
+        } else {
+            self.layout.sidebar = true;
+            self.layout.side_tab = tab;
+            if tab == SideTab::Outline {
+                self.sync_outline_selection();
+            }
+        }
+    }
+
+    fn focus_pane(&mut self, p: u8) {
+        match p {
+            1 => {
+                self.layout.sidebar = true;
+                self.focus = Focus::Sidebar;
+            }
+            2 => self.focus = Focus::Code,
+            3 => {
+                self.layout.drawer = true;
+                self.focus = Focus::Drawer;
+            }
+            _ => self.toast(Level::Info, "AI panel arrives in milestone 4; not in this build".into()),
+        }
+    }
+
+    fn focus_dir(&mut self, d: char) {
+        self.focus = match (d, self.focus) {
+            ('h', Focus::Code) if self.layout.sidebar => Focus::Sidebar,
+            ('l', Focus::Sidebar) => Focus::Code,
+            ('j', Focus::Code) if self.layout.drawer => Focus::Drawer,
+            ('k', Focus::Drawer) => Focus::Code,
+            ('h', Focus::Drawer) if self.layout.sidebar => Focus::Sidebar,
+            ('l', Focus::Drawer) => Focus::Code,
+            (_, f) => f,
+        };
+    }
+
+    fn focus_cycle(&mut self) {
+        let mut order = Vec::new();
+        if self.layout.sidebar {
+            order.push(Focus::Sidebar);
+        }
+        order.push(Focus::Code);
+        if self.layout.drawer {
+            order.push(Focus::Drawer);
+        }
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = order[(i + 1) % order.len()];
+    }
+
+    fn help_key(&mut self, key: KeyEvent) {
+        let max = self
+            .last_frame(|t| match t {
+                HitTarget::Help { max_scroll } => Some(max_scroll),
+                _ => None,
+            })
+            .unwrap_or(usize::MAX);
+        let Some(Overlay::Help { scroll }) = &mut self.overlay else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let down = |s: usize, n: usize| (s + n).min(max);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(1) => self.overlay = None,
+            KeyCode::Char('j') | KeyCode::Down => *scroll = down(*scroll, 1),
+            KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::Char('d') if ctrl => *scroll = down(*scroll, 10),
+            KeyCode::Char('u') if ctrl => *scroll = scroll.saturating_sub(10),
+            KeyCode::PageDown | KeyCode::Char(' ') => *scroll = down(*scroll, 20),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(20),
+            KeyCode::Char('g') => *scroll = 0,
+            _ => {}
+        }
+    }
+
+    fn hover_key(&mut self, key: KeyEvent) {
+        let max = self
+            .last_frame(|t| match t {
+                HitTarget::Hover { max_scroll } => Some(max_scroll),
+                _ => None,
+            })
+            .unwrap_or(usize::MAX);
+        let Some(Overlay::Hover(h)) = &mut self.overlay else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+            KeyCode::Char('j') | KeyCode::Down => h.scroll = (h.scroll + 1).min(max),
+            KeyCode::Char('k') | KeyCode::Up => h.scroll = h.scroll.saturating_sub(1),
+            KeyCode::Char('d') if ctrl => h.scroll = (h.scroll + 8).min(max),
+            KeyCode::Char('u') if ctrl => h.scroll = h.scroll.saturating_sub(8),
+            _ => {}
+        }
+    }
+
+    /// Looks up what the last frame recorded about a region, such as how far an overlay
+    /// can scroll. `None` before that region was first drawn (drawing clamps as well).
+    pub(super) fn last_frame<T>(&self, pick: impl Fn(HitTarget) -> Option<T>) -> Option<T> {
+        self.hits.iter().rev().find_map(|r| pick(r.target))
+    }
+}
+
+/// Repeats a motion up to `n` times, stopping as soon as one step reaches a fixed point
+/// (prevents huge counts like `999999999e` from rescanning trailing whitespace repeatedly).
+fn repeat_until_fixed<T: Copy + PartialEq>(mut v: T, n: usize, mut step: impl FnMut(T) -> T) -> T {
+    for _ in 0..n {
+        let next = step(v);
+        if next == v {
+            return next;
+        }
+        v = next;
+    }
+    v
+}
+
+/// Actions that operate on the code view and therefore move focus there.
+fn is_code_action(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Move(_)
+            | Action::Align(_)
+            | Action::Definition
+            | Action::Declaration
+            | Action::OpenReference
+            | Action::ToggleHeader
+            | Action::References
+            | Action::Hover
+            | Action::SearchPrompt(_)
+            | Action::SearchNext
+            | Action::SearchPrev
+            | Action::SearchWord(_)
+            | Action::Visual(_)
+            | Action::YankLine
+    )
+}

@@ -610,6 +610,8 @@ mod tests {
     #[test]
     fn fuzzy_search_bounds_long_query_work_and_checks_cancel_before_matcher() {
         use std::time::{Duration, Instant};
+        // Unbounded work takes seconds; the slack absorbs debug builds on busy CI runners.
+        let bound = Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 50 });
 
         let mut a = Arena::default();
         for c in 0..20u32 {
@@ -622,7 +624,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(fuzzy_symbols(&snap, &long_query, 50, &cancelled).is_none());
         assert!(
-            t0.elapsed() < Duration::from_millis(50),
+            t0.elapsed() < bound,
             "pre-cancelled fuzzy_symbols still constructed Matchers and took {:?}",
             t0.elapsed()
         );
@@ -631,20 +633,12 @@ mod tests {
         let t1 = Instant::now();
         let hits = fuzzy_symbols(&snap, &long_query, 50, &active).unwrap();
         assert!(hits.is_empty());
-        assert!(
-            t1.elapsed() < Duration::from_millis(50),
-            "long-query fuzzy_symbols allocated huge matrices and took {:?}",
-            t1.elapsed()
-        );
+        assert!(t1.elapsed() < bound, "long-query fuzzy_symbols allocated huge matrices and took {:?}", t1.elapsed());
 
         let items: Vec<String> = (0..500).map(|i| format!("fn sym_{i}")).collect();
         let t2 = Instant::now();
         let sh = fuzzy_strings(&items, &long_query, 50, &active).unwrap();
         assert!(sh.is_empty());
-        assert!(
-            t2.elapsed() < Duration::from_millis(50),
-            "long-query fuzzy_strings allocated huge matrix and took {:?}",
-            t2.elapsed()
-        );
+        assert!(t2.elapsed() < bound, "long-query fuzzy_strings allocated huge matrix and took {:?}", t2.elapsed());
     }
 }

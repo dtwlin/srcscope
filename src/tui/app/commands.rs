@@ -1,0 +1,152 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use super::{App, EditorRequest, Level, Overlay, PickerKind, PromptKind, Tab};
+use crate::editor;
+use crate::index::search::{self, SearchKind};
+use crate::tui::theme::Theme;
+use crate::tui::view::{self, Cursor};
+
+impl App {
+    // ----- prompt ------------------------------------------------------------------------
+
+    pub(super) fn prompt_key(&mut self, key: KeyEvent) {
+        let Some(p) = &mut self.prompt else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                let kind = p.kind;
+                self.prompt = None;
+                if kind == PromptKind::Filter {
+                    self.apply_filter(String::new());
+                }
+            }
+            KeyCode::Char('c') if ctrl => self.prompt = None,
+            KeyCode::Char('u') if ctrl => {
+                p.text.clear();
+                if p.kind == PromptKind::Filter {
+                    self.apply_filter(String::new());
+                }
+            }
+            KeyCode::Backspace => {
+                if p.text.pop().is_none() {
+                    self.prompt = None;
+                } else if p.kind == PromptKind::Filter {
+                    let t = p.text.clone();
+                    self.apply_filter(t);
+                }
+            }
+            KeyCode::Enter => {
+                let Some(p) = self.prompt.take() else { return };
+                match p.kind {
+                    PromptKind::Command => self.run_command(p.text.trim()),
+                    PromptKind::Search(fwd) => {
+                        if !p.text.is_empty() {
+                            self.set_search(&p.text, fwd, false);
+                        }
+                    }
+                    PromptKind::Grep => {
+                        if !p.text.is_empty() {
+                            if let Err(e) = search::build_matcher(&SearchKind::Regex(p.text.clone())) {
+                                return self.toast(Level::Error, format!("invalid pattern: {e}"));
+                            }
+                            self.start_search(Tab::Grep, SearchKind::Regex(p.text));
+                        }
+                    }
+                    PromptKind::Filter => self.apply_filter(p.text),
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                p.text.push(c);
+                if p.kind == PromptKind::Filter {
+                    let t = p.text.clone();
+                    self.apply_filter(t);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_command(&mut self, cmd: &str) {
+        let (name, arg) = cmd.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((cmd, ""));
+        if let Ok(line) = name.parse::<usize>() {
+            if let Some(buf) = self.code.buf.clone() {
+                self.record_jump();
+                let l = line.saturating_sub(1).min(buf.line_count() - 1);
+                self.code.cur = Cursor::new(l, view::first_non_blank(&buf, l));
+                self.center_if_offscreen();
+            }
+            return;
+        }
+        match name {
+            "q" | "q!" | "qa" | "qa!" | "quit" | "x" | "wq" => self.quit = true,
+            "e" | "edit" => self.request_editor(),
+            "e!" | "reload" => self.reload_active(true),
+            "reindex" | "reindex!" => {
+                let wipe = name == "reindex!" || arg == "!" || arg == "full";
+                self.restart_index(wipe);
+            }
+            "theme" if arg.is_empty() => self.open_picker(PickerKind::Themes),
+            "theme" => self.set_theme(arg),
+            "mouse" => self.set_mouse_mode(arg),
+            "sticky" => {
+                self.cfg.ui.sticky_headers = !self.cfg.ui.sticky_headers;
+                let state = if self.cfg.ui.sticky_headers { "on" } else { "off" };
+                self.toast(Level::Info, format!("sticky scope headers {state}"));
+            }
+            "rnu" | "relativenumber" => self.cfg.ui.relative_line_numbers = true,
+            "nornu" | "norelativenumber" => self.cfg.ui.relative_line_numbers = false,
+            "noh" | "nohlsearch" => {
+                if let Some(s) = &mut self.search {
+                    s.show = false;
+                }
+            }
+            "h" | "help" => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            "trust" | "lsp" => {
+                self.toast(Level::Info, "language servers arrive in milestone 3; not in this build".into())
+            }
+            "ai-config" | "ai-clear" => {
+                self.toast(Level::Info, "AI explanations arrive in milestone 4; not in this build".into())
+            }
+            "blame" | "graph" | "uml" | "export-graph" | "export-graph!" => {
+                self.toast(Level::Info, format!(":{name} arrives in milestone 2; not in this build"))
+            }
+            "" => {}
+            _ => self.toast(Level::Warn, format!("unknown command :{name}")),
+        }
+    }
+
+    pub(super) fn set_theme(&mut self, name: &str) {
+        let (theme, note) = Theme::named(name, self.color_mode);
+        self.theme = theme;
+        self.theme_gen += 1;
+        match note {
+            Some(n) => self.toast(Level::Warn, n),
+            None => self.toast(Level::Info, format!("theme {name} (set [ui] theme in config.toml to keep it)")),
+        }
+    }
+
+    pub(super) fn request_editor(&mut self) {
+        let Some(buf) = self.code.buf.clone() else {
+            return self.toast(Level::Info, "no file open".into());
+        };
+        let line = self.code.cur.line + 1;
+        let col = buf.char_col_1based(self.code.cur.line, self.code.cur.col, self.tab_width());
+        match editor::build(&self.editor_line, &buf.path, line, col, self.cfg.editor.detached) {
+            Ok(cmd) => self.editor_request = Some(EditorRequest { cmd, path: buf.path.clone() }),
+            Err(e) => self.toast(Level::Error, format!("editor: {e}")),
+        }
+    }
+
+    /// Called by the run loop after the external editor exits.
+    pub fn after_editor(&mut self, req: &EditorRequest, result: std::io::Result<std::process::ExitStatus>) {
+        match result {
+            Ok(_) => {
+                if self.code.buf.as_ref().is_some_and(|b| b.path == req.path) {
+                    self.reload_active(false);
+                }
+            }
+            Err(e) => self.toast(Level::Error, format!("could not run '{}': {e}", req.cmd.program)),
+        }
+        self.dirty = true;
+    }
+}

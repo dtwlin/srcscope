@@ -271,6 +271,12 @@ fn indexes_all_core_languages_and_ranks_definitions() {
     let (notify, state) = collector();
     let mut svc = IndexService::start(settings(&root), Store::open_in(cache.path(), 2).unwrap(), notify);
     assert!(wait_until(Duration::from_secs(30), || state.lock().unwrap().done.is_some()), "indexing timed out");
+    // Call sites are queryable while the service owns the index.
+    let sites = svc.reader().call_sites("helper", 10).unwrap();
+    assert!(sites.iter().any(|c| c.rel_path == "src/main.c" && c.caller.as_deref() == Some("main")), "{sites:?}");
+    assert!(sites.iter().any(|c| c.rel_path == "arch/entry.S"), "assembly calls are recorded: {sites:?}");
+    let imports = svc.reader().imports("src/main.c").unwrap();
+    assert_eq!(imports.iter().map(|i| i.raw_path.as_str()).collect::<Vec<_>>(), vec!["util.h"]);
     svc.shutdown();
     let st = state.lock().unwrap();
     assert!(st.errors.is_empty(), "{:?}", st.errors);

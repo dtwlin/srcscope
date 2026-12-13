@@ -7,7 +7,6 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
-use regex::Regex;
 
 use crate::index::walker::Phase;
 use crate::model::{LanguageId, SymbolKind};
@@ -15,8 +14,8 @@ use crate::nav::buffer::SourceBuffer;
 use crate::syntax::highlight::{self, HlSpan};
 use crate::text;
 use crate::tui::app::{
-    App, Focus, HitTarget, HlCache, Level, Overlay, PickerKind, PromptKind, Region, SideTab, SyntaxInfo, Tab,
-    WHICH_KEY_DELAY,
+    App, Focus, HitTarget, HlCache, Level, Overlay, PickerKind, PreviewFile, PromptKind, Region, SideTab, SyntaxInfo,
+    Tab, WHICH_KEY_DELAY, preview_window,
 };
 use crate::tui::keys::{BINDINGS, Category};
 use crate::tui::theme::Theme;
@@ -380,6 +379,28 @@ fn sticky_lines(app: &App, buf: &SourceBuffer, top: usize, max: usize) -> Vec<us
     Vec::new()
 }
 
+/// [`sticky_lines`], memoized per buffer revision, parse result, and window top.
+fn sticky_lines_cached(app: &mut App, buf: &SourceBuffer, top: usize, max: usize) -> Vec<usize> {
+    let syntax = app.syntax_id(buf);
+    if let Some(lines) = app.sticky_cache.headers(buf.rev, syntax, (top, max)) {
+        return lines;
+    }
+    let lines = sticky_lines(app, buf, top, max);
+    app.sticky_cache.store_headers((top, max), lines.clone());
+    lines
+}
+
+/// Highlight spans of one sticky header line, memoized per buffer revision and parse result.
+fn sticky_spans_cached(app: &mut App, buf: &SourceBuffer, line: usize) -> Vec<HlSpan> {
+    let syntax = app.syntax_id(buf);
+    if let Some(spans) = app.sticky_cache.spans(buf.rev, syntax, line) {
+        return spans;
+    }
+    let spans = spans_for(buf, app.syntax_for(buf).map(|a| a.as_ref()), line, 1).pop().unwrap_or_default();
+    app.sticky_cache.store_spans(line, spans.clone());
+    spans
+}
+
 fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     hits.push(Region::new(area, HitTarget::CodeFrame));
     let focused = app.focus == Focus::Code && app.overlay.is_none() && app.prompt.is_none();
@@ -422,9 +443,9 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
         3
     };
     let height = inner.height as usize;
-    let mut sticky = sticky_lines(app, &buf, app.code.top, max_sticky);
+    let mut sticky = sticky_lines_cached(app, &buf, app.code.top, max_sticky);
     app.scroll_to_cursor(height - sticky.len(), content_w);
-    let again = sticky_lines(app, &buf, app.code.top, max_sticky);
+    let again = sticky_lines_cached(app, &buf, app.code.top, max_sticky);
     let len_changed = again.len() != sticky.len();
     sticky = again;
     if len_changed {
@@ -443,17 +464,17 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
         hits.push(Region::new(text_rows, HitTarget::CodeText { gutter: gutter as u16 }));
     }
 
-    // Highlight spans for the visible window (cached per buffer revision and window).
-    let has_syntax = app.syntax_for(&buf).is_some();
-    let valid = app
-        .hl_cache
-        .as_ref()
-        .is_some_and(|c| c.rev == buf.rev && c.has_syntax == has_syntax && c.top == top && c.rows == rows);
+    // Highlight spans for the visible window (cached per buffer revision, parse result, and
+    // window).
+    let syntax = app.syntax_id(&buf);
+    let valid =
+        app.hl_cache.as_ref().is_some_and(|c| c.rev == buf.rev && c.syntax == syntax && c.top == top && c.rows == rows);
     if !valid {
         let syn = app.syntax_for(&buf).cloned();
         let lines = spans_for(&buf, syn.as_deref(), top, rows);
-        app.hl_cache = Some(HlCache { rev: buf.rev, has_syntax, top, rows, lines });
+        app.hl_cache = Some(HlCache { rev: buf.rev, syntax, top, rows, lines });
     }
+    let sticky_spans: Vec<Vec<HlSpan>> = sticky.iter().map(|&h| sticky_spans_cached(app, &buf, h)).collect();
 
     // Overlays: selection, search matches, other occurrences of the word under the cursor.
     let visual = app.code.visual.map(|(a, lw)| if a <= cur { (a, cur, lw) } else { (cur, a, lw) });
@@ -462,10 +483,9 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
         .filter(|w| w.len() >= 2);
     let search = app.search.as_ref().filter(|s| s.show && s.rev == buf.rev);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
-    for &h in &sticky {
-        let spans = spans_for(&buf, app.syntax_for(&buf).map(|a| a.as_ref()), h, 1);
+    for (&h, spans) in sticky.iter().zip(&sticky_spans) {
         let mut v = vec![Span::styled(format!("{:>digits$}  ", h + 1), theme.gutter.patch(theme.sticky))];
-        v.extend(styled_line(buf.line(h), &spans[0], &theme, theme.base.patch(theme.sticky), 0, content_w, tab, &[]));
+        v.extend(styled_line(buf.line(h), spans, &theme, theme.base.patch(theme.sticky), 0, content_w, tab, &[]));
         lines.push(Line::from(v));
     }
     let hl = app.hl_cache.as_ref().map(|c| &c.lines);
@@ -579,6 +599,9 @@ fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn index_text(app: &App) -> String {
+    if app.index_restarting() {
+        return format!("{} restarting index", spinner());
+    }
     if app.index_read_only {
         return format!("index: shared read-only · {} files", app.arena.live_files());
     }
@@ -747,17 +770,7 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
         let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
         hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
     }
-    let re = match active {
-        Tab::References => Regex::new(&format!(r"\b{}\b", regex::escape(&list.query))).ok(),
-        Tab::Grep => {
-            let smart = if list.query.chars().any(char::is_uppercase) {
-                list.query.clone()
-            } else {
-                format!("(?i){}", list.query)
-            };
-            Regex::new(&smart).ok()
-        }
-    };
+    let re = list.highlight.as_ref();
     for (row, &hi) in list.view.iter().enumerate().skip(start).take(height) {
         let h = &list.hits[hi];
         let loc = format!("{}:{}:{} ", h.rel_path, h.line + 1, h.col + 1);
@@ -770,10 +783,8 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
         let text_w = width.saturating_sub(used);
         let body = h.text.trim_start();
         let trim = h.text.len() - body.len();
-        let overlays: Vec<(usize, usize, Style)> = re
-            .as_ref()
-            .map(|r| r.find_iter(&h.text).map(|m| (m.start(), m.end(), t.matched)).collect())
-            .unwrap_or_default();
+        let overlays: Vec<(usize, usize, Style)> =
+            re.map(|r| r.find_iter(&h.text).map(|m| (m.start(), m.end(), t.matched)).collect()).unwrap_or_default();
         let shifted: Vec<(usize, usize, Style)> =
             overlays.iter().filter(|o| o.0 >= trim).map(|o| (o.0 - trim, o.1 - trim, o.2)).collect();
         v.extend(styled_line(body, &[], t, base, 0, text_w, app.tab_width(), &shifted));
@@ -1036,22 +1047,25 @@ fn draw_picker_preview(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, area);
     let Some(item) = p.items.get(p.sel) else { return };
     let Some(path) = &item.path else { return };
-    // Uncached files are loaded here on every frame, so only small ones are previewed.
-    const PREVIEW_LOAD_LIMIT: u64 = 1 << 20;
+    // Files are loaded off the UI thread (`App::sync_picker_preview`); drawing never
+    // touches the file system.
+    let message = |text: String, style| Paragraph::new(text::sanitize_inline(&text)).style(style);
     let buf = match app.buffers.peek(path) {
         Some(b) => b,
-        None => match std::fs::metadata(path) {
-            Ok(m) if m.len() > PREVIEW_LOAD_LIMIT => {
-                f.render_widget(Paragraph::new("large file: press Enter to open").style(t.dim), inner);
+        None => match app.picker_preview.as_ref().filter(|pv| &pv.path == path).map(|pv| &pv.file) {
+            Some(PreviewFile::Ready(b)) => b.clone(),
+            Some(PreviewFile::TooLarge) => {
+                f.render_widget(message("large file: press Enter to open".into(), t.dim), inner);
                 return;
             }
-            _ => match SourceBuffer::load(path) {
-                Ok(b) => std::sync::Arc::new(b),
-                Err(e) => {
-                    f.render_widget(Paragraph::new(format!("cannot read: {e}")).style(t.error), inner);
-                    return;
-                }
-            },
+            Some(PreviewFile::Failed(e)) => {
+                f.render_widget(message(format!("cannot read: {e}"), t.error), inner);
+                return;
+            }
+            Some(PreviewFile::Loading) | None => {
+                f.render_widget(message("loading…".into(), t.dim), inner);
+                return;
+            }
         },
     };
     if buf.binary {
@@ -1060,8 +1074,7 @@ fn draw_picker_preview(f: &mut Frame, app: &App, area: Rect) {
     }
     let rows = inner.height as usize;
     let target = item.pos.map(|(l, _)| l);
-    let anchor = target.unwrap_or(0).saturating_sub(rows / 3) as isize + p.preview_scroll;
-    let first = anchor.clamp(0, buf.line_count().saturating_sub(1) as isize) as usize;
+    let (first, _) = preview_window(target, rows, buf.line_count(), p.preview_scroll);
     f.render_widget(Paragraph::new(preview_lines(app, &buf, first, rows, inner.width as usize, target)), inner);
 }
 
@@ -1091,10 +1104,11 @@ fn draw_hover(f: &mut Frame, app: &App, code: Rect, hits: &mut Vec<Region>) {
     .title_bottom(Line::from(Span::styled(hint, t.dim)));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    hits.push(Region::new(area, HitTarget::Hover { max_scroll: body.len().saturating_sub(inner.height as usize) }));
+    let max_scroll = body.len().saturating_sub(inner.height as usize);
+    hits.push(Region::new(area, HitTarget::Hover { max_scroll }));
     let lines: Vec<Line> = body
         .iter()
-        .skip(h.scroll)
+        .skip(h.scroll.min(max_scroll))
         .map(|(s, doc)| {
             let st = if *doc {
                 t.popup.patch(t.syntax(crate::model::HighlightKind::DocComment))
@@ -1111,7 +1125,7 @@ fn draw_hover(f: &mut Frame, app: &App, code: Rect, hits: &mut Vec<Region>) {
 fn draw_help(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let Some(Overlay::Help { scroll }) = &app.overlay else { return };
     let t = &app.theme;
-    let r = centered(area, 100, area.height.saturating_sub(4));
+    let r = centered(area, HELP_WIDTH, area.height.saturating_sub(4));
     f.render_widget(Clear, r);
     let block = pane_block(t, vec![Span::styled(" Key bindings ", t.title_focus)], None, true)
         .style(t.popup)
@@ -1140,14 +1154,7 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
         lines.push(Line::from(""));
     }
     lines.push(Line::from(Span::styled("In panes", t.matched.add_modifier(Modifier::UNDERLINED))));
-    for s in [
-        "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
-        "  Drawer: j/k move · Enter open · / filter (!text excludes) · [ ] switch tab · q close",
-        "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
-        "  Mouse: wheel scrolls · click focuses, places the cursor, or opens · Ctrl+click or Alt+click = gd",
-        "         drag selects (y copies) · Shift+drag uses the terminal's own selection · :mouse toggles",
-        "  Commands: :N  :e(dit)  :reload  :reindex  :theme [name]  :mouse [on|off]  :sticky  :rnu  :noh  :q",
-    ] {
+    for s in PANE_HELP {
         lines.push(Line::from(Span::styled(s, t.popup)));
     }
     let max_scroll = lines.len().saturating_sub(inner.height as usize);
@@ -1156,10 +1163,39 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), inner);
 }
 
+/// Width of the help overlay, borders included.
+const HELP_WIDTH: u16 = 100;
+
+/// The help overlay's "In panes" section. Each line fits inside the overlay
+/// (`HELP_WIDTH` minus the borders).
+const PANE_HELP: [&str; 7] = [
+    "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
+    "  Drawer: j/k move · Enter open · / filter (!text excludes) · [ ] switch tab · q close",
+    "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
+    "  Mouse: wheel scrolls · click focuses, places the cursor, or opens · Ctrl/Alt+click = gd",
+    "         drag selects (y copies) · Shift+drag uses the terminal's own selection · :mouse toggles",
+    "  Commands: :N  :e(dit)  :reload  :reindex  :sticky  :rnu  :noh  :q",
+    "            :theme [name]  :mouse [on|off]",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::theme::{ColorMode, Theme};
+
+    #[test]
+    fn help_lines_fit_inside_the_help_overlay() {
+        use unicode_width::UnicodeWidthStr;
+        let inner = usize::from(HELP_WIDTH) - 2;
+        for s in PANE_HELP {
+            assert!(s.width() <= inner, "{} columns > {inner}: {s}", s.width());
+        }
+        for b in BINDINGS {
+            // `draw_help` pads the keys to 24 columns after a 2-column indent.
+            let row = 2 + b.keys.replace(' ', "").width().max(24) + b.desc.width();
+            assert!(row <= inner, "{row} columns > {inner}: {} {}", b.keys, b.desc);
+        }
+    }
 
     #[test]
     fn styled_line_clips_and_sanitizes() {
@@ -1195,7 +1231,10 @@ mod tests {
         let spans = styled_line(&line, &[], &theme, Style::default(), line.len() - 150, 150, 4, &overlays);
         let took = t.elapsed();
         assert_eq!(spans.iter().map(|s| s.content.chars().count()).sum::<usize>(), 150);
-        assert!(took < std::time::Duration::from_millis(100), "styled_line took {took:?}");
+        assert!(
+            took < std::time::Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 100 }),
+            "styled_line took {took:?}"
+        );
         // Same text and styles as a straightforward render of the visible part.
         let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, &line[line.len() - 150..]);

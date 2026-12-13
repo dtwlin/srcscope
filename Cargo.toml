@@ -24,6 +24,7 @@ grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+log = "0.4"
 ratatui = { version = "0.30", features = ["crossterm_0_29"] }
 rayon = "1.12"
 regex = "1.13"
@@ -51,3 +52,7 @@ libc = "0.2"
 
 [profile.release]
 lto = "thin"
+
+[lints.rust]
+# `cargo llvm-cov` builds with `--cfg coverage`; timing tests allow for its overhead.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage)"] }

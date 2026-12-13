@@ -103,28 +103,80 @@ fn pick(configured: usize, auto: usize) -> usize {
     if configured == 0 { auto } else { configured.min(64) }
 }
 
-/// Loads the config file. A missing file yields defaults; a malformed file yields
-/// defaults plus an error message for the status bar. Without `$HOME` or
-/// `$XDG_CONFIG_HOME` no config file is read (there is no safe default location).
-pub fn load(path_override: Option<&Path>) -> (Config, Option<String>) {
+/// Loads the config file. A missing file yields defaults. Problems never discard the whole
+/// file: a TOML syntax error falls back to defaults, while an unknown section or key, or an
+/// invalid value, is skipped and every other setting is kept. Returns the configuration and
+/// one warning per skipped item. Without `$HOME` or `$XDG_CONFIG_HOME` no config file is
+/// read (there is no safe default location).
+pub fn load(path_override: Option<&Path>) -> (Config, Vec<String>) {
+    load_from(path_override, config_dir().as_deref())
+}
+
+/// [`load`] with the configuration directory passed in, so tests need not change the
+/// process environment.
+fn load_from(path_override: Option<&Path>, dir: Option<&Path>) -> (Config, Vec<String>) {
     let path = match path_override {
         Some(p) => p.to_path_buf(),
-        None => match config_dir() {
+        None => match dir {
             Some(d) => d.join("config.toml"),
-            None => return (Config::default(), None),
+            None => return (Config::default(), Vec::new()),
         },
     };
     match std::fs::read_to_string(&path) {
-        Ok(text) => match toml::from_str::<Config>(&text) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => {
-                let first = e.to_string().lines().next().unwrap_or("parse error").to_string();
-                (Config::default(), Some(format!("config.toml ignored: {first}")))
-            }
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path_override.is_none() => (Config::default(), None),
-        Err(e) => (Config::default(), Some(format!("cannot read {}: {e}", path.display()))),
+        Ok(text) => parse_tolerant(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path_override.is_none() => {
+            (Config::default(), Vec::new())
+        }
+        Err(e) => (Config::default(), vec![format!("cannot read {}: {e}", path.display())]),
     }
+}
+
+/// Parses configuration text, keeping every valid setting (see [`load`]).
+pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
+    let first_line = |e: &dyn std::fmt::Display| e.to_string().lines().next().unwrap_or("invalid").trim().to_string();
+    let table = match text.parse::<toml::Table>() {
+        Ok(t) => t,
+        Err(e) => return (Config::default(), vec![format!("config.toml ignored: {}", first_line(&e))]),
+    };
+    let mut warnings = Vec::new();
+    let mut clean = toml::Table::new();
+    for (section, value) in table {
+        let toml::Value::Table(entries) = value else {
+            warnings.push(format!("config.toml: `{section}` is not a [section]; ignored"));
+            continue;
+        };
+        if let Err(e) = probe(&section, toml::Table::new()) {
+            warnings.push(format!("config.toml: [{section}]: {}; ignored", first_line(&e)));
+            continue;
+        }
+        let mut kept = toml::Table::new();
+        for (key, value) in entries {
+            let mut single = toml::Table::new();
+            single.insert(key.clone(), value.clone());
+            match probe(&section, single) {
+                Ok(()) => {
+                    kept.insert(key, value);
+                }
+                Err(e) => warnings.push(format!("config.toml: [{section}] {key}: {}; ignored", first_line(&e))),
+            }
+        }
+        clean.insert(section, toml::Value::Table(kept));
+    }
+    match Config::deserialize(clean) {
+        Ok(cfg) => (cfg, warnings),
+        Err(e) => {
+            warnings.push(format!("config.toml ignored: {}", first_line(&e)));
+            (Config::default(), warnings)
+        }
+    }
+}
+
+/// Deserializes a configuration holding only `[section]` with `entries`. Every field has a
+/// default, so this fails only for an unknown section or key, or an invalid value.
+fn probe(section: &str, entries: toml::Table) -> Result<(), toml::de::Error> {
+    let mut t = toml::Table::new();
+    t.insert(section.to_string(), toml::Value::Table(entries));
+    Config::deserialize(t).map(|_| ())
 }
 
 /// `$VAR` if it is an absolute path, else the platform default under `$HOME`, then
@@ -195,13 +247,69 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_keys_with_message() {
+    fn skips_only_the_invalid_parts_of_a_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[ui]\nthme = \"x\"\n").unwrap();
-        let (cfg, err) = load(Some(&path));
+        std::fs::write(
+            &path,
+            "[ui]\nthme = \"x\"\ntheme = \"tokyonight\"\ntab_width = \"four\"\nmouse = false\n\
+             [future]\nflag = true\n[index]\nexclude = [\"vendor/\"]\nstray = 1\n",
+        )
+        .unwrap();
+        let (cfg, warnings) = load(Some(&path));
+        assert_eq!(cfg.ui.theme, "tokyonight", "valid keys next to an unknown one are kept");
+        assert!(!cfg.ui.mouse);
+        assert_eq!(cfg.ui.tab_width, 4, "an invalid value falls back to its default");
+        assert_eq!(cfg.index.exclude, vec!["vendor/"]);
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        for needle in ["[ui] thme", "[ui] tab_width", "[future]", "[index] stray"] {
+            assert!(warnings.iter().any(|w| w.contains(needle)), "missing warning for {needle}: {warnings:?}");
+        }
+
+        let (cfg, warnings) = parse_tolerant("[ui\ntheme = 1");
         assert_eq!(cfg.ui.theme, "ansi");
-        assert!(err.unwrap().contains("config.toml ignored"));
+        assert!(warnings[0].contains("config.toml ignored"), "{warnings:?}");
+        let (_, warnings) = parse_tolerant("ui = 3\n");
+        assert!(warnings[0].contains("not a [section]"), "{warnings:?}");
+        let (cfg, warnings) = parse_tolerant("");
+        assert!(warnings.is_empty());
+        assert!(cfg.ui.mouse);
+    }
+
+    #[test]
+    fn config_file_is_optional_at_the_default_location() {
+        assert_eq!(load_from(None, None).1, Vec::<String>::new(), "no config directory");
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, warnings) = load_from(None, Some(dir.path()));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.ui.theme, "ansi");
+        std::fs::write(dir.path().join("config.toml"), "[ui]\ntheme = \"tokyonight\"\n").unwrap();
+        let (cfg, warnings) = load_from(None, Some(dir.path()));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.ui.theme, "tokyonight", "config.toml in the config directory is read");
+    }
+
+    #[test]
+    fn unusable_config_files_fall_back_to_defaults_with_a_warning() {
+        let expect_warning = |(cfg, warnings): (Config, Vec<String>), needle: &str| {
+            assert_eq!(cfg.ui.theme, "ansi", "defaults apply ({needle})");
+            assert!(warnings.len() == 1 && warnings[0].contains(needle), "want {needle:?}: {warnings:?}");
+        };
+        // A directory where the file should be cannot be read.
+        let unreadable = tempfile::tempdir().unwrap();
+        let file = unreadable.path().join("config.toml");
+        std::fs::create_dir(&file).unwrap();
+        expect_warning(load_from(None, Some(unreadable.path())), &format!("cannot read {}", file.display()));
+        expect_warning(load_from(Some(&file), None), &format!("cannot read {}", file.display()));
+        // A TOML syntax error discards the whole file, even the settings before it.
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join("config.toml"), "[ui]\ntheme = \"tokyonight\"\n[index\n").unwrap();
+        expect_warning(load_from(None, Some(broken.path())), "config.toml ignored");
+        // An explicit --config path must exist; the default file is no fallback.
+        let valid = tempfile::tempdir().unwrap();
+        std::fs::write(valid.path().join("config.toml"), "[ui]\ntheme = \"tokyonight\"\n").unwrap();
+        let missing = valid.path().join("missing.toml");
+        expect_warning(load_from(Some(&missing), Some(valid.path())), &format!("cannot read {}", missing.display()));
     }
 
     #[test]

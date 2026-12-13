@@ -1,0 +1,222 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use regex::Regex;
+
+use super::{App, AppEvent, Focus, Level, Prompt, PromptKind};
+use crate::index::search::{self, Hit, SearchKind, SearchRequest, SearchResult};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    References,
+    Grep,
+}
+
+#[derive(Default)]
+pub struct ResultList {
+    pub query: String,
+    /// Highlights matches of `query` in result lines; compiled once per search.
+    pub highlight: Option<Regex>,
+    pub hits: Vec<Hit>,
+    pub view: Vec<usize>,
+    pub hidden: usize,
+    pub sel: usize,
+    pub filter: String,
+    pub busy: bool,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub req: u64,
+}
+
+impl ResultList {
+    pub(super) fn rebuild_view(&mut self, hide_comments: bool) {
+        let (neg, needle) = match self.filter.strip_prefix('!') {
+            Some(n) => (true, n),
+            None => (false, self.filter.as_str()),
+        };
+        self.hidden = 0;
+        self.view.clear();
+        for (i, h) in self.hits.iter().enumerate() {
+            if hide_comments && h.in_comment_or_string == Some(true) {
+                self.hidden += 1;
+                continue;
+            }
+            if !needle.is_empty() {
+                let hit = h.rel_path.contains(needle) || h.text.contains(needle);
+                if hit == neg {
+                    continue;
+                }
+            }
+            self.view.push(i);
+        }
+        self.sel = self.sel.min(self.view.len().saturating_sub(1));
+    }
+
+    pub fn selected(&self) -> Option<&Hit> {
+        self.view.get(self.sel).and_then(|&i| self.hits.get(i))
+    }
+}
+
+#[derive(Default)]
+pub struct Drawer {
+    pub tab: Option<Tab>,
+    pub refs: ResultList,
+    pub grep: ResultList,
+}
+
+impl Drawer {
+    pub fn active(&self) -> Tab {
+        self.tab.unwrap_or(Tab::References)
+    }
+    pub fn list(&self, tab: Tab) -> &ResultList {
+        match tab {
+            Tab::References => &self.refs,
+            Tab::Grep => &self.grep,
+        }
+    }
+    pub(super) fn list_mut(&mut self, tab: Tab) -> &mut ResultList {
+        match tab {
+            Tab::References => &mut self.refs,
+            Tab::Grep => &mut self.grep,
+        }
+    }
+}
+
+impl App {
+    pub(super) fn find_references(&mut self) {
+        let Some((buf, s, e)) = self.ident_under_cursor() else {
+            return self.toast(Level::Info, "no identifier under the cursor".into());
+        };
+        let name = buf.line(self.code.cur.line)[s..e].to_string();
+        self.start_search(Tab::References, SearchKind::Word(name));
+    }
+
+    pub(super) fn start_search(&mut self, tab: Tab, kind: SearchKind) {
+        if let Some(c) = self.search_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.drawer.refs.busy = false;
+        self.drawer.grep.busy = false;
+        let req = self.next_req();
+        let query = match &kind {
+            SearchKind::Word(w) | SearchKind::Regex(w) => w.clone(),
+        };
+        let highlight = match &kind {
+            SearchKind::Word(w) => format!(r"\b{}\b", regex::escape(w)),
+            SearchKind::Regex(r) if r.chars().any(char::is_uppercase) => r.clone(),
+            SearchKind::Regex(r) => format!("(?i){r}"),
+        };
+        let highlight = regex::RegexBuilder::new(&highlight).size_limit(4 << 20).dfa_size_limit(4 << 20).build().ok();
+        let list = self.drawer.list_mut(tab);
+        *list = ResultList { query, highlight, busy: true, req, ..Default::default() };
+        self.drawer.tab = Some(tab);
+        self.layout.drawer = true;
+        self.focus = Focus::Drawer;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Some(cancel.clone());
+        let request = SearchRequest {
+            root: self.root.clone(),
+            kind,
+            excludes: self.cfg.index.exclude.clone(),
+            threads: self.cfg.performance.grep_threads(),
+            max_total: 2000,
+            max_per_file: 50,
+        };
+        let tx = self.tx.clone();
+        let max_bytes = self.cfg.index.max_file_size_bytes;
+        let _ = std::thread::Builder::new().name("srcscope-search".into()).spawn(move || {
+            let mut result = search::search(&request, &cancel);
+            if tab == Tab::References
+                && let Ok(r) = &mut result
+            {
+                search::classify_hits(&request.root, &mut r.hits, 150, max_bytes, Duration::from_millis(400), &cancel);
+            }
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(AppEvent::Searched { req, tab, result });
+            }
+        });
+    }
+
+    pub(super) fn handle_search_result(&mut self, req: u64, tab: Tab, result: Result<SearchResult, String>) {
+        let list = self.drawer.list_mut(tab);
+        if list.req != req {
+            return;
+        }
+        list.busy = false;
+        match result {
+            Ok(r) => {
+                list.hits = r.hits;
+                list.truncated = r.truncated;
+                list.sel = 0;
+                list.rebuild_view(tab == Tab::References);
+            }
+            Err(e) => list.error = Some(e),
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn step_hit(&mut self, delta: isize) {
+        let tab = self.drawer.active();
+        let list = self.drawer.list_mut(tab);
+        if list.view.is_empty() {
+            return self.toast(Level::Info, "no results in the drawer".into());
+        }
+        let len = list.view.len() as isize;
+        list.sel = ((list.sel as isize + delta).rem_euclid(len)) as usize;
+        self.layout.drawer = true;
+        self.open_selected_hit(false);
+    }
+
+    pub(super) fn open_selected_hit(&mut self, focus_code: bool) {
+        let tab = self.drawer.active();
+        let Some(hit) = self.drawer.list(tab).selected().cloned() else { return };
+        let path = self.root.join(hit.rel_path.as_ref());
+        self.jump_to(&path, hit.line as usize, hit.col as usize);
+        if focus_code {
+            self.focus = Focus::Code;
+        }
+    }
+
+    // ----- drawer ------------------------------------------------------------------------
+
+    pub(super) fn drawer_key(&mut self, key: KeyEvent) -> bool {
+        let tab = self.drawer.active();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = (self.layout.drawer_height as usize).saturating_sub(4).max(1);
+        let list = self.drawer.list_mut(tab);
+        let n = list.view.len();
+        match (key.code, ctrl) {
+            (KeyCode::Char('j') | KeyCode::Down, false) => list.sel = (list.sel + 1).min(n.saturating_sub(1)),
+            (KeyCode::Char('k') | KeyCode::Up, false) => list.sel = list.sel.saturating_sub(1),
+            (KeyCode::Char('d'), true) => list.sel = (list.sel + page / 2).min(n.saturating_sub(1)),
+            (KeyCode::Char('u'), true) => list.sel = list.sel.saturating_sub(page / 2),
+            (KeyCode::Char('g'), false) => list.sel = 0,
+            (KeyCode::Char('G'), false) => list.sel = n.saturating_sub(1),
+            (KeyCode::Enter, false) => self.open_selected_hit(true),
+            (KeyCode::Char('/'), false) => {
+                let text = list.filter.clone();
+                self.prompt = Some(Prompt { kind: PromptKind::Filter, text });
+            }
+            (KeyCode::Char('['), false) | (KeyCode::Char(']'), false) => {
+                self.drawer.tab = Some(if tab == Tab::References { Tab::Grep } else { Tab::References });
+            }
+            (KeyCode::Esc, false) => self.focus = Focus::Code,
+            (KeyCode::Char('q'), false) => {
+                self.layout.drawer = false;
+                self.focus = Focus::Code;
+            }
+            _ => return false,
+        }
+        self.dirty = true;
+        true
+    }
+
+    pub(super) fn apply_filter(&mut self, filter: String) {
+        let tab = self.drawer.active();
+        let list = self.drawer.list_mut(tab);
+        list.filter = filter;
+        list.rebuild_view(tab == Tab::References);
+    }
+}

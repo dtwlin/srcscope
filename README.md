@@ -40,7 +40,8 @@ repository you are reading.
 ## Install
 
 Requirements: Rust 1.90 or newer and a C compiler (the Tree-sitter grammars and the
-bundled SQLite are compiled from source). Linux, macOS, and WSL are supported.
+bundled SQLite are compiled from source). Linux is the primary platform; CI also builds
+and runs the test suite on macOS. WSL is expected to behave like Linux but is not tested.
 
 ```sh
 cargo install --path .
@@ -108,7 +109,8 @@ Firmware `func name`.
 
 ## Configuration
 
-`$XDG_CONFIG_HOME/srcscope/config.toml` (usually `~/.config/srcscope/config.toml`):
+`$XDG_CONFIG_HOME/srcscope/config.toml` (usually `~/.config/srcscope/config.toml`; on
+macOS without `XDG_CONFIG_HOME`, `~/Library/Application Support/srcscope/config.toml`):
 
 ```toml
 [editor]
@@ -135,11 +137,32 @@ interactive_threads = 0
 
 Files listed in `.gitignore` and `.srcscopeignore` are skipped.
 
+A problem in `config.toml` never discards the whole file: an unknown section or key, or
+an invalid value, is skipped with a warning in the status bar, and every other setting
+still applies. Only a TOML syntax error falls back to the defaults.
+
+## Diagnostics
+
+srcscope writes no log by default. To record one, pass `--log-file PATH`, or set
+`SRCSCOPE_LOG` to `error`, `warn`, `info`, `debug`, or `trace` (with `SRCSCOPE_LOG` alone,
+the log goes to `srcscope.log` in the state directory listed below). The log holds
+srcscope's own messages only, with control characters made visible. It is created
+readable by you only, and past 8 MiB it is renamed to `srcscope.log.old` (or `PATH.old`)
+and started afresh. Please attach it when reporting a bug.
+
 ## Data stored on your machine
 
-- Index cache: `$XDG_CACHE_HOME/srcscope/<workspace-hash>/` (safe to delete; rebuilt
-  on demand, or run with `--reindex`).
-- Session (last position, bookmarks, jump history): `$XDG_STATE_HOME/srcscope/sessions/`.
+Directories follow the XDG variables when they are set; the defaults are shown for
+Linux and macOS.
+
+- Index cache: `$XDG_CACHE_HOME/srcscope/` (`~/.cache/srcscope/`;
+  macOS: `~/Library/Caches/srcscope/`), one subdirectory per workspace. Safe to delete;
+  it is rebuilt on demand, or run with `--reindex`.
+- Session (last position, bookmarks, jump history): `sessions/` in the state directory,
+  `$XDG_STATE_HOME/srcscope/` (`~/.local/state/srcscope/`;
+  macOS: `~/Library/Application Support/srcscope/`).
+- Diagnostic log, only when requested: `srcscope.log` in the state directory (see
+  [Diagnostics](#diagnostics)).
 
 ## Development
 
@@ -148,7 +171,10 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+CI (`.github/workflows/ci.yml`) runs rustfmt, clippy, the tests on Linux and macOS, a
+build with the minimum supported Rust version, and `cargo deny` license and source checks,
+plus a security advisory report that does not fail the build. See
+[CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 

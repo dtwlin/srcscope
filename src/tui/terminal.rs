@@ -98,8 +98,11 @@ pub fn terminated() -> bool {
 
 /// Conventional shell exit code (`128 + signal`) when terminated by a signal.
 pub fn termination_exit_code() -> Option<u8> {
-    let sig = TERMINATE_SIGNAL.load(Ordering::Relaxed);
-    (sig > 0).then(|| 128u8.saturating_add(sig as u8))
+    exit_code_for_signal(TERMINATE_SIGNAL.load(Ordering::Relaxed))
+}
+
+fn exit_code_for_signal(sig: i32) -> Option<u8> {
+    (sig > 0).then(|| 128u8.saturating_add(u8::try_from(sig).unwrap_or(u8::MAX)))
 }
 
 #[cfg(unix)]
@@ -138,30 +141,52 @@ pub fn tty_hung_up() -> bool {
     #[cfg(unix)]
     {
         let mask = TTY_FDS.load(Ordering::Relaxed);
-        if mask == 0 {
-            return false;
-        }
-        let mut pfds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 2];
+        let mut fds = [0; 2];
         let mut n = 0usize;
         if (mask & 1) != 0 {
-            pfds[n].fd = libc::STDIN_FILENO;
+            fds[n] = libc::STDIN_FILENO;
             n += 1;
         }
         if (mask & 2) != 0 {
-            pfds[n].fd = libc::STDOUT_FILENO;
+            fds[n] = libc::STDOUT_FILENO;
             n += 1;
         }
-        // SAFETY: valid `pollfd` slice of length `n` with `timeout = 0` (non-blocking).
-        let r = unsafe { libc::poll(pfds.as_mut_ptr(), n as libc::nfds_t, 0) };
-        if r <= 0 {
-            return false;
-        }
-        pfds[..n].iter().any(|p| (p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0)
+        n > 0 && fds_hung_up(&fds[..n])
     }
     #[cfg(not(unix))]
     {
         false
     }
+}
+
+/// True when any of `fds` (all terminals when recorded) is no longer usable.
+///
+/// This is a fallback for a terminal that went away without delivering `SIGHUP` (for
+/// example when `SIGHUP` is ignored); normally the `SIGHUP` handler ends the session.
+/// Linux makes terminal ioctls fail after a hang-up, so `isatty()` turns false, and
+/// `poll(2)` reports `POLLHUP`. macOS does not support `poll(2)` on terminal devices (it
+/// reports `POLLNVAL` for a healthy terminal), so `poll` is consulted only on Linux, and on
+/// macOS a hang-up may only be detected through `SIGHUP`.
+#[cfg(unix)]
+fn fds_hung_up(fds: &[libc::c_int]) -> bool {
+    // SAFETY: `isatty` is a non-blocking query on a descriptor number.
+    if fds.iter().any(|&fd| unsafe { libc::isatty(fd) } != 1) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut pfds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 2];
+        let n = fds.len().min(pfds.len());
+        for (p, &fd) in pfds.iter_mut().zip(fds) {
+            p.fd = fd;
+        }
+        // SAFETY: valid `pollfd` slice of length `n` with `timeout = 0` (non-blocking).
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), n as libc::nfds_t, 0) };
+        if r > 0 && pfds[..n].iter().any(|p| (p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Installs async-signal-safe handlers for termination signals (`SIGINT`, `SIGTERM`,
@@ -290,6 +315,7 @@ pub fn install_panic_hook() {
             text.push('…');
         }
         let thread = std::thread::current();
+        log::error!("panic on thread '{}': {text}", thread.name().unwrap_or("unnamed"));
         if thread.name() == Some("main") {
             leave_tui();
             let mut err = std::io::stderr();
@@ -432,6 +458,91 @@ pub fn drain_pending_events() {
     while matches!(event::poll(Duration::ZERO), Ok(true)) {
         if event::read().is_err() {
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_mode_requests_buttons_drag_and_sgr_but_not_all_motion() {
+        let mut s = String::new();
+        crossterm::Command::write_ansi(&EnableMouse, &mut s).unwrap();
+        assert_eq!(s, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        assert!(!s.contains("1003"), "all-motion tracking floods the input thread");
+    }
+
+    #[test]
+    fn signal_exit_codes_follow_shell_convention() {
+        assert_eq!(exit_code_for_signal(0), None);
+        assert_eq!(exit_code_for_signal(-1), None);
+        assert_eq!(exit_code_for_signal(15), Some(143));
+        assert_eq!(exit_code_for_signal(2), Some(130));
+        assert_eq!(exit_code_for_signal(1000), Some(255));
+    }
+
+    /// A healthy terminal must never look hung up: on platforms whose `poll(2)` rejects
+    /// terminal devices, a false positive would make srcscope quit right after starting.
+    #[cfg(unix)]
+    #[test]
+    fn hangup_check_accepts_a_live_terminal() {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: valid out-pointers; null name, termios, and window size are allowed.
+        let r = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut::<libc::termios>(),
+                std::ptr::null_mut::<libc::winsize>(),
+            )
+        };
+        assert_eq!(r, 0, "openpty: {}", std::io::Error::last_os_error());
+        assert!(!fds_hung_up(&[slave]), "a live terminal was reported as hung up");
+        assert!(fds_hung_up(&[-1]), "an invalid descriptor is not a usable terminal");
+        // SAFETY: closing descriptors returned by openpty.
+        unsafe { libc::close(master) };
+        // SAFETY: closing a descriptor returned by openpty.
+        unsafe { libc::close(slave) };
+    }
+
+    /// Closing the PTY master (the terminal window closed, SSH dropped) hangs up the slave.
+    /// Linux only: on macOS `fds_hung_up` cannot detect this (it does not use `poll` there).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hangup_check_detects_a_closed_master() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::time::Instant;
+        // Close-on-exec from the start (unlike `openpty`), so a process spawned by a
+        // concurrent test cannot inherit the master and keep it open after it is closed here.
+        let open = |path: &std::ffi::CStr| {
+            // SAFETY: a valid NUL-terminated path.
+            let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+            assert!(fd >= 0, "open {path:?}: {}", std::io::Error::last_os_error());
+            // SAFETY: a fresh descriptor, owned from here on.
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        let master = open(c"/dev/ptmx");
+        let mut name = [0 as libc::c_char; 128];
+        // SAFETY: a valid descriptor, and a buffer of the given length.
+        let ready = unsafe {
+            libc::grantpt(master.as_raw_fd()) == 0
+                && libc::unlockpt(master.as_raw_fd()) == 0
+                && libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) == 0
+        };
+        assert!(ready, "pty setup: {}", std::io::Error::last_os_error());
+        // SAFETY: `ptsname_r` succeeded, so `name` holds a NUL-terminated path.
+        let slave = open(unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) });
+        assert!(!fds_hung_up(&[slave.as_raw_fd()]), "a live terminal was reported as hung up");
+        drop(master);
+        // A child forked by a concurrent test holds a copy of the master until it execs, so
+        // the hang-up can trail the close by a moment.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !fds_hung_up(&[slave.as_raw_fd()]) {
+            assert!(Instant::now() < deadline, "closing the master did not hang up the slave");
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }

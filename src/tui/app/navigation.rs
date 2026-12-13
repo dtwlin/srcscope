@@ -1,0 +1,403 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::{App, Level, Overlay, PREVIEW_DEBOUNCE, PickItem, Picker, PickerKind};
+use crate::intel::{self, Candidate, Provenance, Site};
+use crate::model::LanguageId;
+use crate::nav::buffer::{DiskChange, SourceBuffer};
+use crate::nav::files;
+use crate::nav::jump_stack::Location;
+use crate::syntax::asm;
+use crate::text;
+use crate::tui::view::{self, Cursor};
+
+pub struct Hover {
+    pub title: String,
+    pub doc: Vec<String>,
+    pub sig: Vec<String>,
+    pub lang: LanguageId,
+    pub scroll: usize,
+    pub focused: bool,
+}
+
+pub struct Alternates {
+    pub name: String,
+    pub cands: Vec<Candidate>,
+    pub idx: usize,
+}
+
+#[derive(Clone)]
+pub struct PreviewTarget {
+    pub cand: Candidate,
+    pub provenance: Provenance,
+    pub total: usize,
+}
+
+#[derive(Default)]
+pub struct PreviewState {
+    pub due: Option<Instant>,
+    pub target: Option<PreviewTarget>,
+    pub key: Option<(PathBuf, usize, usize)>,
+}
+
+impl App {
+    // ----- opening files and jumping -------------------------------------------------
+
+    pub(super) fn record_jump(&mut self) {
+        if let Some(loc) = self.current_location() {
+            self.jumps.push(loc);
+        }
+    }
+
+    pub fn open_path(&mut self, path: &Path, at: Option<Cursor>, record: bool) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let Some(buf) = self.load_buffer(&path) else { return };
+        if record {
+            self.record_jump();
+        }
+        let same = self.code.buf.as_ref().is_some_and(|b| b.path == buf.path);
+        let cur = view::clamp(&buf, at.unwrap_or_default());
+        self.code.buf = Some(buf.clone());
+        self.code.cur = cur;
+        self.code.want_x = None;
+        self.code.visual = None;
+        self.drag = None;
+        if !same {
+            self.code.left = 0;
+            self.code.top = cur.line.saturating_sub(self.code.rows / 3);
+        }
+        self.ensure_syntax(&buf);
+        self.reveal_in_tree(&path);
+        self.preview_touch();
+        self.dirty = true;
+    }
+
+    pub(super) fn goto_location(&mut self, loc: &Location) {
+        self.open_path(&loc.path.clone(), Some(Cursor::new(loc.line, loc.col)), false);
+    }
+
+    pub(super) fn jump_to(&mut self, path: &Path, line: usize, col: usize) {
+        self.open_path(path, Some(Cursor::new(line, col)), true);
+        self.center_if_offscreen();
+    }
+
+    pub(super) fn center_if_offscreen(&mut self) {
+        let rows = self.code.rows.max(1);
+        let line = self.code.cur.line;
+        if line < self.code.top || line >= self.code.top + rows {
+            self.code.top = line.saturating_sub(rows / 2);
+        }
+    }
+
+    pub fn reload_active(&mut self, announce: bool) {
+        let Some(buf) = self.code.buf.clone() else { return };
+        match buf.disk_change() {
+            DiskChange::Unchanged => {
+                if announce {
+                    self.toast(Level::Info, format!("{} is unchanged", self.rel(&buf.path)));
+                }
+            }
+            DiskChange::Deleted => self.toast(Level::Warn, format!("{} was deleted on disk", self.rel(&buf.path))),
+            DiskChange::Changed => {
+                let prev_rev = buf.rev;
+                self.buffers.remove(&buf.path);
+                let cur = self.code.cur;
+                let top = self.code.top;
+                self.open_path(&buf.path, Some(cur), false);
+                if self.code.buf.as_ref().is_some_and(|b| b.rev != prev_rev) {
+                    self.code.top = top;
+                    if let Some(svc) = &self.index {
+                        svc.reindex(vec![buf.path.clone()]);
+                    }
+                    self.search_refresh();
+                    self.toast(Level::Info, format!("reloaded {}", self.rel(&buf.path)));
+                }
+            }
+        }
+    }
+
+    // ----- code intelligence -----------------------------------------------------------
+
+    pub(super) fn ident_under_cursor(&self) -> Option<(Arc<SourceBuffer>, usize, usize)> {
+        let buf = self.code.buf.clone()?;
+        let (s, e) = text::ident_at(buf.line(self.code.cur.line), self.code.cur.col, buf.lang)?;
+        Some((buf, s, e))
+    }
+
+    fn enclosing_scope(&self, buf: &SourceBuffer, line: usize) -> Option<(usize, usize)> {
+        let syn = self.syntax_for(buf)?;
+        syn.extract
+            .symbols
+            .iter()
+            .filter(|s| s.kind.is_callable() && s.start_line as usize <= line && line <= s.end_line as usize)
+            .min_by_key(|s| s.end_line - s.start_line)
+            .map(|s| (s.start_line as usize, s.end_line as usize))
+    }
+
+    /// Ranked candidates for the identifier under the cursor (excluding the cursor itself).
+    fn definition_candidates(&self, want_decl: bool) -> Option<(String, Vec<Candidate>, bool)> {
+        let (buf, s, e) = self.ident_under_cursor()?;
+        let line = buf.line(self.code.cur.line);
+        let name = line[s..e].to_string();
+        let (qualifier, role) = intel::analyze_site(line, s, e, buf.lang);
+        let rel = self.rel(&buf.path);
+        let empty = HashSet::new();
+        let imported = self.syntax_for(&buf).map(|i| &i.imported).unwrap_or(&empty);
+        let site = Site {
+            name: &name,
+            qualifier,
+            role,
+            from_rel: &rel,
+            from_lang: buf.lang,
+            imported,
+            want_declaration: want_decl,
+        };
+        let mut cands = intel::find_definitions(&self.arena, &self.root, &site);
+        let before = cands.len();
+        let cur_line = self.code.cur.line;
+        cands.retain(|c| !(c.path == buf.path && c.line == cur_line && c.col == s));
+        let at_definition = before != cands.len();
+        Some((name, cands, at_definition))
+    }
+
+    pub(super) fn goto_definition(&mut self, want_decl: bool) {
+        let Some(buf) = self.code.buf.clone() else { return };
+        let line = buf.line(self.code.cur.line).to_string();
+        if buf.lang == LanguageId::Assembly
+            && let Some((s, e)) = text::ident_at(&line, self.code.cur.col, LanguageId::Assembly)
+                .or_else(|| local_label_at(&line, self.code.cur.col))
+        {
+            let lines: Vec<&str> = (0..buf.line_count()).map(|i| buf.line(i)).collect();
+            if let Some((l, c)) = asm::resolve_local_label(&lines, self.code.cur.line, &line[s..e]) {
+                self.jump_to(&buf.path.clone(), l, c);
+                self.toast(Level::Info, Provenance::LocalLabel.label().into());
+                return;
+            }
+        }
+        let Some((name, cands, at_def)) = self.definition_candidates(want_decl) else {
+            return self.toast(Level::Info, "no identifier under the cursor".into());
+        };
+        if cands.is_empty() {
+            if at_def {
+                return self.toast(Level::Info, format!("already at the definition of '{name}' — gr finds references"));
+            }
+            let (_, s, _) = self.ident_under_cursor().unwrap_or((buf.clone(), 0, 0));
+            let scope = self.enclosing_scope(&buf, self.code.cur.line);
+            if let Some((l, c)) = intel::find_in_buffer(&buf, &name, (self.code.cur.line, s), scope) {
+                self.jump_to(&buf.path.clone(), l, c);
+                self.toast(Level::Info, format!("{} — not in the index", Provenance::InFile.label()));
+            } else {
+                let partial = if self.indexing() { " (indexing in progress; results may be partial)" } else { "" };
+                self.toast(Level::Warn, format!("no definition found for '{name}'{partial} — Space / to grep"));
+            }
+            return;
+        }
+        if intel::should_jump(&cands) {
+            let c = cands[0].clone();
+            let total = cands.len();
+            self.alternates = Some(Alternates { name: name.clone(), cands, idx: 0 });
+            self.jump_to(&c.path, c.line, c.col);
+            let extra = if total > 1 { format!(" 1/{total} — gL for alternates") } else { String::new() };
+            self.toast(Level::Info, format!("{}{extra}", Provenance::Heuristic.label()));
+        } else {
+            self.alternates = Some(Alternates { name: name.clone(), cands: cands.clone(), idx: 0 });
+            self.open_definition_picker(&name, cands);
+        }
+    }
+
+    pub(super) fn show_alternates(&mut self) {
+        match self.alternates.as_ref().map(|a| (a.name.clone(), a.cands.clone())) {
+            Some((name, cands)) if !cands.is_empty() => self.open_definition_picker(&name, cands),
+            _ => self.toast(Level::Info, "no alternates — use gd first".into()),
+        }
+    }
+
+    fn open_definition_picker(&mut self, name: &str, cands: Vec<Candidate>) {
+        let items: Vec<PickItem> = cands
+            .iter()
+            .map(|c| PickItem {
+                label: format!("{} {}", c.kind.label(), c.display_name()),
+                detail: format!(
+                    "{}:{}{}",
+                    c.rel_path,
+                    c.line + 1,
+                    if c.is_declaration { " (declaration)" } else { "" }
+                ),
+                path: Some(c.path.clone()),
+                pos: Some((c.line, c.col)),
+                theme: None,
+                matches: Vec::new(),
+            })
+            .collect();
+        self.overlay = Some(Overlay::Picker(Picker {
+            kind: PickerKind::Definitions,
+            title: format!("{} candidates for '{name}' — Heuristic (name match)", items.len()),
+            input: String::new(),
+            all: items.clone(),
+            items,
+            sel: 0,
+            req: 0,
+            busy: false,
+            preview_scroll: 0,
+            original_theme: None,
+        }));
+    }
+
+    pub(super) fn hover(&mut self) {
+        if let Some(Overlay::Hover(h)) = &mut self.overlay {
+            h.focused = true;
+            return;
+        }
+        let Some((name, cands, at_def)) = self.definition_candidates(false) else {
+            return self.toast(Level::Info, "no identifier under the cursor".into());
+        };
+        let target = if let Some(c) = cands.first() {
+            Some((
+                c.path.clone(),
+                c.line,
+                format!("{} {} — {}:{}", c.kind.label(), c.display_name(), c.rel_path, c.line + 1),
+                cands.len(),
+            ))
+        } else if at_def {
+            self.code.buf.as_ref().map(|b| (b.path.clone(), self.code.cur.line, format!("{name} — definition here"), 1))
+        } else {
+            None
+        };
+        let Some((path, line, title, total)) = target else {
+            return self.toast(Level::Info, format!("no indexed definition for '{name}'"));
+        };
+        let Some(buf) = self.load_buffer(&path) else { return };
+        let (doc, sig) = intel::doc_and_signature(&buf, line);
+        let suffix = if total > 1 {
+            format!(" · {} 1/{total}", Provenance::Heuristic.label())
+        } else {
+            format!(" · {}", Provenance::Heuristic.label())
+        };
+        self.overlay = Some(Overlay::Hover(Hover {
+            title: format!("{title}{suffix}"),
+            doc,
+            sig,
+            lang: buf.lang,
+            scroll: 0,
+            focused: false,
+        }));
+    }
+
+    pub(super) fn open_reference(&mut self) {
+        let Some(buf) = self.code.buf.clone() else { return };
+        let line = buf.line(self.code.cur.line);
+        let token = line[..]
+            .split(|c: char| c.is_whitespace() || "\"'<>()[]{},;".contains(c))
+            .scan(0usize, |pos, w| {
+                let start = *pos;
+                *pos += w.len() + 1;
+                Some((start, w))
+            })
+            .find(|(start, w)| *start <= self.code.cur.col && self.code.cur.col <= start + w.len())
+            .map(|(_, w)| w.to_string());
+        let Some(r) = files::parse_reference(line, buf.lang, token.as_deref()) else {
+            return self.toast(Level::Info, "no include or import on this line".into());
+        };
+        self.sort_files();
+        let found = files::resolve(&r, &buf.path, &self.root, &self.files);
+        self.open_file_choices(found, &format!("{r:?}"));
+    }
+
+    pub(super) fn toggle_header(&mut self) {
+        let Some(buf) = self.code.buf.clone() else { return };
+        self.sort_files();
+        let found = files::counterparts(&buf.path, &self.root, &self.files);
+        self.open_file_choices(found, "header/source counterpart");
+    }
+
+    fn open_file_choices(&mut self, found: Vec<PathBuf>, what: &str) {
+        match found.len() {
+            0 => self.toast(Level::Warn, format!("no file found for {what}")),
+            1 => {
+                self.open_path(&found[0], None, true);
+            }
+            _ => {
+                let items = found
+                    .iter()
+                    .map(|p| PickItem {
+                        label: self.rel(p),
+                        detail: String::new(),
+                        path: Some(p.clone()),
+                        pos: None,
+                        theme: None,
+                        matches: Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
+                self.overlay = Some(Overlay::Picker(Picker {
+                    kind: PickerKind::Definitions,
+                    title: format!("{} matches", items.len()),
+                    input: String::new(),
+                    all: items.clone(),
+                    items,
+                    sel: 0,
+                    req: 0,
+                    busy: false,
+                    preview_scroll: 0,
+                    original_theme: None,
+                }));
+            }
+        }
+    }
+
+    // ----- context preview (Space p) ----------------------------------------------------
+
+    pub(super) fn preview_touch(&mut self) {
+        if self.layout.preview {
+            self.preview.due = Some(Instant::now() + PREVIEW_DEBOUNCE);
+        }
+    }
+
+    pub(super) fn update_preview(&mut self) {
+        if !self.layout.preview {
+            return;
+        }
+        let Some(buf) = self.code.buf.clone() else { return };
+        let key = (buf.path.clone(), self.code.cur.line, self.code.cur.col);
+        if self.preview.key.as_ref() == Some(&key) {
+            return;
+        }
+        self.preview.key = Some(key);
+        let Some((_, cands, _)) = self.definition_candidates(false) else {
+            self.preview.target = None;
+            self.dirty = true;
+            return;
+        };
+        self.preview.target = cands.first().map(|c| PreviewTarget {
+            cand: c.clone(),
+            provenance: Provenance::Heuristic,
+            total: cands.len(),
+        });
+        if let Some(t) = self.preview.target.clone()
+            && let Some(b) = self.load_buffer(&t.cand.path)
+        {
+            self.ensure_syntax(&b);
+        }
+        self.dirty = true;
+    }
+}
+
+/// Numeric local label reference (`1f`, `2b`) at the cursor.
+pub(super) fn local_label_at(line: &str, col: usize) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    // Start on a character boundary: the cursor may sit on a multi-byte character.
+    let mut s = text::clamp_to_boundary(line, col.min(bytes.len().saturating_sub(1)));
+    while s > 0 && bytes[s - 1].is_ascii_alphanumeric() {
+        s -= 1;
+    }
+    let mut e = s;
+    while e < bytes.len() && bytes[e].is_ascii_alphanumeric() {
+        e += 1;
+    }
+    let tok = &line[s..e];
+    (tok.len() >= 2
+        && tok[..tok.len() - 1].bytes().all(|b| b.is_ascii_digit())
+        && matches!(tok.as_bytes()[tok.len() - 1], b'f' | b'b'))
+    .then_some((s, e))
+}

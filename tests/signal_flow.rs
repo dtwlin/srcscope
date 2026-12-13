@@ -40,6 +40,12 @@ fn openpty(cols: u16, rows: u16) -> (std::fs::File, OwnedFd) {
     unsafe { (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s)) }
 }
 
+/// Passes `LLVM_PROFILE_FILE` through the cleared environment: `cargo llvm-cov` uses it to
+/// tell instrumented binaries where to write their coverage profiles.
+fn coverage_env() -> Option<(&'static str, std::ffi::OsString)> {
+    std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v))
+}
+
 /// Starts srcscope on `src/main.c` of a small workspace, inside a new session whose
 /// controlling terminal is a fresh pty (like a terminal emulator would).
 fn spawn(extra_args: &[String]) -> Session {
@@ -63,6 +69,7 @@ fn spawn(extra_args: &[String]) -> Session {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("TERM", "xterm-256color")
         .env("MARKERS", &home)
+        .envs(coverage_env())
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave.try_clone().unwrap()));
@@ -239,6 +246,27 @@ fn sigint_restores_the_terminal() {
     assert!(find(&tail, MOUSE_OFF), "SIGINT left mouse reporting on");
 }
 
+#[test]
+fn log_file_option_writes_a_private_log() {
+    use std::os::unix::fs::PermissionsExt;
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("x.log");
+    // `spawn` clears the environment, so `SRCSCOPE_LOG` is unset and `--log-file` alone
+    // turns logging on.
+    let mut s = spawn(&["--log-file".into(), log.to_str().unwrap().into()]);
+    assert!(s.wait_for(ALT_ON, 0, 20), "srcscope did not start: {:?}", String::from_utf8_lossy(&s.since(0)));
+    assert!(s.wait_for(b"NORMAL", 0, 20), "no frame drawn");
+    s.send(b":q\r");
+    let status = s.wait_exit(10).expect("srcscope did not quit");
+    assert!(status.success(), "{status:?}");
+    let meta = std::fs::metadata(&log).expect("no log file was written");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600, "the log must be readable by its owner only");
+    let text = std::fs::read_to_string(&log).unwrap();
+    let startup = format!("logging to {}", log.display());
+    assert!(text.contains(&startup) && text.contains("workspace root"), "{text}");
+    assert!(!s.data.join("state/srcscope/srcscope.log").exists(), "the state directory got a log too");
+}
+
 /// Spawns srcscope on a fresh PTY whose sole master fd is owned directly by the caller, so
 /// dropping `master` genuinely closes the PTY master and triggers SIGHUP / POLLHUP.
 fn spawn_closeable(ignore_sighup: bool) -> (std::fs::File, Child, (tempfile::TempDir, tempfile::TempDir)) {
@@ -260,6 +288,7 @@ fn spawn_closeable(ignore_sighup: bool) -> (std::fs::File, Child, (tempfile::Tem
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("XDG_STATE_HOME", home.join("state"))
         .env("TERM", "xterm-256color")
+        .envs(coverage_env())
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave.try_clone().unwrap()));

@@ -1437,7 +1437,16 @@ SYM_FUNC_ALIAS(alias_point, entry_point)
             start.elapsed()
         };
         let elapsed = run().min(run());
-        assert!(elapsed.as_millis() < 500, "took {elapsed:?}");
+        // Debug builds on busy machines and coverage instrumentation (`cargo llvm-cov`) are
+        // several times slower; a quadratic slip is slower still.
+        let limit_ms = if cfg!(coverage) {
+            3_000
+        } else if cfg!(debug_assertions) {
+            1_500
+        } else {
+            500
+        };
+        assert!(elapsed.as_millis() < limit_ms, "took {elapsed:?}");
     }
 
     /// Many symbols on one long line: every symbol's signature is bounded, so memory and

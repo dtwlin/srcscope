@@ -71,7 +71,7 @@ fn run_inner(opts: AppOptions) -> Result<()> {
         }
         if let Some(text) = app.clipboard_request.take() {
             let mut out = std::io::stdout();
-            match crate::clipboard::copy(&text, &mut out) {
+            match crate::clipboard::copy(&text, &mut out, &terminal::terminated) {
                 Ok(crate::clipboard::Method::Osc52 { truncated: true }) => {
                     app.toast(app::Level::Warn, "copied first 64 KiB via OSC 52 (terminal limit)".into())
                 }

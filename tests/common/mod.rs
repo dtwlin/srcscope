@@ -63,8 +63,15 @@ pub fn fixture(open: &str) -> Fixture {
     };
     let app = App::new(opts, tx);
     let mut f = Fixture { _ws: ws, _data: data, root, app, rx };
-    assert!(f.pump(|a| matches!(a.index_progress(), Some((Phase::Done, ..))), 30), "index did not finish");
+    assert!(f.pump(index_done, 30), "index did not finish");
     f
+}
+
+/// True once indexing finished and the app has handled the service's final `Done` event.
+/// The progress flag reads `Done` before the queued batches reach the app, so waiting on
+/// the flag alone races with the event channel on slow or loaded machines.
+pub fn index_done(app: &App) -> bool {
+    matches!(app.index_progress(), Some((Phase::Done, ..))) && app.index_summary.is_some()
 }
 
 impl Fixture {

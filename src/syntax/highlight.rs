@@ -89,10 +89,7 @@ pub fn capture_kind(name: &str) -> Option<HighlightKind> {
         if kind.is_some() {
             return kind;
         }
-        match n.rfind('.') {
-            Some(i) => n = &n[..i],
-            None => return None,
-        }
+        n = &n[..n.rfind('.')?];
     }
 }
 
@@ -437,7 +434,8 @@ mod tests {
         let top = b.line_count() - 4;
         let t = std::time::Instant::now();
         let rows = sticky_headers(LanguageId::C, &tree, &b, top, 3);
-        assert!(t.elapsed() < std::time::Duration::from_millis(200), "took {:?}", t.elapsed());
+        let limit = std::time::Duration::from_millis(if cfg!(debug_assertions) { 1000 } else { 200 });
+        assert!(t.elapsed() < limit, "took {:?}", t.elapsed());
         // The innermost `max` scopes are kept, outermost first.
         assert_eq!(rows.len(), 3, "{rows:?}");
         assert!(rows.windows(2).all(|w| w[0] < w[1]) && rows[2] < top, "{rows:?}");
@@ -457,7 +455,10 @@ mod tests {
         for top in [0, 1000, 2000, 3950] {
             let t = std::time::Instant::now();
             let spans = highlight_tree(LanguageId::Rust, &tree, &b, top, top + 50);
-            assert!(t.elapsed() < std::time::Duration::from_millis(200), "top={top} took {:?}", t.elapsed());
+            // Linear behavior takes milliseconds; the bound only has to catch a quadratic
+            // regression (seconds), so it is loose for unoptimized builds on busy machines.
+            let limit = std::time::Duration::from_millis(if cfg!(debug_assertions) { 1000 } else { 200 });
+            assert!(t.elapsed() < limit, "top={top} took {:?}", t.elapsed());
             assert!(spans.iter().any(|s| !s.is_empty()), "top={top} produced no highlights");
         }
     }

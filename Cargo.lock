@@ -1682,6 +1682,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "log",
  "ratatui",
  "rayon",
  "regex",

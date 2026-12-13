@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::config::cache_dir;
-use crate::model::{FileExtract, LanguageId};
+use crate::model::{EdgeKind, ExtractedImport, FileExtract, LanguageId};
 use crate::nav::buffer::DiskStamp;
 use crate::util::{create_private_dir, fnv1a64_hex};
 
@@ -158,6 +158,7 @@ impl Store {
         match primary {
             Ok(s) => Ok(s),
             Err(primary) => {
+                log::warn!("index cache unavailable ({primary:#}); using a temporary index for this run");
                 let mut builder = tempfile::Builder::new();
                 builder.prefix("srcscope-index-");
                 #[cfg(unix)]
@@ -200,12 +201,15 @@ impl Store {
             // after an interrupted first index are built later by the index thread.
             if let Err(e) = init_schema(&db_path) {
                 if is_corrupt_sqlite_error(&e) {
+                    log::warn!("index database {} is corrupt; rebuilding it: {e:#}", db_path.display());
                     remove_db_files(&db_path);
                     init_schema(&db_path)?;
                 } else {
                     return Err(e);
                 }
             }
+        } else {
+            log::info!("index in {} is owned by another srcscope process; opening it read-only", dir.display());
         }
         let readers = Arc::new(ReaderPool::new(db_path.clone(), reader_conns.max(1)));
         Ok(Store { dir: dir.to_path_buf(), db_path, read_only, ephemeral: false, _lock: lock, readers, _temp: None })
@@ -232,6 +236,11 @@ impl Store {
 
     pub fn readers(&self) -> Arc<ReaderPool> {
         self.readers.clone()
+    }
+
+    /// A handle for read-only queries from any thread.
+    pub fn reader(&self) -> IndexReader {
+        IndexReader { pool: self.readers.clone() }
     }
 
     /// All file rows (empty when the database does not exist yet).
@@ -286,6 +295,9 @@ impl Store {
         let Some(mut conn) = self.readers.get()? else {
             return Ok(Some(HashMap::new()));
         };
+        // Its interrupt handle stays registered with the index service (which interrupts on
+        // shutdown), so this connection must not serve other queries afterwards.
+        conn.retire = true;
         {
             let mut slot = interrupts.lock().unwrap_or_else(|e| e.into_inner());
             slot.push(conn.get_interrupt_handle());
@@ -427,13 +439,19 @@ fn remove_stale_versions(dir: &Path, keep: &Path) {
 pub struct ReaderPool {
     path: PathBuf,
     max: usize,
-    state: Mutex<(Vec<Connection>, usize)>,
+    /// Idle connections, number of open connections (idle and borrowed), and the
+    /// generation: [`ReaderPool::clear`] starts a new one so connections borrowed before a
+    /// database reset are closed on return instead of reused.
+    state: Mutex<(Vec<Connection>, usize, u64)>,
     available: Condvar,
 }
 
 pub struct PooledConn<'a> {
     pool: &'a ReaderPool,
     conn: Option<Connection>,
+    generation: u64,
+    /// Close instead of returning to the pool (its interrupt handle was handed out).
+    retire: bool,
 }
 
 impl std::ops::Deref for PooledConn<'_> {
@@ -453,7 +471,13 @@ impl Drop for PooledConn<'_> {
     fn drop(&mut self) {
         if let Some(c) = self.conn.take() {
             let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.0.push(c);
+            if st.2 == self.generation && !self.retire {
+                st.0.push(c);
+            } else {
+                // Opened before a reset (it may still see the deleted database file), or
+                // retired: close it.
+                st.1 = st.1.saturating_sub(1);
+            }
             self.pool.available.notify_one();
         }
     }
@@ -461,15 +485,17 @@ impl Drop for PooledConn<'_> {
 
 impl ReaderPool {
     fn new(path: PathBuf, max: usize) -> ReaderPool {
-        ReaderPool { path, max, state: Mutex::new((Vec::new(), 0)), available: Condvar::new() }
+        ReaderPool { path, max, state: Mutex::new((Vec::new(), 0, 0)), available: Condvar::new() }
     }
 
-    /// Closes all idle pooled connections (used before deleting/recreating a corrupt DB).
+    /// Closes all idle pooled connections and retires borrowed ones (used before
+    /// deleting/recreating a corrupt DB).
     pub fn clear(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let closed = st.0.len();
         st.0.clear();
         st.1 = st.1.saturating_sub(closed);
+        st.2 = st.2.wrapping_add(1);
         self.available.notify_all();
     }
 
@@ -480,14 +506,15 @@ impl ReaderPool {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            let generation = st.2;
             if let Some(conn) = st.0.pop() {
-                return Ok(Some(PooledConn { pool: self, conn: Some(conn) }));
+                return Ok(Some(PooledConn { pool: self, conn: Some(conn), generation, retire: false }));
             }
             if st.1 < self.max {
                 st.1 += 1;
                 drop(st);
                 return match open_reader(&self.path) {
-                    Ok(conn) => Ok(Some(PooledConn { pool: self, conn: Some(conn) })),
+                    Ok(conn) => Ok(Some(PooledConn { pool: self, conn: Some(conn), generation, retire: false })),
                     Err(e) => {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.1 -= 1;
@@ -506,6 +533,101 @@ fn open_reader(path: &Path) -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON; PRAGMA mmap_size = 268435456;")?;
     Ok(conn)
+}
+
+/// A call, branch, or type reference recorded in the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallSite {
+    pub rel_path: String,
+    /// 0-based line and byte column of the callee name.
+    pub line: u32,
+    pub col: u32,
+    /// Receiver or path in front of the callee (`obj` in `obj.f()`).
+    pub qualifier: Option<String>,
+    pub kind: EdgeKind,
+    /// The function or method containing the call, when known.
+    pub caller: Option<String>,
+}
+
+/// Read-only queries against the persistent index. Cheap to clone and usable from any
+/// thread while the index service writes: each query runs on a pooled WAL reader and sees
+/// one consistent snapshot. Queries before the first index pass return nothing.
+///
+/// A reader belongs to the store it came from; after `:reindex` opens a new store, get a
+/// new reader from the new `IndexService`. Queries wait for a free pooled connection
+/// without a timeout, so run them on a worker thread, not the UI thread.
+///
+/// A query can fail while the index service rebuilds a corrupt database: the new file
+/// exists briefly before its tables do, so a concurrent query may report "no such
+/// table". Callers should treat an error as no results.
+#[derive(Clone)]
+pub struct IndexReader {
+    pool: Arc<ReaderPool>,
+}
+
+impl IndexReader {
+    /// Recorded call sites of `callee` (matched by name), ordered by file and position.
+    pub fn call_sites(&self, callee: &str, limit: usize) -> Result<Vec<CallSite>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        // Only kinds this build understands, so rows written by a newer version neither
+        // come back nor use up the limit.
+        let known: Vec<String> = EdgeKind::ALL.iter().map(|k| (*k as u8).to_string()).collect();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT f.rel_path, e.line, e.col, e.qualifier, e.edge_kind, s.name
+             FROM call_edges e
+             JOIN files f ON f.id = e.file_id
+             LEFT JOIN symbols s ON s.id = e.enclosing_symbol_id
+             WHERE e.callee_name = ?1 AND e.edge_kind IN ({})
+             ORDER BY f.rel_path, e.line, e.col
+             LIMIT ?2",
+            known.join(", ")
+        ))?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![callee, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rel_path, line, col, qualifier, kind, caller) = row?;
+            let Some(kind) = u8::try_from(kind).ok().and_then(EdgeKind::from_u8) else { continue };
+            out.push(CallSite {
+                rel_path,
+                line: u32::try_from(line).unwrap_or(0),
+                col: u32::try_from(col).unwrap_or(0),
+                qualifier,
+                kind,
+                caller,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Includes and imports recorded for `rel_path`, in source order.
+    pub fn imports(&self, rel_path: &str) -> Result<Vec<ExtractedImport>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let mut stmt = conn.prepare_cached(
+            "SELECT i.raw_path, i.imported_name, i.line, i.system
+             FROM file_imports i JOIN files f ON f.id = i.file_id
+             WHERE f.rel_path = ?1
+             ORDER BY i.line, i.id",
+        )?;
+        let rows = stmt.query_map(params![rel_path], |r| {
+            Ok(ExtractedImport {
+                raw_path: r.get(0)?,
+                imported_name: r.get(1)?,
+                line: u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                system: r.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
 }
 
 fn install_cancellable_busy_handler(conn: &mut Connection, cancel: Arc<AtomicBool>) -> rusqlite::Result<()> {
@@ -855,6 +977,181 @@ mod tests {
         assert!(second.read_only);
         assert!(second.writer().is_err());
         assert!(second.load_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reader_queries_calls_and_imports_and_retires_connections_after_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        let reader = store.reader();
+        assert!(reader.call_sites("x", 10).unwrap().is_empty(), "nothing indexed yet");
+        let mut w = store.writer().unwrap();
+        w.write_batch(&[file("b.rs", vec![sym("other", 0, None)]), file("a.rs", vec![sym("caller", 0, None)])])
+            .unwrap();
+        w.finish().unwrap();
+        let sites = reader.call_sites("x", 10).unwrap();
+        assert_eq!(sites.len(), 2, "{sites:?}");
+        assert_eq!(sites[0].rel_path, "a.rs", "ordered by path");
+        assert_eq!(sites[0].caller.as_deref(), Some("caller"));
+        assert_eq!((sites[0].line, sites[0].kind), (1, EdgeKind::Call));
+        assert_eq!(reader.call_sites("x", 1).unwrap().len(), 1, "limit is honored");
+        assert!(reader.call_sites("missing", 10).unwrap().is_empty());
+        let imports = reader.imports("a.rs").unwrap();
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0].raw_path, "a::b");
+        assert!(reader.imports("nope.rs").unwrap().is_empty());
+
+        // Connections opened before a reset may still see the deleted database file: an idle
+        // one is closed by the reset and a borrowed one when it is returned.
+        let pool = store.readers();
+        let idle = pool.get().unwrap().unwrap();
+        let held = pool.get().unwrap().unwrap();
+        drop(idle);
+        {
+            let st = pool.state.lock().unwrap();
+            assert_eq!((st.0.len(), st.1), (1, 2), "one idle and one borrowed connection");
+        }
+        drop(w);
+        store.reset_corrupt().unwrap();
+        drop(held);
+        {
+            let st = pool.state.lock().unwrap();
+            assert!(st.0.is_empty(), "a pre-reset connection must not be reused");
+            assert_eq!(st.1, 0, "closed connections must not stay counted as open");
+        }
+        let mut w = store.writer().unwrap();
+        w.write_batch(&[file("c.rs", vec![sym("fresh", 0, None)])]).unwrap();
+        let sites = reader.call_sites("x", 10).unwrap();
+        let sites: Vec<_> = sites.iter().map(|s| (s.rel_path.as_str(), s.caller.as_deref())).collect();
+        assert_eq!(sites, vec![("c.rs", Some("fresh"))], "queries after a reset see the new database");
+    }
+
+    /// Every edge kind comes back with its qualifier and caller, ordered by path, line, and
+    /// column whatever the insertion order; rows with an unknown stored kind are skipped.
+    #[test]
+    fn reader_call_sites_cover_every_kind_in_position_order_and_skip_unknown_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 1).unwrap();
+        let edge = |line, col, qualifier: Option<&str>, kind, enclosing| ExtractedCall {
+            callee: "target".into(),
+            qualifier: qualifier.map(Into::into),
+            line,
+            col,
+            kind,
+            enclosing,
+        };
+        let site = |rel_path: &str, line, col, qualifier: Option<&str>, kind, caller: Option<&str>| CallSite {
+            rel_path: rel_path.into(),
+            line,
+            col,
+            qualifier: qualifier.map(Into::into),
+            kind,
+            caller: caller.map(Into::into),
+        };
+        // b.rs is written first and its edge is on the earliest line; a.rs edges are written
+        // out of position order, around one with another callee.
+        let mut b = file("b.rs", vec![sym("b_caller", 0, None)]);
+        b.extract.calls = vec![edge(0, 0, Some("m"), EdgeKind::Call, Some(0))];
+        let mut a = file("a.rs", vec![sym("a_caller", 0, None)]);
+        a.extract.calls = vec![
+            edge(7, 1, None, EdgeKind::TypeRef, None),
+            edge(3, 8, Some("obj"), EdgeKind::Call, Some(0)),
+            ExtractedCall { callee: "other".into(), ..edge(3, 5, None, EdgeKind::Call, Some(0)) },
+            edge(3, 2, None, EdgeKind::Branch, Some(0)),
+        ];
+        let mut w = store.writer().unwrap();
+        let ids = w.write_batch(&[b, a]).unwrap();
+        // Kinds this build does not know, which the writer never produces. 257 would turn
+        // into `Call` through an unchecked cast to u8.
+        for (col, kind) in [(0, 0i64), (1, 4), (2, 257), (3, -1)] {
+            w.conn
+                .execute(
+                    "INSERT INTO call_edges(file_id, callee_name, line, col, edge_kind) VALUES (?1, 'target', 5, ?2, ?3)",
+                    params![ids[1], col, kind],
+                )
+                .unwrap();
+        }
+        w.finish().unwrap();
+
+        let reader = store.reader();
+        let all = reader.call_sites("target", usize::MAX).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                site("a.rs", 3, 2, None, EdgeKind::Branch, Some("a_caller")),
+                site("a.rs", 3, 8, Some("obj"), EdgeKind::Call, Some("a_caller")),
+                site("a.rs", 7, 1, None, EdgeKind::TypeRef, None),
+                site("b.rs", 0, 0, Some("m"), EdgeKind::Call, Some("b_caller")),
+            ]
+        );
+        assert_eq!(reader.call_sites("target", 2).unwrap(), all[..2], "limit keeps the first sites");
+        // The unknown rows sort between the second and third sites.
+        assert_eq!(reader.call_sites("target", 3).unwrap(), all[..3], "unknown kinds do not use up the limit");
+        assert!(reader.call_sites("target", 0).unwrap().is_empty());
+        assert_eq!(
+            reader.call_sites("other", 10).unwrap(),
+            vec![site("a.rs", 3, 5, None, EdgeKind::Call, Some("a_caller"))]
+        );
+    }
+
+    /// Imports keep their imported name and system flag and come back in line order (source
+    /// order within a line), for the requested file only.
+    #[test]
+    fn reader_imports_keep_names_and_system_flags_in_line_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 1).unwrap();
+        let import = |raw_path: &str, imported_name: Option<&str>, line, system| ExtractedImport {
+            raw_path: raw_path.into(),
+            imported_name: imported_name.map(Into::into),
+            line,
+            system,
+        };
+        let mut rust = file("a.rs", Vec::new());
+        rust.extract.imports = vec![
+            import("std::fmt", Some("Display"), 4, false),
+            import("crate::model", None, 1, false),
+            import("std::fmt", Some("Debug"), 4, false),
+        ];
+        let mut c = file("b.c", Vec::new());
+        c.lang = LanguageId::C;
+        c.extract.imports = vec![import("util.h", None, 2, false), import("stdio.h", None, 0, true)];
+        store.writer().unwrap().write_batch(&[rust, c]).unwrap();
+
+        let reader = store.reader();
+        assert_eq!(
+            reader.imports("a.rs").unwrap(),
+            vec![
+                import("crate::model", None, 1, false),
+                import("std::fmt", Some("Display"), 4, false),
+                import("std::fmt", Some("Debug"), 4, false),
+            ]
+        );
+        assert_eq!(
+            reader.imports("b.c").unwrap(),
+            vec![import("stdio.h", None, 0, true), import("util.h", None, 2, false)]
+        );
+    }
+
+    /// The warm-start load hands its connection's interrupt handle to the index service,
+    /// which fires it on shutdown; reusing that connection for other queries would let a
+    /// shutdown interrupt them.
+    #[test]
+    fn cancellable_reads_retire_their_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        let mut w = store.writer().unwrap();
+        w.write_batch(&[file("a.rs", vec![sym("f", 0, None)])]).unwrap();
+        w.finish().unwrap();
+        let interrupts = Mutex::new(Vec::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut symbols = 0;
+        let files = store.read_all_cancellable(&cancel, &interrupts, |_, _| symbols += 1).unwrap().unwrap();
+        assert_eq!((files.len(), symbols), (1, 1));
+        assert_eq!(interrupts.lock().unwrap().len(), 1);
+        let pool = store.readers();
+        let st = pool.state.lock().unwrap();
+        assert!(st.0.is_empty(), "the connection whose interrupt handle was handed out is closed");
+        assert_eq!(st.1, 0, "and no longer counted as open");
     }
 
     /// `Store::open` runs on the UI thread. After a first index that never reached
