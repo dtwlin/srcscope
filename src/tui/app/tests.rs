@@ -17,27 +17,37 @@ fn detects_local_label_tokens() {
 
 #[test]
 fn result_list_filters_and_hides_comments() {
-    let hit = |p: &str, text: &str, c: Option<bool>| Hit {
+    use crate::index::search::RefKind;
+    let hit = |p: &str, text: &str, c: Option<bool>, rk: Option<RefKind>| Hit {
         rel_path: Arc::from(p),
         line: 0,
         col: 0,
         text: text.into(),
         in_comment_or_string: c,
+        ref_kind: rk,
     };
     let mut l = ResultList {
         hits: vec![
-            hit("src/a.c", "foo()", Some(false)),
-            hit("tests/t.c", "foo()", None),
-            hit("src/b.c", "// foo", Some(true)),
+            hit("src/a.c", "foo = 1", Some(false), Some(RefKind::Write)),
+            hit("tests/t.c", "foo()", None, None),
+            hit("src/b.c", "// foo", Some(true), None),
+            hit("src/c.c", "x = foo", Some(false), Some(RefKind::Read)),
         ],
         ..Default::default()
     };
     l.rebuild_view(true);
-    assert_eq!(l.view, vec![0, 1]);
+    assert_eq!(l.view, vec![0, 1, 3]);
     assert_eq!(l.hidden, 1);
-    l.filter = "!tests/".into();
+    l.ref_filter = RefFilter::Writes;
     l.rebuild_view(true);
     assert_eq!(l.view, vec![0]);
+    l.ref_filter = RefFilter::Reads;
+    l.rebuild_view(true);
+    assert_eq!(l.view, vec![3]);
+    l.ref_filter = RefFilter::All;
+    l.filter = "!tests/".into();
+    l.rebuild_view(true);
+    assert_eq!(l.view, vec![0, 3]);
     l.filter = "b.c".into();
     l.rebuild_view(false);
     assert_eq!(l.view, vec![2]);
@@ -66,6 +76,8 @@ fn index_done_compacts_off_ui_thread_and_replays_concurrent_updates() {
             reindex: false,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
+            no_lsp: false,
+            trust_lsp: false,
         },
         tx,
     );
@@ -170,6 +182,8 @@ fn test_app(files: &[(&str, &str)], open: &str) -> TestApp {
             reindex: false,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
+            no_lsp: false,
+            trust_lsp: false,
         },
         tx,
     );
@@ -339,6 +353,8 @@ fn a_second_instance_opens_the_index_read_only_and_says_so() {
             reindex: false,
             width: 120,
             data_dir: Some(first.data.path().to_path_buf()),
+            no_lsp: false,
+            trust_lsp: false,
         },
         tx,
     );

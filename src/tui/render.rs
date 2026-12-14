@@ -8,6 +8,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
+use crate::git::{self, BLAME_GUTTER_WIDTH};
+use crate::graph::model::{GraphKind, RowKind};
+use crate::index::search::RefKind;
 use crate::index::walker::Phase;
 use crate::model::{LanguageId, SymbolKind};
 use crate::nav::buffer::SourceBuffer;
@@ -134,6 +137,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Overlay::Picker(_)) => draw_picker(f, app, area, &mut hits),
         Some(Overlay::Hover(_)) => draw_hover(f, app, panes.code, &mut hits),
         Some(Overlay::Help { .. }) => draw_help(f, app, area, &mut hits),
+        Some(Overlay::LspStatus { .. }) => draw_lsp_status(f, app, area, &mut hits),
+        Some(Overlay::ConfirmExport(_)) => draw_confirm_export(f, app, area, &mut hits),
         None => {}
     }
     app.hits = hits;
@@ -433,7 +438,9 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
         return;
     }
     let digits = buf.line_count().to_string().len().max(3);
-    let gutter = digits + 2;
+    let show_blame = app.blame.enabled && inner.width as usize >= digits + 2 + BLAME_GUTTER_WIDTH + 12;
+    let blame_w = if show_blame { BLAME_GUTTER_WIDTH + 1 } else { 0 };
+    let gutter = blame_w + digits + 2;
     let content_w = (inner.width as usize).saturating_sub(gutter);
     let max_sticky = if !app.cfg.ui.sticky_headers || inner.height < 14 {
         0
@@ -451,6 +458,9 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     if len_changed {
         app.scroll_to_cursor(height - sticky.len(), content_w);
     }
+    // Re-sync inline git blame AFTER `scroll_to_cursor` finalizes `code.top` / `code.rows`
+    // (covers cursor-driven scrolling like `G`/`gg`/`100j`/`}` and terminal resizes).
+    app.sync_blame_viewport();
     let rows = height - sticky.len();
     let top = app.code.top;
     let tab = app.tab_width();
@@ -484,16 +494,21 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     let search = app.search.as_ref().filter(|s| s.show && s.rev == buf.rev);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
     for (&h, spans) in sticky.iter().zip(&sticky_spans) {
-        let mut v = vec![Span::styled(format!("{:>digits$}  ", h + 1), theme.gutter.patch(theme.sticky))];
+        let mut v = Vec::new();
+        if blame_w > 0 {
+            v.push(Span::styled(" ".repeat(blame_w), theme.gutter.patch(theme.sticky)));
+        }
+        v.push(Span::styled(format!("{:>digits$}  ", h + 1), theme.gutter.patch(theme.sticky)));
         v.extend(styled_line(buf.line(h), spans, &theme, theme.base.patch(theme.sticky), 0, content_w, tab, &[]));
         lines.push(Line::from(v));
     }
     let hl = app.hl_cache.as_ref().map(|c| &c.lines);
     let empty = Vec::new();
+    let blame_active_file = show_blame && app.blame.path.as_ref() == Some(&buf.path) && app.blame.rev == buf.rev;
     for i in 0..rows {
         let l = top + i;
         if l >= buf.line_count() {
-            lines.push(Line::from(Span::styled(format!("{:>digits$}", "~"), theme.dim)));
+            lines.push(Line::from(Span::styled(format!("{}{:>digits$}", " ".repeat(blame_w), "~"), theme.dim)));
             continue;
         }
         let textline = buf.line(l);
@@ -549,7 +564,19 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
             };
             overlays.push((s, e, theme.selection));
         }
-        let mut v = vec![Span::styled(format!("{num:>digits$}{mark} "), gstyle)];
+        let mut v = Vec::new();
+        if show_blame {
+            let cell = if blame_active_file && let Some(bl) = app.blame.lines.get(&l) {
+                git::format_blame_cell(bl, app.blame.now_secs, BLAME_GUTTER_WIDTH)
+            } else if app.blame.busy {
+                format!("{:<w$}", spinner(), w = BLAME_GUTTER_WIDTH)
+            } else {
+                " ".repeat(BLAME_GUTTER_WIDTH)
+            };
+            let bstyle = if is_cur { gstyle } else { theme.dim };
+            v.push(Span::styled(format!("{cell}│"), bstyle));
+        }
+        v.push(Span::styled(format!("{num:>digits$}{mark} "), gstyle));
         v.extend(styled_line_vis(
             textline,
             vis,
@@ -708,34 +735,95 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let t = &app.theme;
     let focused = app.focus == Focus::Drawer && app.overlay.is_none() && app.prompt.is_none();
     let active = app.drawer.active();
-    let label = |name: &str, tb: Tab| {
-        let l = app.drawer.list(tb);
-        let count = if l.busy {
-            format!(" {}", spinner())
-        } else if l.hits.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", l.view.len())
-        };
-        format!(" {name}{count} ")
-    };
-    let labels = [(label("References", Tab::References), Tab::References), (label("Grep", Tab::Grep), Tab::Grep)];
+    let visible_tabs = app.drawer.visible_tabs();
+    let labels: Vec<(String, Tab)> = visible_tabs
+        .into_iter()
+        .map(|tb| {
+            let text = match tb {
+                Tab::References | Tab::Grep => {
+                    let name = if tb == Tab::References { "References" } else { "Grep" };
+                    let l = app.drawer.list(tb);
+                    let count = if l.busy {
+                        format!(" {}", spinner())
+                    } else if l.hits.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", l.view.len())
+                    };
+                    format!(" {name}{count} ")
+                }
+                Tab::CallGraph => {
+                    let p = &app.drawer.call_graph;
+                    let badge = if p.busy {
+                        format!(" {}", spinner())
+                    } else if p.graph.is_some() {
+                        format!(" ({})", p.rows.len())
+                    } else {
+                        String::new()
+                    };
+                    format!(" Call Graph{badge} ")
+                }
+                Tab::Uml => {
+                    let p = &app.drawer.uml;
+                    let badge = if p.busy {
+                        format!(" {}", spinner())
+                    } else if p.graph.is_some() {
+                        format!(" ({})", p.rows.len())
+                    } else {
+                        String::new()
+                    };
+                    format!(" UML{badge} ")
+                }
+                Tab::Commit => {
+                    let badge = if app.drawer.commit.busy { format!(" {}", spinner()) } else { String::new() };
+                    format!(" Commit{badge} ")
+                }
+            };
+            (text, tb)
+        })
+        .collect();
     let title: Vec<Span> = labels
         .iter()
         .map(|(s, tb)| Span::styled(s.clone(), if *tb == active { title_style(t, focused) } else { t.dim }))
         .collect();
     hits.push(Region::new(area, HitTarget::DrawerFrame));
-    push_tab_regions(hits, area, &labels.map(|(s, tb)| (s, HitTarget::DrawerTab(tb))));
+    let tab_regions: Vec<(String, HitTarget)> =
+        labels.into_iter().map(|(s, tb)| (s, HitTarget::DrawerTab(tb))).collect();
+    push_tab_regions(hits, area, &tab_regions);
     let hint = if app.layout.preview && area.width < 100 {
         Line::from(Span::styled(" preview needs a wider terminal while the drawer is open ", t.warn))
     } else if focused {
-        Line::from(Span::styled(" Enter:open /:filter [ ]:tab ]q [q:step q:close ", t.dim))
+        let text = match active {
+            Tab::References => {
+                format!(" Enter:open /:filter w:{} [ ]:tab ]q [q:step q:close ", app.drawer.refs.ref_filter.label())
+            }
+            Tab::Grep => " Enter:open /:filter [ ]:tab ]q [q:step q:close ".into(),
+            Tab::CallGraph if app.drawer.call_graph.awaiting_yank_format => {
+                " yank: m:Mermaid p:PlantUML d:DOT u:Unicode Esc:cancel ".into()
+            }
+            Tab::Uml if app.drawer.uml.awaiting_yank_format => {
+                " yank: m:Mermaid p:PlantUML d:DOT u:Unicode Esc:cancel ".into()
+            }
+            Tab::CallGraph => " Enter:jump d:dir +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into(),
+            Tab::Uml => " Enter:jump m:detail +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into(),
+            Tab::Commit => " j/k:scroll Ctrl-d/u:page [ ]:tab q:close ".into(),
+        };
+        Line::from(Span::styled(text, t.dim))
     } else {
         Line::default()
     };
     let block = pane_block(t, title, None, focused).title_bottom(hint);
     let inner = block.inner(area);
     f.render_widget(block, area);
+    match active {
+        Tab::CallGraph | Tab::Uml => draw_drawer_graph(f, app, active, inner, hits),
+        Tab::Commit => draw_drawer_commit(f, app, inner, hits),
+        Tab::References | Tab::Grep => draw_drawer_list(f, app, active, inner, hits),
+    }
+}
+
+fn draw_drawer_list(f: &mut Frame, app: &App, active: Tab, inner: Rect, hits: &mut Vec<Region>) {
+    let t = &app.theme;
     let list = app.drawer.list(active);
     let width = inner.width as usize;
     let mut status = if list.busy {
@@ -745,7 +833,7 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     } else if list.query.is_empty() {
         match active {
             Tab::References => "gr on an identifier lists its references".into(),
-            Tab::Grep => "Space / searches the workspace".into(),
+            _ => "Space / searches the workspace".into(),
         }
     } else {
         let mut s = format!("'{}': {} result(s)", list.query, list.view.len());
@@ -756,7 +844,13 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
             s.push_str(" · truncated at 2000");
         }
         if active == Tab::References {
-            s.push_str(" · Heuristic (text match)");
+            if list.ref_filter != crate::tui::app::RefFilter::All {
+                s.push_str(&format!(" · showing {}", list.ref_filter.label()));
+            }
+            match list.exact_server {
+                Some(srv) => s.push_str(&format!(" · Exact (LSP: {srv})")),
+                None => s.push_str(" · Heuristic (text match)"),
+            }
         }
         s
     };
@@ -773,12 +867,20 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let re = list.highlight.as_ref();
     for (row, &hi) in list.view.iter().enumerate().skip(start).take(height) {
         let h = &list.hits[hi];
-        let loc = format!("{}:{}:{} ", h.rel_path, h.line + 1, h.col + 1);
+        let loc = format!("{}:{}:{} ", h.rel_path, u64::from(h.line) + 1, u64::from(h.col) + 1);
         let sel = row == list.sel;
         let base = if sel { t.base.patch(t.list_selected) } else { t.base };
-        let badge = if active == Tab::References && h.in_comment_or_string.is_none() { "[?] " } else { "" };
-        let mut v =
-            vec![Span::styled(clip(&loc, width / 2), base.patch(t.dim)), Span::styled(badge, base.patch(t.heuristic))];
+        let (badge, badge_style) = if active == Tab::References {
+            match h.ref_kind {
+                Some(RefKind::Write) => ("[W] ", base.patch(t.warn)),
+                Some(RefKind::Call) => ("[C] ", base.patch(t.matched)),
+                Some(RefKind::Read) => ("[R] ", base.patch(t.dim)),
+                None => ("[?] ", base.patch(t.heuristic)),
+            }
+        } else {
+            ("", base)
+        };
+        let mut v = vec![Span::styled(clip(&loc, width / 2), base.patch(t.dim)), Span::styled(badge, badge_style)];
         let used = loc.chars().count().min(width / 2) + badge.len();
         let text_w = width.saturating_sub(used);
         let body = h.text.trim_start();
@@ -793,24 +895,122 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
+fn draw_drawer_graph(f: &mut Frame, app: &App, tab: Tab, inner: Rect, hits: &mut Vec<Region>) {
+    let t = &app.theme;
+    let pane = app.drawer.graph(tab);
+    let width = inner.width as usize;
+    let status = if pane.busy {
+        format!("{} building graph…", spinner())
+    } else if let Some(e) = &pane.error {
+        format!("error: {e}")
+    } else if let Some(g) = &pane.graph {
+        let mode = match g.kind {
+            GraphKind::CallGraph { dir } => format!("dir:{} · depth:{}", dir.label(), g.depth),
+            GraphKind::Uml { detail, .. } => format!("detail:{} · depth:{}", detail.label(), g.depth),
+        };
+        let notes = if g.notes.is_empty() { String::new() } else { format!(" · {}", g.notes.join(" · ")) };
+        format!("{} · {mode}{notes}", g.title)
+    } else if tab == Tab::CallGraph {
+        "gc on a function builds its call graph".into()
+    } else {
+        "gu on a type (or Space g for the file) builds a UML class diagram".into()
+    };
+    let mut lines = vec![Line::from(Span::styled(clip(&status, width), t.dim))];
+    let height = (inner.height as usize).saturating_sub(1);
+    let start = list_window(pane.sel, pane.rows.len(), height);
+    if height > 0 {
+        let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
+        hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
+    }
+    for (row_idx, row) in pane.rows.iter().enumerate().skip(start).take(height) {
+        let sel = row_idx == pane.sel;
+        let base = if sel { t.base.patch(t.list_selected) } else { t.base };
+        let main_style = match row.kind {
+            RowKind::Root => base.add_modifier(Modifier::BOLD),
+            RowKind::Section => base.patch(t.dim),
+            RowKind::Ambiguous => base.patch(t.heuristic),
+            RowKind::Cycle => base.patch(t.warn),
+            RowKind::Member => base.patch(t.dim),
+            RowKind::More => base.patch(t.matched),
+            RowKind::Node => base,
+        };
+        let detail = if row.detail.is_empty() { String::new() } else { format!("  {}", row.detail) };
+        let detail_w = text::line_width(&detail, 4).min(width / 2);
+        let main_w = width.saturating_sub(detail_w);
+        let main_txt = clip(&row.text, main_w);
+        let mut spans = vec![Span::styled(main_txt, main_style)];
+        if !detail.is_empty() && detail_w > 0 {
+            spans.push(Span::styled(clip(&detail, detail_w), base.patch(t.dim)));
+        }
+        lines.push(Line::from(spans));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_drawer_commit(f: &mut Frame, app: &App, inner: Rect, hits: &mut Vec<Region>) {
+    let t = &app.theme;
+    let c = &app.drawer.commit;
+    let width = inner.width as usize;
+    let status = if c.busy {
+        format!("{} loading {}…", spinner(), c.title)
+    } else if let Some(e) = &c.error {
+        format!("error: {e}")
+    } else {
+        let trunc = if c.truncated { " · truncated" } else { "" };
+        format!("{} ({} lines{trunc})", c.title, c.lines.len())
+    };
+    let mut lines = vec![Line::from(Span::styled(clip(&status, width), t.dim))];
+    let height = (inner.height as usize).saturating_sub(1);
+    let max_scroll = c.lines.len().saturating_sub(height.max(1));
+    let start = c.scroll.min(max_scroll);
+    if height > 0 {
+        let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
+        hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
+    }
+    for line in c.lines.iter().skip(start).take(height) {
+        let st = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
+            t.base.add_modifier(Modifier::BOLD)
+        } else if line.starts_with('+') {
+            t.info
+        } else if line.starts_with('-') {
+            t.error
+        } else if line.starts_with("@@") {
+            t.matched
+        } else {
+            t.base
+        };
+        lines.push(Line::from(Span::styled(clip(line, width), st)));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn draw_hit_preview(f: &mut Frame, app: &App, area: Rect) {
     let t = &app.theme;
-    let hit = app.drawer.list(app.drawer.active()).selected().cloned();
-    let title = hit.as_ref().map(|h| format!(" {}:{} ", h.rel_path, h.line + 1)).unwrap_or_else(|| " preview ".into());
+    let active = app.drawer.active();
+    let target: Option<(String, usize)> = match active {
+        Tab::References | Tab::Grep => {
+            app.drawer.list(active).selected().map(|h| (h.rel_path.to_string(), h.line as usize))
+        }
+        Tab::CallGraph | Tab::Uml => app
+            .drawer
+            .graph(active)
+            .selected()
+            .and_then(|r| r.target.as_ref())
+            .map(|tgt| (tgt.rel_path.clone(), tgt.line as usize)),
+        Tab::Commit => None,
+    };
+    let title = target.as_ref().map(|(p, l)| format!(" {p}:{} ", l + 1)).unwrap_or_else(|| " preview ".into());
     let block = pane_block(t, vec![Span::styled(text::sanitize_inline(&title), t.title)], None, false);
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let Some(h) = hit else { return };
-    let Some(buf) = app.buffers.peek(&app.root.join(h.rel_path.as_ref())) else {
+    let Some((rel, line)) = target else { return };
+    let Some(buf) = app.buffers.peek(&app.root.join(&rel)) else {
         f.render_widget(Paragraph::new("press Enter to open").style(t.dim), inner);
         return;
     };
     let rows = inner.height as usize;
-    let first = (h.line as usize).saturating_sub(rows / 3);
-    f.render_widget(
-        Paragraph::new(preview_lines(app, &buf, first, rows, inner.width as usize, Some(h.line as usize))),
-        inner,
-    );
+    let first = line.saturating_sub(rows / 3);
+    f.render_widget(Paragraph::new(preview_lines(app, &buf, first, rows, inner.width as usize, Some(line))), inner);
 }
 
 fn draw_definition_preview(f: &mut Frame, app: &App, area: Rect) {
@@ -842,7 +1042,14 @@ fn draw_definition_preview(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new("move the cursor onto an identifier").style(t.dim), inner);
         return;
     };
-    let Some(buf) = app.buffers.peek(&p.cand.path) else { return };
+    let Some(buf) = app.buffers.peek(&p.cand.path) else {
+        let msg = match &app.preview.error {
+            Some(e) => format!("preview unavailable: {}", text::sanitize_inline(e)),
+            None => "loading preview…".into(),
+        };
+        f.render_widget(Paragraph::new(msg).style(t.dim), inner);
+        return;
+    };
     let first = p.cand.line.saturating_sub(1);
     f.render_widget(
         Paragraph::new(preview_lines(app, &buf, first, inner.height as usize, inner.width as usize, Some(p.cand.line))),
@@ -906,7 +1113,16 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         right.push((6, format!(" [{i}/{n}] "), t.info));
     }
     right.push((4, format!(" {} ", index_text(app)), t.dim.patch(t.status)));
-    right.push((2, " Local ".into(), t.heuristic));
+    let badge = app.lsp.status_badge(app.code.buf.as_ref().map(|b| b.lang));
+    let badge_text = if badge.busy { format!(" {} {} ", spinner(), badge.text.trim()) } else { badge.text };
+    let badge_style = if badge.exact {
+        t.matched.patch(t.status)
+    } else if badge.busy {
+        t.info
+    } else {
+        t.heuristic
+    };
+    right.push((5, badge_text, badge_style));
     right.push((1, " F1 help ".into(), t.dim.patch(t.status)));
     let total = |v: &[(u8, String, Style)]| v.iter().map(|s| s.1.chars().count()).sum::<usize>();
     while total(&left) + total(&right) > width {
@@ -1080,23 +1296,31 @@ fn draw_picker_preview(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_hover(f: &mut Frame, app: &App, code: Rect, hits: &mut Vec<Region>) {
     let Some(Overlay::Hover(h)) = &app.overlay else { return };
+    if code.width < 24 || code.height < 5 {
+        return;
+    }
     let t = &app.theme;
     let width = 90.min(code.width.saturating_sub(4)).max(20);
     let body: Vec<(String, bool)> =
         h.doc.iter().map(|d| (d.clone(), true)).chain(h.sig.iter().map(|s| (s.clone(), false))).collect();
-    let height = (body.len() as u16 + 2).min(16).min(code.height.saturating_sub(2)).max(3);
-    let cursor_row = code.y + 1 + app.code.cur.line.saturating_sub(app.code.top) as u16;
-    let y = if cursor_row + 1 + height <= code.y + code.height {
-        cursor_row + 1
+    let height =
+        (body.len().min(u16::MAX as usize) as u16).saturating_add(2).min(16).min(code.height.saturating_sub(2)).max(3);
+    let rel_line = app.code.cur.line.saturating_sub(app.code.top).min(code.height as usize) as u16;
+    let cursor_row = code.y.saturating_add(1).saturating_add(rel_line);
+    let y = if cursor_row.saturating_add(1).saturating_add(height) <= code.y.saturating_add(code.height) {
+        cursor_row.saturating_add(1)
     } else {
         cursor_row.saturating_sub(height).max(code.y)
     };
-    let area = Rect { x: code.x + 2, y, width, height };
+    let area = Rect { x: code.x.saturating_add(2), y, width, height }.intersection(f.area());
+    if area.width < 6 || area.height < 3 {
+        return;
+    }
     f.render_widget(Clear, area);
     let hint = if h.focused { " j/k:scroll Esc:close " } else { " K:focus Esc:close " };
     let block = pane_block(
         t,
-        vec![Span::styled(format!(" {} ", clip(&h.title, width as usize - 4)), t.title_focus)],
+        vec![Span::styled(format!(" {} ", clip(&h.title, area.width as usize - 4)), t.title_focus)],
         None,
         h.focused,
     )
@@ -1163,19 +1387,69 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), inner);
 }
 
+fn draw_lsp_status(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
+    let Some(Overlay::LspStatus { lines, scroll }) = &app.overlay else { return };
+    let t = &app.theme;
+    let w = 84.min(area.width.saturating_sub(4)).max(36);
+    let h = (lines.len() as u16 + 2).min(area.height.saturating_sub(4)).max(6);
+    let r = centered(area, w, h);
+    f.render_widget(Clear, r);
+    let block = pane_block(t, vec![Span::styled(" Language Servers (LSP) ", t.title_focus)], None, true)
+        .style(t.popup)
+        .title_bottom(Line::from(Span::styled(" j/k:scroll Esc/q:close ", t.dim)));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    hits.push(Region::new(r, HitTarget::LspStatus { max_scroll }));
+    let skip = (*scroll).min(max_scroll);
+    let body: Vec<Line> = lines
+        .iter()
+        .skip(skip)
+        .take(inner.height as usize)
+        .map(|s| Line::from(Span::styled(clip(s, inner.width as usize), t.popup)))
+        .collect();
+    f.render_widget(Paragraph::new(body), inner);
+}
+
+fn draw_confirm_export(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
+    let Some(Overlay::ConfirmExport(p)) = &app.overlay else { return };
+    let t = &app.theme;
+    let r = centered(area, 76.min(area.width.saturating_sub(4)).max(32), 7);
+    f.render_widget(Clear, r);
+    hits.push(Region::new(r, HitTarget::ConfirmExport));
+    let block = pane_block(t, vec![Span::styled(" Confirm workspace write ", t.warn)], None, true)
+        .style(t.popup)
+        .title_bottom(Line::from(Span::styled(" y:Write  n/Esc:Cancel ", t.dim)));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let w = inner.width as usize;
+    let path = text::sanitize_inline(&p.dest.display().to_string());
+    let lines = vec![
+        Line::from(Span::styled(
+            clip(&format!("Destination is inside the active workspace ({}):", p.format_label), w),
+            t.popup,
+        )),
+        Line::from(Span::styled(clip(&path, w), t.warn.add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        Line::from(Span::styled("Write this file? [y] Yes / [n] Cancel", t.popup)),
+    ];
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 /// Width of the help overlay, borders included.
 const HELP_WIDTH: u16 = 100;
 
 /// The help overlay's "In panes" section. Each line fits inside the overlay
 /// (`HELP_WIDTH` minus the borders).
-const PANE_HELP: [&str; 7] = [
+const PANE_HELP: [&str; 8] = [
     "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
-    "  Drawer: j/k move · Enter open · / filter (!text excludes) · [ ] switch tab · q close",
+    "  Drawer: j/k move · Enter open · / filter (!x) · w All/W/R · [ ] tab · ]q [q step · q close",
+    "  Graphs: d callers/callees · m UML detail · +/- depth · f center · o expand · y yank · x export",
     "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
     "  Mouse: wheel scrolls · click focuses, places the cursor, or opens · Ctrl/Alt+click = gd",
     "         drag selects (y copies) · Shift+drag uses the terminal's own selection · :mouse toggles",
-    "  Commands: :N  :e(dit)  :reload  :reindex  :sticky  :rnu  :noh  :q",
-    "            :theme [name]  :mouse [on|off]",
+    "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
+    "            :trust  :untrust  :lsp  :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]",
 ];
 
 #[cfg(test)]

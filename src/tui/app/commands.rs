@@ -101,15 +101,33 @@ impl App {
                 }
             }
             "h" | "help" => self.overlay = Some(Overlay::Help { scroll: 0 }),
-            "trust" | "lsp" => {
-                self.toast(Level::Info, "language servers arrive in milestone 3; not in this build".into())
-            }
+            "trust" => self.cmd_trust(arg),
+            "untrust" => self.cmd_untrust(),
+            "lsp" => self.cmd_lsp(arg),
             "ai-config" | "ai-clear" => {
                 self.toast(Level::Info, "AI explanations arrive in milestone 4; not in this build".into())
             }
-            "blame" | "graph" | "uml" | "export-graph" | "export-graph!" => {
-                self.toast(Level::Info, format!(":{name} arrives in milestone 2; not in this build"))
+            "blame" => self.toggle_blame(),
+            "graph" => {
+                let dir = match arg.to_ascii_lowercase().as_str() {
+                    "" => None,
+                    "callers" | "in" => Some(crate::graph::model::CallDir::Callers),
+                    "callees" | "out" => Some(crate::graph::model::CallDir::Callees),
+                    "both" => Some(crate::graph::model::CallDir::Both),
+                    other => {
+                        return self
+                            .toast(Level::Warn, format!("usage: :graph [callers|callees|both] (got '{other}')"));
+                    }
+                };
+                self.open_call_graph(dir);
             }
+            "uml" => match arg.to_ascii_lowercase().as_str() {
+                "" => self.open_uml_symbol(),
+                "file" => self.open_uml_file(),
+                other => self.toast(Level::Warn, format!("usage: :uml [file] (got '{other}')")),
+            },
+            "export-graph" => self.export_graph_command(arg, false),
+            "export-graph!" => self.export_graph_command(arg, true),
             "" => {}
             _ => self.toast(Level::Warn, format!("unknown command :{name}")),
         }

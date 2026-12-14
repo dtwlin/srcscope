@@ -97,7 +97,7 @@ fn synthetic_file(i: usize, syms: usize) -> IndexedFile {
         lang: LanguageId::C,
         stamp: DiskStamp { mtime_ns: 1, size: 100 },
         line_count: (syms * 3) as u32,
-        extract: FileExtract { symbols, calls: Vec::new(), imports: Vec::new() },
+        extract: FileExtract { symbols, calls: Vec::new(), imports: Vec::new(), type_relations: Vec::new() },
     }
 }
 
@@ -715,7 +715,11 @@ fn corrupt_index_page_self_heals_instead_of_silently_finishing_empty() {
 
         // Corrupt a non-header B-tree page while keeping page 1 intact, so `Store::open_in`
         // succeeds and corruption is discovered only during warm load or incremental update.
-        let db_path = cache.path().join("index-v1-1.db");
+        let db_path = cache.path().join(format!(
+            "index-v{}-{}.db",
+            srcscope::index::store::SCHEMA_VERSION,
+            srcscope::index::store::EXTRACTOR_VERSION
+        ));
         let (page_size, rootpage): (i64, i64) = {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
@@ -791,7 +795,11 @@ fn corrupt_page_hit_during_full_walk_flush_still_self_heals() {
         svc.shutdown_and_join();
         drop(state);
 
-        let db_path = cache.path().join("index-v1-1.db");
+        let db_path = cache.path().join(format!(
+            "index-v{}-{}.db",
+            srcscope::index::store::SCHEMA_VERSION,
+            srcscope::index::store::EXTRACTOR_VERSION
+        ));
         let (page_size, rootpage): (i64, i64) = {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();

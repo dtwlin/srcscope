@@ -12,8 +12,10 @@ cargo fmt --check
 ```
 
 `cargo test` includes headless end-to-end tests of the user interface
-(`tests/app_flow.rs`, `tests/mouse_flow.rs`) that index small temporary workspaces, and
-Linux-only tests that run the real binary in a pseudo-terminal (`tests/signal_flow.rs`).
+(`tests/app_flow.rs`, `tests/ui_flow.rs`, `tests/mouse_flow.rs`,
+`tests/milestone2_flow.rs`), mock-LSP hybrid routing & accuracy tests
+(`tests/lsp_hybrid_tests.rs`), and Linux-only tests that run the real binary in a
+pseudo-terminal (`tests/signal_flow.rs`).
 
 To see which code the tests exercise, install
 [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) and run
@@ -31,10 +33,12 @@ is a deliberate change: update `rust-version` and the CI job together.
 
 | Area | Modules | Responsibility |
 | :--- | :--- | :--- |
-| Entry | `main.rs`, `config.rs`, `logging.rs`, `workspace.rs` | CLI, tolerant config loading, optional log file, workspace root discovery |
+| Entry | `main.rs`, `config.rs`, `trust.rs`, `eval.rs`, `logging.rs`, `workspace.rs` | CLI (`--no-lsp`, `--trust-lsp`, `eval`), tolerant config, workspace trust persistence, optional log file, root discovery |
 | Terminal UI | `tui/mod.rs`, `tui/terminal.rs` | Run loop, raw mode and alternate screen, signals, the input thread, editor handoff |
-| Application state | `tui/app.rs` and `tui/app/*.rs` | `App` and its event handling, split by feature: index lifecycle, syntax cache, navigation, pickers, drawer, in-file search, key actions, commands, file tree, mouse |
+| Application state | `tui/app.rs` and `tui/app/*.rs` | `App` and its event handling, split by feature: index lifecycle, syntax cache, navigation, LSP orchestration, pickers, drawer, graph, blame, in-file search, key actions, commands, file tree, mouse |
 | Rendering | `tui/render.rs`, `tui/theme.rs`, `tui/view.rs` | Drawing from already-loaded state (no file system access while drawing), themes, cursor motions |
+| Language servers | `lsp/{mod,registry,proto,client}.rs` | Trust-gated JSON-RPC 2.0 / LSP 3.17 stdio client, safe binary lookup, `$/progress` tracking, exact `$/cancelRequest`, read-only server request replies, call/type hierarchy queries |
+| Structure & Git | `graph/{model,export}.rs`, `git.rs` | Call graph & UML focus builder, compact Unicode tree, injection-safe export, read-only `git blame`/`show` |
 | Index | `index/walker.rs`, `index/store.rs`, `index/arena.rs`, `index/search.rs` | Background walk and extraction, the single SQLite writer, read-only queries (`IndexReader`), the in-memory symbol arena, workspace grep |
 | Language support | `syntax/languages.rs`, `syntax/highlight.rs`, `syntax/extract/*.rs`, `syntax/asm.rs` | Tree-sitter parsing with deadlines, highlighting, per-language extractors, the assembly scanner |
 | Navigation logic | `intel.rs`, `nav/*.rs` | Definition ranking, hover text, buffers, include resolution, jump history |

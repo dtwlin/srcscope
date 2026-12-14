@@ -444,6 +444,7 @@ struct CacheEntry {
 /// LRU cache of loaded buffers bounded by total bytes.
 pub struct BufferCache {
     entries: HashMap<PathBuf, CacheEntry>,
+    evicted: Vec<PathBuf>,
     budget: usize,
     used: usize,
     clock: u64,
@@ -451,7 +452,7 @@ pub struct BufferCache {
 
 impl BufferCache {
     pub fn new(budget_bytes: usize) -> BufferCache {
-        BufferCache { entries: HashMap::new(), budget: budget_bytes, used: 0, clock: 0 }
+        BufferCache { entries: HashMap::new(), evicted: Vec::new(), budget: budget_bytes, used: 0, clock: 0 }
     }
 
     /// Returns the cached buffer or loads it. A cached buffer whose file changed on disk
@@ -475,15 +476,17 @@ impl BufferCache {
         self.entries.get(path).map(|e| e.buf.clone())
     }
 
-    /// Replaces a buffer after a reload.
+    /// Replaces a buffer after a reload. The newly inserted buffer itself is never evicted
+    /// in the same call even if `pinned_bytes + buf.approx_bytes() > budget`.
     pub fn insert(&mut self, buf: Arc<SourceBuffer>, pinned: &[&Path]) {
         self.clock += 1;
-        if let Some(old) = self.entries.remove(&buf.path) {
+        let inserted = buf.path.clone();
+        if let Some(old) = self.entries.remove(&inserted) {
             self.used = self.used.saturating_sub(old.buf.approx_bytes());
         }
         self.used += buf.approx_bytes();
-        self.entries.insert(buf.path.clone(), CacheEntry { buf, last_used: self.clock });
-        self.evict(pinned);
+        self.entries.insert(inserted.clone(), CacheEntry { buf, last_used: self.clock });
+        self.evict(pinned, &inserted);
     }
 
     pub fn remove(&mut self, path: &Path) {
@@ -492,19 +495,27 @@ impl BufferCache {
         }
     }
 
-    fn evict(&mut self, pinned: &[&Path]) {
+    fn evict(&mut self, pinned: &[&Path], keep: &Path) {
         while self.used > self.budget && self.entries.len() > 1 {
             let victim = self
                 .entries
                 .iter()
-                .filter(|(p, _)| !pinned.contains(&p.as_path()))
+                .filter(|(p, _)| p.as_path() != keep && !pinned.contains(&p.as_path()))
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(p, _)| p.clone());
             match victim {
-                Some(p) => self.remove(&p),
+                Some(p) => {
+                    self.remove(&p);
+                    self.evicted.push(p);
+                }
                 None => break,
             }
         }
+    }
+
+    /// Drains paths evicted since the last call (used to notify running LSP servers with `didClose`).
+    pub fn take_evicted(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.evicted)
     }
 
     pub fn len(&self) -> usize {
@@ -579,6 +590,23 @@ mod tests {
         assert!(cache.peek(&paths[0]).is_some(), "pinned entry evicted");
         assert!(cache.peek(&paths[3]).is_some());
         assert!(cache.len() <= 3);
+    }
+
+    #[test]
+    fn cache_never_self_evicts_newly_inserted_buffer_when_pinned_exceeds_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let p_old = dir.path().join("old.rs");
+        let p_new = dir.path().join("new.rs");
+        std::fs::write(&p_old, vec![b'a'; 2000]).unwrap();
+        std::fs::write(&p_new, vec![b'b'; 2000]).unwrap();
+        let mut cache = BufferCache::new(1500);
+        cache.get(&p_old, &[]).unwrap();
+        // `p_old` is pinned while loading `p_new` (just like `open_path` keeps the previous file
+        // pinned until `load_buffer` returns). `p_new` must stay cached and NOT appear in evicted.
+        cache.get(&p_new, &[p_old.as_path()]).unwrap();
+        assert!(cache.peek(&p_old).is_some(), "pinned buffer should remain");
+        assert!(cache.peek(&p_new).is_some(), "newly inserted buffer must not self-evict");
+        assert!(cache.take_evicted().is_empty(), "newly inserted buffer must not trigger didClose");
     }
 
     #[test]

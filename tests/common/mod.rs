@@ -60,6 +60,8 @@ pub fn fixture(open: &str) -> Fixture {
         reindex: false,
         width: 160,
         data_dir: Some(data.path().to_path_buf()),
+        no_lsp: false,
+        trust_lsp: false,
     };
     let app = App::new(opts, tx);
     let mut f = Fixture { _ws: ws, _data: data, root, app, rx };

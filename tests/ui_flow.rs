@@ -192,18 +192,20 @@ fn unknown_and_planned_commands_explain_themselves() {
     let mut f = fixture("src/main.c");
     for (cmd, want, level) in [
         ("frobnicate", "unknown command :frobnicate", Level::Warn),
-        ("lsp", "language servers arrive in milestone 3; not in this build", Level::Info),
-        ("trust", "language servers arrive in milestone 3; not in this build", Level::Info),
         ("ai-config", "AI explanations arrive in milestone 4; not in this build", Level::Info),
-        ("blame", ":blame arrives in milestone 2; not in this build", Level::Info),
-        ("export-graph!", ":export-graph! arrives in milestone 2; not in this build", Level::Info),
+        ("ai-clear", "AI explanations arrive in milestone 4; not in this build", Level::Info),
     ] {
         command(&mut f, cmd);
         assert_eq!(toast(&f), want, ":{cmd}");
         assert_eq!(toast_level(&f), Some(level), ":{cmd}");
     }
     let screen = f.render(W, H);
-    assert!(status_line(&screen).contains(":export-graph! arrives in milestone 2"), "{screen}");
+    assert!(status_line(&screen).contains("AI explanations arrive in milestone 4"), "{screen}");
+    // `:lsp` opens the LSP status overlay.
+    command(&mut f, "lsp");
+    assert!(matches!(f.app.overlay, Some(Overlay::LspStatus { .. })));
+    f.key(KeyCode::Esc);
+    assert!(f.app.overlay.is_none());
 }
 
 #[test]
@@ -882,7 +884,7 @@ fn help_shows_the_whole_command_list() {
     }
     let screen = f.render(W, H);
     let commands = row(&screen, "Commands:");
-    assert!(commands.contains(":noh  :q"), "{commands:?}");
+    assert!(commands.contains(":export-graph[!]  :q"), "{commands:?}");
 }
 
 #[test]
@@ -915,10 +917,8 @@ fn q_closes_panes_before_hinting_and_quit_commands_quit() {
 #[test]
 fn unbound_and_planned_keys_explain_themselves() {
     let mut f = fixture("src/main.c");
-    f.keys("gt");
-    assert_eq!(toast(&f), "go to type definition arrives in milestone 3; not in this build");
-    f.keys("gb");
-    assert_eq!(toast(&f), "git blame arrives in milestone 2; not in this build");
+    f.keys(" G");
+    assert_eq!(toast(&f), "full-screen graph canvas arrives in milestone 5; not in this build");
     f.keys(" a");
     assert_eq!(toast(&f), "AI explanations arrives in milestone 4; not in this build");
     alt(&mut f, 'a');
@@ -926,6 +926,12 @@ fn unbound_and_planned_keys_explain_themselves() {
     f.keys("gx");
     assert_eq!(toast(&f), "no binding for g x — press F1 for help");
     assert_eq!(cursor(&f), (0, 0), "none of these move the cursor");
+    // In an untrusted workspace, `gt` / `gI` on an identifier explain `:trust`.
+    f.keys("5Gww");
+    f.keys("gt");
+    assert!(toast(&f).contains(":trust"), "got: {}", toast(&f));
+    f.keys("gI");
+    assert!(toast(&f).contains(":trust"), "got: {}", toast(&f));
 }
 
 #[test]
@@ -996,10 +1002,18 @@ fn drawer_filter_navigation_and_result_stepping() {
     assert_eq!(sel(&f), 4.min(n - 1), "half of the 8 result rows");
     f.ctrl('u');
     assert_eq!(sel(&f), 0);
-    // [ and ] switch between the References and Grep tabs.
+    // [ and ] cycle across References, CallGraph, Uml, and Grep tabs.
+    f.keys("]");
+    assert_eq!(f.app.drawer.active(), Tab::CallGraph);
+    f.keys("]");
+    assert_eq!(f.app.drawer.active(), Tab::Uml);
     f.keys("]");
     assert_eq!(f.app.drawer.active(), Tab::Grep);
+    f.keys("]");
+    assert_eq!(f.app.drawer.active(), Tab::References);
     f.keys("[");
+    assert_eq!(f.app.drawer.active(), Tab::Grep);
+    f.keys("]");
     assert_eq!(f.app.drawer.active(), Tab::References);
     // Enter opens the selected result and focuses the code.
     f.keys("G");
@@ -1025,7 +1039,8 @@ fn drawer_filter_navigation_and_result_stepping() {
     assert_eq!(f.app.focus, Focus::Code);
     // A code key typed in the drawer moves focus to the code and runs there.
     f.keys(" 3");
-    f.keys("]"); // the Grep tab: nothing searched yet
+    f.keys("["); // the Grep tab: nothing searched yet
+    assert_eq!(f.app.drawer.active(), Tab::Grep);
     f.keys("w");
     assert_eq!(f.app.focus, Focus::Code);
     assert_eq!(cursor(&f), (2, 10));
@@ -1318,6 +1333,10 @@ fn definition_preview_follows_the_cursor_after_a_debounce() {
     f.keys(" p");
     assert!(f.app.layout.preview);
     assert_eq!(target(&f), helper, "opening the pane resolves at once");
+    assert!(
+        f.pump(|a| a.buffers.peek(&a.root.join("src/util.c")).is_some(), 5),
+        "preview buffer loads asynchronously off the UI thread"
+    );
     let screen = f.render(W, H);
     assert!(screen.contains("fn helper — src/util.c:3 · Heuristic (name match) 1/2"), "{screen}");
     assert!(screen.contains("return x * 2;"), "the pane shows the definition:\n{screen}");

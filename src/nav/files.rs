@@ -1,7 +1,8 @@
 //! `gf` (open the include/import under the cursor) and `ga` (header <-> source toggle).
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::model::LanguageId;
@@ -9,9 +10,11 @@ use crate::model::LanguageId;
 /// Maximum candidates returned by `resolve` / `counterparts`. Keeps both disk stats and
 /// the disambiguation picker bounded even for ubiquitous names like `README.md`.
 const MAX_CANDIDATES: usize = 200;
+/// Maximum unique import references resolved per file in [`resolve_imports_batch`].
+const MAX_BATCH_IMPORTS: usize = 512;
 
 /// A file reference parsed from a source line.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Reference {
     /// C/C++/assembly include path.
     Include(String),
@@ -85,6 +88,19 @@ pub fn parse_reference(line: &str, lang: LanguageId, cursor_token: Option<&str>)
                 return Some(Reference::JsModule(spec));
             }
         }
+        LanguageId::Bash => {
+            let rest = t.strip_prefix("source ").or_else(|| t.strip_prefix(". "));
+            if let Some(rest) = rest {
+                let path = rest
+                    .split_whitespace()
+                    .find(|w| !w.starts_with('-'))
+                    .map(|w| w.trim_matches(|c| c == '"' || c == '\'' || c == ';'))
+                    .unwrap_or("");
+                if !path.is_empty() && !path.contains('$') {
+                    return Some(Reference::Include(path.to_string()));
+                }
+            }
+        }
         _ => {}
     }
     let tok = cursor_token?;
@@ -127,9 +143,10 @@ pub fn resolve(r: &Reference, current: &Path, root: &Path, files: &[Arc<str>]) -
         if out.len() >= MAX_CANDIDATES {
             return false;
         }
-        if !seen.contains(&p) && p.is_file() {
-            seen.insert(p.clone());
-            out.push(p);
+        let norm = normalize_lexical(&p);
+        if !seen.contains(&norm) && norm.is_file() {
+            seen.insert(norm.clone());
+            out.push(norm);
         }
         out.len() < MAX_CANDIDATES
     };
@@ -150,7 +167,8 @@ pub fn resolve(r: &Reference, current: &Path, root: &Path, files: &[Arc<str>]) -
             add(base.join(name).join("mod.rs"));
         }
         Reference::RustUse(segs) => {
-            let (base, rest): (PathBuf, &[String]) = match segs[0].as_str() {
+            let Some(first) = segs.first().map(String::as_str) else { return Vec::new() };
+            let (base, rest): (PathBuf, &[String]) = match first {
                 "crate" => (crate_src(current, root), &segs[1..]),
                 "self" => (rust_module_dir(current), &segs[1..]),
                 "super" => {
@@ -227,6 +245,261 @@ pub fn resolve(r: &Reference, current: &Path, root: &Path, files: &[Arc<str>]) -
                     add(base.join(format!("index.{ext}")));
                 }
             }
+        }
+    }
+    out
+}
+
+/// Resolves a batch of extracted imports for `current` into workspace-relative paths in at
+/// most **one** `O(F)` pass over `files` (instead of `O(I × F)`), deduplicating identical
+/// imports and resolving direct filesystem paths in `O(1)` without scanning `files`.
+pub fn resolve_imports_batch(refs: &[Reference], current: &Path, root: &Path, files: &[Arc<str>]) -> HashSet<Arc<str>> {
+    let mut unique: Vec<&Reference> = Vec::new();
+    let mut seen_refs: HashSet<&Reference> = HashSet::new();
+    for r in refs {
+        if seen_refs.insert(r) {
+            unique.push(r);
+            if unique.len() >= MAX_BATCH_IMPORTS {
+                break;
+            }
+        }
+    }
+    if unique.is_empty() {
+        return HashSet::new();
+    }
+
+    let dir = current.parent().unwrap_or(root);
+    let mut out: HashSet<Arc<str>> = HashSet::new();
+    let mut cached_crate_src: Option<PathBuf> = None;
+    let mut insert_direct = |hit: &Path| {
+        let norm = normalize_lexical(hit);
+        if let Ok(rel) = norm.strip_prefix(root) {
+            let s = rel.to_string_lossy();
+            if !s.is_empty() {
+                out.insert(Arc::from(s.as_ref()));
+            }
+        }
+    };
+
+    // Buckets for Phase 2 single-pass O(F) resolution, indexed by basename for O(1) lookup.
+    struct FileTarget {
+        idx: usize,
+        suffix: String,
+        slash: String,
+    }
+    struct DirTarget {
+        idx: usize,
+        trimmed: String,
+        slash: String,
+    }
+    let mut file_targets: HashMap<String, Vec<FileTarget>> = HashMap::new();
+    let mut dir_targets: HashMap<String, Vec<DirTarget>> = HashMap::new();
+    let mut go_targets: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let mut next_idx = 0usize;
+
+    let mut add_file_suffix = |idx: usize, raw: &str| {
+        let suffix = raw.trim_start_matches("./");
+        if suffix.is_empty() || suffix.ends_with('/') {
+            return;
+        }
+        let base = suffix.rsplit('/').next().unwrap_or(suffix).to_string();
+        let slash = format!("/{suffix}");
+        file_targets.entry(base).or_default().push(FileTarget { idx, suffix: suffix.to_string(), slash });
+    };
+
+    for r in unique {
+        match r {
+            Reference::Include(p) | Reference::Plain(p) => {
+                let direct =
+                    [dir.join(p), root.join(p), root.join("include").join(p)].into_iter().find(|cand| cand.is_file());
+                if let Some(hit) = direct {
+                    insert_direct(&hit);
+                } else {
+                    let idx = next_idx;
+                    next_idx += 1;
+                    add_file_suffix(idx, p);
+                }
+            }
+            Reference::RustMod(name) => {
+                let base = rust_module_dir(current);
+                if let Some(hit) = [base.join(format!("{name}.rs")), base.join(name).join("mod.rs")]
+                    .into_iter()
+                    .find(|cand| cand.is_file())
+                {
+                    insert_direct(&hit);
+                }
+            }
+            Reference::RustUse(segs) => {
+                let Some(first) = segs.first().map(String::as_str) else { continue };
+                let (base, rest): (PathBuf, &[String]) = match first {
+                    "crate" => (cached_crate_src.get_or_insert_with(|| crate_src(current, root)).clone(), &segs[1..]),
+                    "self" => (rust_module_dir(current), &segs[1..]),
+                    "super" => {
+                        let mut b = rust_module_dir(current);
+                        let mut rest = &segs[..];
+                        while rest.first().map(String::as_str) == Some("super") {
+                            b = b.parent().map(Path::to_path_buf).unwrap_or(b);
+                            rest = &rest[1..];
+                        }
+                        (b, rest)
+                    }
+                    _ => (cached_crate_src.get_or_insert_with(|| crate_src(current, root)).clone(), &segs[..]),
+                };
+                'rust_use: for k in (1..=rest.len()).rev() {
+                    let p: PathBuf = rest[..k].iter().collect();
+                    for cand in [base.join(&p).with_extension("rs"), base.join(&p).join("mod.rs")] {
+                        if cand.is_file() {
+                            insert_direct(&cand);
+                            break 'rust_use;
+                        }
+                    }
+                }
+            }
+            Reference::GoImport(path) => {
+                let seg = path.rsplit('/').next().unwrap_or(path);
+                if !seg.is_empty() {
+                    let idx = next_idx;
+                    next_idx += 1;
+                    go_targets.entry(seg.to_string()).or_default().push((idx, path.clone()));
+                }
+            }
+            Reference::JavaImport(path) => {
+                let p = path.trim_end_matches(".*").replace('.', "/");
+                let idx = next_idx;
+                next_idx += 1;
+                if path.ends_with(".*") {
+                    let trimmed = p.trim_start_matches("./").trim_end_matches('/');
+                    if !trimmed.is_empty() {
+                        let base = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+                        let slash = format!("/{trimmed}");
+                        dir_targets.entry(base).or_default().push(DirTarget {
+                            idx,
+                            trimmed: trimmed.to_string(),
+                            slash,
+                        });
+                    }
+                } else {
+                    add_file_suffix(idx, &format!("{p}.java"));
+                }
+            }
+            Reference::PythonModule(m) => {
+                let dots = m.chars().take_while(|&c| c == '.').count();
+                let name = m[dots..].replace('.', "/");
+                if dots > 0 {
+                    let mut base = dir.to_path_buf();
+                    for _ in 1..dots {
+                        base = base.parent().map(Path::to_path_buf).unwrap_or(base);
+                    }
+                    if let Some(hit) = [base.join(format!("{name}.py")), base.join(&name).join("__init__.py")]
+                        .into_iter()
+                        .find(|cand| cand.is_file())
+                    {
+                        insert_direct(&hit);
+                    }
+                } else if !name.is_empty() {
+                    let idx_py = next_idx;
+                    let idx_init = next_idx + 1;
+                    next_idx += 2;
+                    add_file_suffix(idx_py, &format!("{name}.py"));
+                    add_file_suffix(idx_init, &format!("{name}/__init__.py"));
+                }
+            }
+            Reference::JsModule(spec) => {
+                if spec.starts_with('.') {
+                    let base = dir.join(spec);
+                    const EXTS: [&str; 7] = ["ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs"];
+                    let hit = std::iter::once(base.clone())
+                        .chain(EXTS.iter().map(|ext| PathBuf::from(format!("{}.{ext}", base.display()))))
+                        .chain(EXTS.iter().map(|ext| base.join(format!("index.{ext}"))))
+                        .find(|cand| cand.is_file());
+                    if let Some(h) = hit {
+                        insert_direct(&h);
+                    }
+                }
+            }
+        }
+    }
+
+    if next_idx == 0 || files.is_empty() {
+        return out;
+    }
+
+    // Single O(F) pass over workspace files tracking only the single best match per target.
+    let cur = current.strip_prefix(root).unwrap_or(current).to_string_lossy();
+    let cur_parts: Vec<&str> = cur.split('/').collect();
+    let shared = |p: &str| cur_parts.iter().zip(p.split('/')).take_while(|&(a, b)| *a == b).count();
+
+    type SimWinner<'a> = ((usize, Reverse<usize>, Reverse<&'a str>), &'a Arc<str>);
+    type GoWinner<'a> = ((bool, Reverse<usize>, Reverse<&'a str>), &'a Arc<str>);
+    let mut best_sim: Vec<Option<SimWinner<'_>>> = vec![None; next_idx];
+    let mut best_go: Vec<Option<GoWinner<'_>>> = vec![None; next_idx];
+
+    for f in files {
+        let f_str = f.as_ref();
+        let (parent, basename) = f_str.rsplit_once('/').unwrap_or(("", f_str));
+        if let Some(targets) = file_targets.get(basename) {
+            let mut sh: Option<usize> = None;
+            for t in targets {
+                if f_str == t.suffix || f_str.ends_with(&t.slash) {
+                    let s = *sh.get_or_insert_with(|| shared(f_str));
+                    let key = (s, Reverse(f_str.len()), Reverse(f_str));
+                    if best_sim[t.idx].as_ref().is_none_or(|(cur_k, _)| key > *cur_k) {
+                        best_sim[t.idx] = Some((key, f));
+                    }
+                }
+            }
+        }
+        if !parent.is_empty() && (!dir_targets.is_empty() || !go_targets.is_empty()) {
+            let parent_base = parent.rsplit('/').next().unwrap_or(parent);
+            if let Some(targets) = dir_targets.get(parent_base) {
+                let mut sh: Option<usize> = None;
+                for t in targets {
+                    if parent == t.trimmed || parent.ends_with(&t.slash) {
+                        let s = *sh.get_or_insert_with(|| shared(f_str));
+                        let key = (s, Reverse(f_str.len()), Reverse(f_str));
+                        if best_sim[t.idx].as_ref().is_none_or(|(cur_k, _)| key > *cur_k) {
+                            best_sim[t.idx] = Some((key, f));
+                        }
+                    }
+                }
+            }
+            if basename.ends_with(".go")
+                && let Some(targets) = go_targets.get(parent_base)
+            {
+                for (idx, path) in targets {
+                    if path == parent || path.strip_suffix(parent).is_some_and(|pre| pre.ends_with('/')) {
+                        let key = (!f_str.ends_with("_test.go"), Reverse(f_str.len()), Reverse(f_str));
+                        if best_go[*idx].as_ref().is_none_or(|(cur_k, _)| key > *cur_k) {
+                            best_go[*idx] = Some((key, f));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for winner in best_sim.into_iter().flatten().map(|(_, f)| f).chain(best_go.into_iter().flatten().map(|(_, f)| f)) {
+        if root.join(winner.as_ref()).is_file() {
+            out.insert(winner.clone());
+        }
+    }
+    out
+}
+
+/// Pure lexical path normalizer collapsing `.` and `..` without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(c);
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
     out
@@ -467,6 +740,66 @@ mod tests {
         assert!(
             gf < std::time::Duration::from_millis(500) && ga < std::time::Duration::from_millis(500),
             "gf took {gf:?}, ga took {ga:?} with 6000 same-named files"
+        );
+    }
+
+    #[test]
+    fn resolve_imports_batch_handles_many_imports_and_large_workspaces_in_linear_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for f in ["pkg/mod_a.py", "include/common.h", "src/main.c", "go/service/svc.go"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+        }
+        let mut list: Vec<Arc<str>> =
+            (0..20_000).map(|i| Arc::from(format!("dir{:02}/file_{i}.py", i % 100))).collect();
+        list.push(Arc::from("pkg/mod_a.py"));
+        list.push(Arc::from("include/common.h"));
+        list.push(Arc::from("go/service/svc.go"));
+
+        // 16,384 Python imports (like `from pkg.mod_a import a0..a16383`) + distinct misses + C/Go.
+        let mut refs: Vec<Reference> = (0..16_000).map(|_| Reference::PythonModule("pkg.mod_a".into())).collect();
+        for i in 0..380 {
+            refs.push(Reference::Include(format!("missing_{i}.h")));
+        }
+        refs.push(Reference::Include("common.h".into()));
+        refs.push(Reference::GoImport("example.com/repo/go/service".into()));
+
+        let t = std::time::Instant::now();
+        let got = resolve_imports_batch(&refs, &root.join("src/main.c"), &root, &list);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "batch resolve took {:?}", t.elapsed());
+        assert!(got.contains("pkg/mod_a.py"), "{got:?}");
+        assert!(got.contains("include/common.h"), "{got:?}");
+        assert!(got.contains("go/service/svc.go"), "{got:?}");
+    }
+
+    #[test]
+    fn resolve_imports_batch_normalizes_dot_and_parent_segments_and_rejects_escape() {
+        let outer = tempfile::tempdir().unwrap();
+        let outer_root = outer.path().canonicalize().unwrap();
+        let root = outer_root.join("repo");
+        std::fs::write(outer_root.join("outside.ts"), "export const x = 1;\n").unwrap();
+        for f in ["src/app.ts", "src/util.ts", "shared/api.ts", "src/local.h", "include/common.h"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+        }
+        let refs = vec![
+            Reference::JsModule("./util".into()),
+            Reference::JsModule("../shared/api".into()),
+            Reference::JsModule("../../outside".into()),
+            Reference::Include("./local.h".into()),
+            Reference::Include("../include/common.h".into()),
+        ];
+        let got = resolve_imports_batch(&refs, &root.join("src/app.ts"), &root, &[]);
+        assert!(got.contains("src/util.ts"), "normalized ./ JS import expected: {got:?}");
+        assert!(got.contains("shared/api.ts"), "normalized ../ JS import expected: {got:?}");
+        assert!(got.contains("src/local.h"), "normalized ./ include expected: {got:?}");
+        assert!(got.contains("include/common.h"), "normalized ../ include expected: {got:?}");
+        assert!(
+            got.iter().all(|p| !p.contains("/./") && !p.contains("/../") && !p.contains("outside")),
+            "no unnormalized or escaped paths allowed: {got:?}"
         );
     }
 }

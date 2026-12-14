@@ -64,20 +64,27 @@ impl LanguageId {
 
     /// True for languages whose definitions are indexed in this build.
     pub fn is_indexed(self) -> bool {
-        matches!(
-            self,
-            LanguageId::Rust
-                | LanguageId::C
-                | LanguageId::Cpp
-                | LanguageId::Assembly
-                | LanguageId::Java
-                | LanguageId::Go
-        )
+        !matches!(self, LanguageId::PlainText)
     }
 
     /// Languages whose symbols commonly link against each other (C, C++, Assembly).
     pub fn is_native_family(self) -> bool {
         matches!(self, LanguageId::C | LanguageId::Cpp | LanguageId::Assembly)
+    }
+
+    /// Languages whose symbols and types may refer to each other across files.
+    pub fn compatible_family(self) -> &'static [LanguageId] {
+        use LanguageId::*;
+        match self {
+            C | Cpp | Assembly => &[C, Cpp, Assembly],
+            TypeScript | Tsx | JavaScript => &[TypeScript, Tsx, JavaScript],
+            Rust => &[Rust],
+            Java => &[Java],
+            Go => &[Go],
+            Python => &[Python],
+            Bash => &[Bash],
+            PlainText => &[PlainText],
+        }
     }
 }
 
@@ -209,6 +216,52 @@ impl Visibility {
             _ => Visibility::Unknown,
         }
     }
+
+    /// Compact UML visibility prefix (`+`, `-`, `#`, `~`, or space when unknown).
+    pub fn uml_symbol(self) -> char {
+        match self {
+            Visibility::Public => '+',
+            Visibility::Private => '-',
+            Visibility::Protected => '#',
+            Visibility::Internal => '~',
+            Visibility::Unknown => ' ',
+        }
+    }
+}
+
+/// Kind of a structural relationship between two types. Stored in the index; never renumber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RelationKind {
+    Extends = 1,
+    Implements = 2,
+    Composes = 3,
+    Aggregates = 4,
+}
+
+impl RelationKind {
+    /// Every kind (the values stored in the index).
+    pub const ALL: [RelationKind; 4] =
+        [RelationKind::Extends, RelationKind::Implements, RelationKind::Composes, RelationKind::Aggregates];
+
+    pub fn from_u8(v: u8) -> Option<RelationKind> {
+        match v {
+            1 => Some(RelationKind::Extends),
+            2 => Some(RelationKind::Implements),
+            3 => Some(RelationKind::Composes),
+            4 => Some(RelationKind::Aggregates),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RelationKind::Extends => "extends",
+            RelationKind::Implements => "implements",
+            RelationKind::Composes => "composes",
+            RelationKind::Aggregates => "aggregates",
+        }
+    }
 }
 
 /// Kind of a structural edge from one symbol to a name. Stored in the index.
@@ -288,12 +341,33 @@ pub struct ExtractedImport {
     pub system: bool,
 }
 
+/// A structural relationship between two types extracted from one file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedTypeRelation {
+    /// Name of the owning/derived/implementing type.
+    pub source_type: String,
+    /// Optional namespace/module qualifier on `source_type`.
+    pub source_qualifier: Option<String>,
+    /// Name of the base, trait/interface, or field target type.
+    pub target_type: String,
+    /// Optional namespace/module qualifier on `target_type`.
+    pub target_qualifier: Option<String>,
+    /// Field name for `Composes` / `Aggregates` relationships.
+    pub field_name: Option<String>,
+    pub kind: RelationKind,
+    /// Index of the source type symbol within the same `FileExtract::symbols`, or `None`
+    /// for out-of-line blocks (e.g. Rust `impl Trait for Type`).
+    pub source_sym: Option<u32>,
+    pub line: u32,
+}
+
 /// Everything extracted from one file.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileExtract {
     pub symbols: Vec<ExtractedSymbol>,
     pub calls: Vec<ExtractedCall>,
     pub imports: Vec<ExtractedImport>,
+    pub type_relations: Vec<ExtractedTypeRelation>,
 }
 
 /// Semantic token kinds used for syntax highlighting.
@@ -424,6 +498,20 @@ mod tests {
         assert!(EdgeKind::from_u8(0).is_none());
         for v in EdgeKind::TypeRef as u8 + 1..=u8::MAX {
             assert!(EdgeKind::from_u8(v).is_none(), "{v}");
+        }
+    }
+
+    #[test]
+    fn relation_kind_roundtrip() {
+        let _ = |k: RelationKind| match k {
+            RelationKind::Extends | RelationKind::Implements | RelationKind::Composes | RelationKind::Aggregates => (),
+        };
+        for k in RelationKind::ALL {
+            assert_eq!(RelationKind::from_u8(k as u8), Some(k));
+        }
+        assert!(RelationKind::from_u8(0).is_none());
+        for v in RelationKind::Aggregates as u8 + 1..=u8::MAX {
+            assert!(RelationKind::from_u8(v).is_none(), "{v}");
         }
     }
 

@@ -7,7 +7,7 @@ use super::{
     Walker, anonymous_body, body_start, clip_rc, compact_clipped, end_row, extend_prefix, field_children, find_child,
     find_named_child, has_child, is_container, qualify, strip_generics, to_u32,
 };
-use crate::model::{EdgeKind, ExtractedSymbol, SymbolKind, Visibility};
+use crate::model::{EdgeKind, ExtractedSymbol, RelationKind, SymbolKind, Visibility};
 
 impl<'a, 't> Walker<'a, 't> {
     // ----- C and C++ ------------------------------------------------------------------
@@ -224,8 +224,17 @@ impl<'a, 't> Walker<'a, 't> {
             let mut sym = self.c_symbol_with_sig(scope, kind, &name, node, sig);
             sym.visibility = if ctx != Ctx::Record && is_static { Visibility::Private } else { access };
             sym.is_declaration = declaration;
+            let field_name = name.name.clone();
             if let Some(index) = self.push(sym) {
                 first.get_or_insert((index, name.name));
+            }
+            if ctx == Ctx::Record
+                && kind == SymbolKind::Field
+                && let Some(ty) = node.child_by_field_name("type")
+                && anonymous_body(ty).is_none()
+            {
+                let ty_text = self.signature(ty.start_byte(), body_start(ty).unwrap_or(ty.end_byte()));
+                self.field_type_relations(scope, &field_name, &ty_text, c_declarator_indirect(declarator), node);
             }
         }
         // `struct { ... } member;`: the anonymous record's fields are reached through
@@ -262,6 +271,33 @@ impl<'a, 't> Walker<'a, 't> {
         let Some(index) = self.push(sym) else {
             return Flow::Descend;
         };
+        if let Some(clause) = find_named_child(node, |c| c.kind() == "base_class_clause") {
+            let mut cursor = clause.walk();
+            for child in clause.named_children(&mut cursor) {
+                let target_node = match child.kind() {
+                    "type_identifier" | "qualified_identifier" | "template_type" => Some(child),
+                    "base_class_specifier" => find_named_child(child, |c| {
+                        matches!(c.kind(), "type_identifier" | "qualified_identifier" | "template_type")
+                    }),
+                    _ => None,
+                };
+                if let Some(tn) = target_node
+                    && let Some(base) = self.c_name(tn)
+                {
+                    let qual = base.qualifier();
+                    self.type_relation(
+                        &name.name,
+                        name.qualifier(),
+                        &base.name,
+                        qual,
+                        None,
+                        RelationKind::Extends,
+                        Some(index),
+                        tn,
+                    );
+                }
+            }
+        }
         let mut inner = self.scopes[scope].clone();
         // Plain enumerators belong to the enclosing scope; `enum class` members and the
         // members of other types are qualified by the type.
@@ -480,6 +516,24 @@ impl<'a, 't> Walker<'a, 't> {
 /// Default member visibility of a C++ record (`class` members are private).
 fn record_access(specifier: Node) -> Visibility {
     if specifier.kind() == "class_specifier" { Visibility::Private } else { Visibility::Public }
+}
+
+/// True when a C/C++ declarator introduces a pointer or reference (`*p`, `&r`).
+fn c_declarator_indirect(node: Node) -> bool {
+    let mut n = node;
+    for _ in 0..MAX_CHAIN {
+        match n.kind() {
+            "pointer_declarator" | "reference_declarator" | "abstract_pointer_declarator" => return true,
+            "init_declarator" | "parenthesized_declarator" | "array_declarator" => {
+                match n.child_by_field_name("declarator").or_else(|| find_named_child(n, |_| true)) {
+                    Some(next) => n = next,
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 /// Follows a C/C++ declarator to the declared name. The flag is true when the name

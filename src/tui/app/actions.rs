@@ -13,6 +13,7 @@ impl App {
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.dispatch_key(key);
         self.sync_picker_preview();
+        self.sync_blame_viewport();
     }
 
     fn dispatch_key(&mut self, key: KeyEvent) {
@@ -23,6 +24,8 @@ impl App {
         match &self.overlay {
             Some(Overlay::Picker(_)) => return self.picker_key(key),
             Some(Overlay::Help { .. }) => return self.help_key(key),
+            Some(Overlay::LspStatus { .. }) => return self.lsp_status_key(key),
+            Some(Overlay::ConfirmExport(_)) => return self.confirm_export_key(key),
             Some(Overlay::Hover(h)) if h.focused => return self.hover_key(key),
             Some(Overlay::Hover(_)) => {
                 let is_k = key.code == KeyCode::Char('K') && self.keys.is_idle();
@@ -63,7 +66,10 @@ impl App {
     fn do_action(&mut self, action: Action, count: Option<usize>) {
         let n = count.unwrap_or(1);
         match action {
-            Action::Move(m) => self.motion(m, count),
+            Action::Move(m) => {
+                self.cancel_cursor_lsp_requests();
+                self.motion(m, count);
+            }
             Action::Align(a) => {
                 let rows = self.code.rows.max(1);
                 let line = self.code.cur.line;
@@ -75,10 +81,19 @@ impl App {
             }
             Action::Definition => self.goto_definition(false),
             Action::Declaration => self.goto_definition(true),
+            Action::TypeDefinition => self.goto_type_definition(),
+            Action::Implementation => self.goto_implementations(),
             Action::Alternates => self.show_alternates(),
             Action::OpenReference => self.open_reference(),
             Action::ToggleHeader => self.toggle_header(),
             Action::References => self.find_references(),
+            Action::CallGraph => self.open_call_graph(None),
+            Action::UmlSymbol => self.open_uml_symbol(),
+            Action::UmlFile => self.open_uml_file(),
+            Action::ToggleBlame => self.toggle_blame(),
+            Action::ShowCommit => self.show_commit_for_cursor(),
+            Action::TrustWorkspace => self.cmd_trust(""),
+            Action::LspStatus => self.open_lsp_status(),
             Action::Hover => self.hover(),
             Action::JumpBack => {
                 if let Some(cur) = self.current_location() {
@@ -109,16 +124,32 @@ impl App {
             Action::NextHit => self.step_hit(1),
             Action::PrevHit => self.step_hit(-1),
             Action::SearchPrompt(fwd) => {
-                self.prompt = Some(Prompt { kind: PromptKind::Search(fwd), text: String::new() })
+                self.cancel_cursor_lsp_requests();
+                self.prompt = Some(Prompt { kind: PromptKind::Search(fwd), text: String::new() });
             }
             Action::SearchNext => self.search_step(true, n),
             Action::SearchPrev => self.search_step(false, n),
             Action::SearchWord(fwd) => self.search_word(fwd),
-            Action::FindFile => self.open_picker(PickerKind::Files),
-            Action::FindSymbol => self.open_picker(PickerKind::Symbols),
-            Action::FindOutline => self.open_picker(PickerKind::Outline),
-            Action::ThemePicker => self.open_picker(PickerKind::Themes),
-            Action::GrepPrompt => self.prompt = Some(Prompt { kind: PromptKind::Grep, text: String::new() }),
+            Action::FindFile => {
+                self.cancel_cursor_lsp_requests();
+                self.open_picker(PickerKind::Files);
+            }
+            Action::FindSymbol => {
+                self.cancel_cursor_lsp_requests();
+                self.open_picker(PickerKind::Symbols);
+            }
+            Action::FindOutline => {
+                self.cancel_cursor_lsp_requests();
+                self.open_picker(PickerKind::Outline);
+            }
+            Action::ThemePicker => {
+                self.cancel_cursor_lsp_requests();
+                self.open_picker(PickerKind::Themes);
+            }
+            Action::GrepPrompt => {
+                self.cancel_cursor_lsp_requests();
+                self.prompt = Some(Prompt { kind: PromptKind::Grep, text: String::new() });
+            }
             Action::Visual(linewise) => {
                 self.code.visual = match self.code.visual {
                     Some((_, lw)) if lw == linewise => None,
@@ -131,7 +162,10 @@ impl App {
             Action::FocusPane(p) => self.focus_pane(p),
             Action::FocusDir(d) => self.focus_dir(d),
             Action::FocusCycle => self.focus_cycle(),
-            Action::Zoom => self.layout.zoom = !self.layout.zoom,
+            Action::Zoom => {
+                self.cancel_cursor_lsp_requests();
+                self.layout.zoom = !self.layout.zoom;
+            }
             Action::Resize(c) => match c {
                 '<' => self.layout.sidebar_width = self.layout.sidebar_width.saturating_sub(4).max(16),
                 '>' => self.layout.sidebar_width = (self.layout.sidebar_width + 4).min(80),
@@ -144,19 +178,30 @@ impl App {
                 self.layout.preview = !self.layout.preview;
                 if self.layout.preview {
                     self.preview.key = None;
+                    self.preview.error = None;
                     self.update_preview();
+                } else {
+                    self.cancel_lsp_preview();
                 }
             }
             Action::Edit => self.request_editor(),
-            Action::Command => self.prompt = Some(Prompt { kind: PromptKind::Command, text: String::new() }),
-            Action::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            Action::Command => {
+                self.cancel_cursor_lsp_requests();
+                self.prompt = Some(Prompt { kind: PromptKind::Command, text: String::new() });
+            }
+            Action::Help => {
+                self.cancel_cursor_lsp_requests();
+                self.overlay = Some(Overlay::Help { scroll: 0 });
+            }
             Action::Quit => self.quit = true,
             Action::CloseOrHint => {
                 if self.layout.drawer {
                     self.layout.drawer = false;
+                    self.cancel_lsp_refs();
                     self.focus = Focus::Code;
                 } else if self.layout.preview {
                     self.layout.preview = false;
+                    self.cancel_lsp_preview();
                 } else {
                     self.toast(Level::Info, "read-only viewer: press :q or ZQ to quit".into());
                 }
@@ -185,11 +230,29 @@ impl App {
     }
 
     fn cancel_jobs(&mut self) {
-        for c in [self.fuzzy_cancel.take(), self.search_cancel.take()].into_iter().flatten() {
+        for c in [
+            self.fuzzy_cancel.take(),
+            self.search_cancel.take(),
+            self.blame.cancel.take(),
+            self.drawer.commit.cancel.take(),
+            self.drawer.call_graph.cancel.take(),
+            self.drawer.uml.cancel.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             c.store(true, Ordering::Relaxed);
         }
         self.drawer.refs.busy = false;
         self.drawer.grep.busy = false;
+        self.drawer.call_graph.busy = false;
+        self.drawer.uml.busy = false;
+        self.drawer.commit.busy = false;
+        self.blame.busy = false;
+        self.blame.pending = None;
+        self.blame.enabled = false;
+        self.blame.clear_cache();
+        self.cancel_lsp_requests();
     }
 
     // ----- motions ---------------------------------------------------------------------
@@ -370,11 +433,13 @@ impl App {
     fn focus_pane(&mut self, p: u8) {
         match p {
             1 => {
+                self.cancel_cursor_lsp_requests();
                 self.layout.sidebar = true;
                 self.focus = Focus::Sidebar;
             }
             2 => self.focus = Focus::Code,
             3 => {
+                self.cancel_cursor_lsp_requests();
                 self.layout.drawer = true;
                 self.focus = Focus::Drawer;
             }
@@ -383,7 +448,7 @@ impl App {
     }
 
     fn focus_dir(&mut self, d: char) {
-        self.focus = match (d, self.focus) {
+        let next = match (d, self.focus) {
             ('h', Focus::Code) if self.layout.sidebar => Focus::Sidebar,
             ('l', Focus::Sidebar) => Focus::Code,
             ('j', Focus::Code) if self.layout.drawer => Focus::Drawer,
@@ -392,6 +457,10 @@ impl App {
             ('l', Focus::Drawer) => Focus::Code,
             (_, f) => f,
         };
+        if next != Focus::Code && self.focus == Focus::Code {
+            self.cancel_cursor_lsp_requests();
+        }
+        self.focus = next;
     }
 
     fn focus_cycle(&mut self) {
@@ -404,7 +473,11 @@ impl App {
             order.push(Focus::Drawer);
         }
         let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        self.focus = order[(i + 1) % order.len()];
+        let next = order[(i + 1) % order.len()];
+        if next != Focus::Code && self.focus == Focus::Code {
+            self.cancel_cursor_lsp_requests();
+        }
+        self.focus = next;
     }
 
     fn help_key(&mut self, key: KeyEvent) {
@@ -477,9 +550,15 @@ fn is_code_action(a: &Action) -> bool {
             | Action::Align(_)
             | Action::Definition
             | Action::Declaration
+            | Action::TypeDefinition
+            | Action::Implementation
             | Action::OpenReference
             | Action::ToggleHeader
             | Action::References
+            | Action::CallGraph
+            | Action::UmlSymbol
+            | Action::ToggleBlame
+            | Action::ShowCommit
             | Action::Hover
             | Action::SearchPrompt(_)
             | Action::SearchNext

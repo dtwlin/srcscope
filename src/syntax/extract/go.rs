@@ -2,9 +2,9 @@ use tree_sitter::Node;
 
 use super::{
     Ctx, Flow, MAX_CHAIN, MAX_FILE_CALLS, MAX_FILE_SYMBOLS, MAX_SIGNATURE, Walker, clip, field_children, find_child,
-    find_named_child, qualify,
+    find_named_child, qualify, split_type_path,
 };
-use crate::model::{EdgeKind, SymbolKind, Visibility};
+use crate::model::{EdgeKind, RelationKind, SymbolKind, Visibility};
 
 impl<'a, 't> Walker<'a, 't> {
     // ----- Go -------------------------------------------------------------------------
@@ -20,6 +20,15 @@ impl<'a, 't> Walker<'a, 't> {
                     sym.visibility = go_visibility(&sym.name);
                     sym.is_declaration = true;
                     self.push(sym);
+                }
+                Flow::Skip
+            }
+            "type_elem" if ctx == Ctx::Interface => {
+                if let Some(owner) = self.scopes[scope].owner.as_deref().map(str::to_string) {
+                    let source_sym = self.scopes[scope].parent;
+                    let text = self.signature(node.start_byte(), node.end_byte());
+                    let (target, qual) = split_type_path(text.trim_start_matches('~'));
+                    self.type_relation(&owner, None, &target, qual, None, RelationKind::Extends, source_sym, node);
                 }
                 Flow::Skip
             }
@@ -120,6 +129,15 @@ impl<'a, 't> Walker<'a, 't> {
                 self.symbol_with_sig(scope, SymbolKind::Field, name.clone(), name_node.start_position(), node, sig);
             sym.visibility = go_visibility(&name);
             self.push(sym);
+            if embedded {
+                if let Some(owner) = self.scopes[scope].owner.as_deref().map(str::to_string) {
+                    let source_sym = self.scopes[scope].parent;
+                    let (_, qual) = split_type_path(type_text.trim_start_matches('*'));
+                    self.type_relation(&owner, None, &name, qual, None, RelationKind::Composes, source_sym, node);
+                }
+            } else {
+                self.field_type_relations(scope, &name, &type_text, false, node);
+            }
         }
         Flow::Skip
     }

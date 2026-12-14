@@ -5,27 +5,42 @@ workspace in the background, highlights code with Tree-sitter, and lets you move
 through definitions, references, includes, and history with Vim-style keys. When you
 want to change something, it hands the file to your own editor at the exact line.
 
-srcscope never modifies your source files and never executes anything from the
-repository you are reading.
+srcscope never modifies your source files and never executes anything from an untrusted
+repository.
 
-> Status: early development (milestone 1 of 5). Navigation in this build is
-> name-based ("heuristic") and every result says so. Language-server precision,
-> call graphs, UML diagrams, git blame, and AI explanations are planned for later
-> milestones.
+> Status: early development (milestone 3 of 5). Local navigation works immediately with
+> zero setup and labels name-based results `Heuristic`; optional Workspace-Trust-gated
+> language servers (`:trust` / `--trust-lsp`) upgrade navigation, references, hover, and
+> call graphs to `Exact (LSP: <server>)`. AI explanations and the 2D graph canvas are
+> planned for milestones 4–5.
 
 ## Features in this build
 
 - **Fast startup on big trees**: the file view opens immediately while a parallel
   walker indexes definitions into a local SQLite cache; later launches re-parse only
   changed files.
-- **Languages**: Rust, C, C++, Assembly (GNU as / AT&T, NASM, ARM, AArch64, RISC-V,
+- **Languages**: Rust, C, C++, Assembly (GNU as / AT&T, NASM, ARM32, AArch64, RISC-V,
   including preprocessed `.S` files), Java, Go, Python, TypeScript/TSX, JavaScript,
-  and Bash. All get syntax highlighting; Rust, C, C++, Assembly, Java, and Go are
-  indexed for navigation.
-- **Navigation**: go to definition (`gd`), declaration (`gD`), alternates when a name
-  has several definitions (`gL`), references (`gr`), the include or import under the
-  cursor (`gf`), header/source toggle (`ga`), jump history (`Ctrl-o` / `Ctrl-i`), and
-  bookmarks (`m` / `'`). C calls resolve into assembly and back.
+  and Bash. All 10 languages are highlighted and indexed for navigation, call graphs,
+  and UML diagrams (including extensionless `#!` scripts).
+- **Navigation**: go to definition (`gd`), declaration (`gD`), type definition (`gt`),
+  implementations (`gI`), alternates when a name has several definitions (`gL`),
+  references (`gr`, with `[R]`/`[W]`/`[C]` badges and `w` read/write filtering), the
+  include/import/`source` under the cursor (`gf`), header/source toggle (`ga`), jump
+  history (`Ctrl-o` / `Ctrl-i`), and bookmarks (`m` / `'`). C calls resolve into assembly
+  and back — even when `clangd` returns only a header prototype.
+- **Optional trusted LSP**: workspaces open untrusted by default (zero language servers
+  spawned). Run `:trust` (or `--trust-lsp` for one session, or configure
+  `[lsp].trusted_prefixes`) to enable `clangd`, `rust-analyzer`, `gopls`, `jdtls`,
+  `basedpyright`/`pyright`, `typescript-language-server`, or `bash-language-server`.
+  While a server is starting or indexing (`$/progress`), srcscope keeps serving local
+  results at 0 ms. Use `:lsp` to inspect/control servers and `srcscope eval` to measure
+  local-vs-LSP accuracy.
+- **Structure views & Git Blame**: interactive call graphs (`gc`) and UML class/type
+  diagrams (`gu` / `Space g`) rendered as compact Unicode trees with cycle markers,
+  expandable heuristic candidates, clipboard yank (`y`), and injection-safe
+  `:export-graph[!] <fmt> [path]` (Mermaid, PlantUML, DOT, Unicode); read-only inline
+  `git blame` gutter (`gb`) and commit diff viewer (`gB`).
 - **Reading aids**: sticky scope headers, a definition preview that follows the cursor
   (`Space p`), hover with doc comments (`K`), an outline, a file tree, and highlighting
   of other uses of the word under the cursor.
@@ -50,9 +65,12 @@ cargo install --path .
 ## Usage
 
 ```sh
-srcscope                 # current workspace
+srcscope                 # current workspace (untrusted / local-only by default)
 srcscope path/to/repo    # a directory
 srcscope src/main.c:120  # a file at a line (and optional :column)
+srcscope --trust-lsp     # trust this workspace for LSP for this session
+srcscope --no-lsp        # force local-only mode even in trusted workspaces
+srcscope eval --trust-lsp --lang c   # measure local index accuracy vs. trusted LSP
 ```
 
 The workspace root is the nearest directory containing `.git` (or another VCS
@@ -63,8 +81,11 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | Keys | Action |
 | :--- | :--- |
 | `h j k l`, `w b e`, `gg G`, `Ctrl-d Ctrl-u`, counts | Vim motions |
-| `gd` / `Enter`, `gD`, `gL` | definition, declaration, other candidates |
-| `gr` | references (in the bottom drawer; `/` filters, `!text` excludes) |
+| `gd` / `Enter`, `gD`, `gt`, `gI`, `gL` | definition, declaration, type definition, implementations, alternates |
+| `:trust`, `:untrust`, `:lsp` | manage workspace LSP trust and inspect/start/stop/restart servers |
+| `gr` | references (`[R]`/`[W]`/`[C]` badges; `w` filters writes/reads, `/` filters, `!text` excludes) |
+| `gc`, `gu`, `Space g` | call graph, UML for type, UML for file (`d`/`m`/`+`/`-`/`f`/`o`/`y`/`x` in drawer) |
+| `gb`, `gB` | toggle read-only `git blame` gutter, show commit diff for cursor line |
 | `gf`, `ga` | open include/import, header ↔ source |
 | `Ctrl-o`, `Ctrl-i` (`Tab`) | back, forward |
 | `K` | hover; press again to scroll it |
@@ -133,6 +154,14 @@ exclude = ["third_party/", "*.generated.c"]
 [performance]
 index_threads = 0           # 0 = derive from CPU count
 interactive_threads = 0
+
+[lsp]
+enabled = true              # set false to disable LSP everywhere
+trusted_prefixes = []       # e.g. ["~/work"] — auto-trusted workspace prefixes
+request_timeout_ms = 5000
+# [lsp.servers.clangd]
+# command = "/usr/bin/clangd --background-index"
+# disabled = false
 ```
 
 Files listed in `.gitignore` and `.srcscopeignore` are skipped.
@@ -158,7 +187,8 @@ Linux and macOS.
 - Index cache: `$XDG_CACHE_HOME/srcscope/` (`~/.cache/srcscope/`;
   macOS: `~/Library/Caches/srcscope/`), one subdirectory per workspace. Safe to delete;
   it is rebuilt on demand, or run with `--reindex`.
-- Session (last position, bookmarks, jump history): `sessions/` in the state directory,
+- Session (last position, bookmarks, jump history) and trusted workspace roots
+  (`trusted_workspaces.json`): in the state directory,
   `$XDG_STATE_HOME/srcscope/` (`~/.local/state/srcscope/`;
   macOS: `~/Library/Application Support/srcscope/`).
 - Diagnostic log, only when requested: `srcscope.log` in the state directory (see

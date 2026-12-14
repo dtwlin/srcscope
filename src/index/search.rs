@@ -32,6 +32,24 @@ pub struct SearchRequest {
     pub max_per_file: usize,
 }
 
+/// Syntactic role of a code reference hit (for `gr` badges and `[W]`/`[R]` filtering).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    Read,
+    Write,
+    Call,
+}
+
+impl RefKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            RefKind::Read => "[R]",
+            RefKind::Write => "[W]",
+            RefKind::Call => "[C]",
+        }
+    }
+}
+
 /// One matching line. `line` is 0-based; `col` is the byte offset of the first match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -41,6 +59,8 @@ pub struct Hit {
     pub text: String,
     /// `Some(true)` when the match is inside a comment or string literal.
     pub in_comment_or_string: Option<bool>,
+    /// Read/Write/Call classification for code hits (`None` when unfiltered or in comment/string).
+    pub ref_kind: Option<RefKind>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -48,6 +68,8 @@ pub struct SearchResult {
     pub hits: Vec<Hit>,
     pub truncated: bool,
     pub files_with_hits: usize,
+    /// Set when the references came from a trusted language server.
+    pub exact_server: Option<&'static str>,
 }
 
 pub fn build_matcher(kind: &SearchKind) -> Result<RegexMatcher, String> {
@@ -123,7 +145,69 @@ pub fn search(req: &SearchRequest, cancel: &AtomicBool) -> Result<SearchResult, 
             last = Some(&h.rel_path);
         }
     }
-    Ok(SearchResult { hits, truncated: truncated.load(Ordering::Relaxed), files_with_hits: files })
+    Ok(SearchResult { hits, truncated: truncated.load(Ordering::Relaxed), files_with_hits: files, exact_server: None })
+}
+
+/// Converts LSP `textDocument/references` locations into [`SearchResult`] off the UI thread,
+/// hydrating line snippets via [`crate::nav::buffer::read_regular_text`] and classifying
+/// `[R]`/`[W]`/`[C]` roles via [`classify_hits`].
+pub fn hits_from_lsp_locations(
+    root: &Path,
+    locs: &[crate::lsp::proto::LspLocation],
+    enc: crate::lsp::proto::PositionEncoding,
+    server_name: &'static str,
+    max_file_bytes: u64,
+    cancel: &AtomicBool,
+) -> SearchResult {
+    use std::collections::HashMap;
+    let mut by_file: HashMap<&Path, Vec<&crate::lsp::proto::LspLocation>> = HashMap::new();
+    let truncated = locs.len() > 2000;
+    for loc in locs.iter().take(2000) {
+        by_file.entry(loc.path.as_path()).or_default().push(loc);
+    }
+    let mut hits = Vec::with_capacity(locs.len().min(2000));
+    for (path, file_locs) in by_file {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let rel: Arc<str> = Arc::from(crate::workspace::rel_path(root, path).as_str());
+        let text_owned = crate::nav::buffer::read_regular_text(path, max_file_bytes)
+            .ok()
+            .flatten()
+            .map(|(b, _)| String::from_utf8_lossy(&b).into_owned());
+        let lines: Vec<&str> = text_owned
+            .as_deref()
+            .map(|s| s.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect())
+            .unwrap_or_default();
+        for loc in file_locs {
+            let line_str = lines.get(loc.line as usize).copied().unwrap_or("");
+            let byte_col = crate::lsp::proto::lsp_col_to_byte(line_str, loc.lsp_col, enc);
+            let snippet = truncate_on_char_boundary(line_str, 512).to_string();
+            hits.push(Hit {
+                rel_path: rel.clone(),
+                line: loc.line,
+                col: byte_col as u32,
+                text: snippet,
+                in_comment_or_string: Some(false),
+                ref_kind: None,
+            });
+        }
+    }
+    hits.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.line.cmp(&b.line)).then(a.col.cmp(&b.col)));
+    classify_hits(root, &mut hits, 150, max_file_bytes, std::time::Duration::from_millis(400), cancel);
+    // LSP references are semantically verified code references, never hide them as comment false positives.
+    for h in &mut hits {
+        h.in_comment_or_string = Some(false);
+    }
+    let mut files = 0;
+    let mut last: Option<&Arc<str>> = None;
+    for h in &hits {
+        if last != Some(&h.rel_path) {
+            files += 1;
+            last = Some(&h.rel_path);
+        }
+    }
+    SearchResult { hits, truncated, files_with_hits: files, exact_server: Some(server_name) }
 }
 
 fn search_file(
@@ -154,6 +238,7 @@ fn search_file(
                 col: col as u32,
                 text: truncate_on_char_boundary(line, 400).to_string(),
                 in_comment_or_string: None,
+                ref_kind: None,
             });
             Ok(hits.len() < max)
         }),
@@ -185,8 +270,9 @@ pub fn classify_hits(
         let path = root.join(hits[i].rel_path.as_ref());
         files_done += 1;
         if let Some(verdicts) = classify_file(&path, &hits[i..j], max_bytes, deadline, cancel) {
-            for (h, v) in hits[i..j].iter_mut().zip(verdicts) {
-                h.in_comment_or_string = Some(v);
+            for (h, (in_cs, kind)) in hits[i..j].iter_mut().zip(verdicts) {
+                h.in_comment_or_string = Some(in_cs);
+                h.ref_kind = kind;
             }
         }
         i = j;
@@ -199,7 +285,7 @@ fn classify_file(
     max_bytes: u64,
     deadline: std::time::Instant,
     cancel: &AtomicBool,
-) -> Option<Vec<bool>> {
+) -> Option<Vec<(bool, Option<RefKind>)>> {
     let (bytes, _) = crate::nav::buffer::read_regular_text(path, max_bytes).ok().flatten()?;
     let lang = languages::detect(path, &bytes[..bytes.len().min(8192)]);
     let text = String::from_utf8_lossy(&bytes);
@@ -213,19 +299,19 @@ fn classify_file(
     Some(
         hits.iter()
             .map(|h| {
-                let Some(b) = offset(h) else { return false };
+                let Some(b) = offset(h) else { return (false, Some(RefKind::Read)) };
                 cursor.reset(tree.root_node());
                 loop {
                     let n = cursor.node();
                     if b < n.start_byte() || b >= n.end_byte() {
-                        return false;
+                        return (false, Some(RefKind::Read));
                     }
                     let k = n.kind();
                     if k.contains("comment") || k.contains("string") || k == "char_literal" || k == "rune_literal" {
-                        return true;
+                        return (true, None);
                     }
                     if cursor.goto_first_child_for_byte(b).is_none() {
-                        return false;
+                        return (false, Some(classify_code_ref(n, lang, text.as_bytes())));
                     }
                 }
             })
@@ -233,7 +319,132 @@ fn classify_file(
     )
 }
 
-fn classify_asm_file(text: &str, line_starts: &[usize], hits: &[Hit]) -> Vec<bool> {
+/// Classifies a non-comment/non-string identifier leaf as `Write`, `Call`, or `Read` by
+/// inspecting its enclosing AST expression.
+fn classify_code_ref(leaf: tree_sitter::Node, lang: LanguageId, src: &[u8]) -> RefKind {
+    // Climb through target-preserving wrappers (`s.field`, `ns::fn`, `arr[i]`, `*ptr`, `(x)`).
+    let mut cur = leaf;
+    for _ in 0..16 {
+        let Some(p) = cur.parent() else { break };
+        let pk = p.kind();
+        let climbs = match pk {
+            "field_expression" | "selector_expression" | "field_access" => p.child_by_field_name("field") == Some(cur),
+            "member_expression" => p.child_by_field_name("property") == Some(cur),
+            "attribute" => p.child_by_field_name("attribute") == Some(cur),
+            "scoped_identifier" | "qualified_identifier" | "scoped_type_identifier" => {
+                p.child_by_field_name("name") == Some(cur)
+            }
+            "generic_function" => p.child_by_field_name("function") == Some(cur),
+            "subscript_expression" | "index_expression" | "subscript" | "array_access" => {
+                // `arr[i] = 1`: `arr` climbs to the subscript expression; `i` does not.
+                p.child_by_field_name("argument") == Some(cur)
+                    || p.child_by_field_name("value") == Some(cur)
+                    || p.child_by_field_name("operand") == Some(cur)
+                    || p.child_by_field_name("object") == Some(cur)
+                    || p.child_by_field_name("array") == Some(cur)
+                    || (p.named_child(0) == Some(cur) && p.named_child_count() >= 2)
+            }
+            "parenthesized_expression" => true,
+            "unary_expression" | "pointer_expression" => {
+                // Dereference `*p = 1` climbs to the assignment check.
+                src.get(p.start_byte()..p.end_byte()).is_some_and(|b| b.starts_with(b"*"))
+            }
+            _ => false,
+        };
+        if climbs {
+            cur = p;
+        } else {
+            break;
+        }
+    }
+
+    if let Some(p) = cur.parent() {
+        let pk = p.kind();
+        // 1. Direct write expressions: assignments, compound assignments, ++/--, &mut, &out.
+        if is_assignment_lhs(p, cur) {
+            return RefKind::Write;
+        }
+        // Multi-target LHS (`a, b = 1, 2` in Python/Go): `cur` sits inside `pattern_list` or `expression_list`.
+        if matches!(pk, "pattern_list" | "tuple_pattern" | "expression_list" | "list_pattern")
+            && let Some(gp) = p.parent()
+            && is_assignment_lhs(gp, p)
+        {
+            return RefKind::Write;
+        }
+        if matches!(pk, "update_expression" | "inc_statement" | "dec_statement") {
+            return RefKind::Write;
+        }
+        if pk == "unary_expression"
+            && let Some(bytes) = src.get(p.start_byte()..p.end_byte())
+            && (bytes.starts_with(b"++")
+                || bytes.starts_with(b"--")
+                || bytes.ends_with(b"++")
+                || bytes.ends_with(b"--"))
+        {
+            return RefKind::Write;
+        }
+        // Rust `&mut x`.
+        if pk == "reference_expression" {
+            let mut c = p.walk();
+            if p.children(&mut c).any(|ch| ch.kind() == "mutable_specifier" || ch.kind() == "mut") {
+                return RefKind::Write;
+            }
+        }
+        // C/C++/Go address-of passed as a function argument (`foo(&out)`).
+        if matches!(pk, "pointer_expression" | "unary_expression")
+            && matches!(lang, LanguageId::C | LanguageId::Cpp | LanguageId::Go)
+            && src.get(p.start_byte()..p.end_byte()).is_some_and(|b| b.starts_with(b"&"))
+            && p.parent().is_some_and(|gp| matches!(gp.kind(), "argument_list" | "arguments"))
+        {
+            return RefKind::Write;
+        }
+        // Bash `VAR=1`.
+        if pk == "variable_assignment" && p.child_by_field_name("name") == Some(cur) {
+            return RefKind::Write;
+        }
+
+        // 2. Call sites.
+        if matches!(pk, "call_expression" | "call") && p.child_by_field_name("function") == Some(cur) {
+            return RefKind::Call;
+        }
+        if pk == "method_invocation" && p.child_by_field_name("name") == Some(leaf) {
+            return RefKind::Call;
+        }
+        if pk == "macro_invocation" && p.child_by_field_name("macro") == Some(cur) {
+            return RefKind::Call;
+        }
+        if pk == "new_expression"
+            && (p.child_by_field_name("constructor") == Some(cur) || p.child_by_field_name("type") == Some(cur))
+        {
+            return RefKind::Call;
+        }
+        if pk == "object_creation_expression" && p.child_by_field_name("type") == Some(cur) {
+            return RefKind::Call;
+        }
+        if pk == "command_name" || (pk == "command" && p.child_by_field_name("name") == Some(cur)) {
+            return RefKind::Call;
+        }
+    }
+    if leaf.parent().is_some_and(|p| p.kind() == "command_name") {
+        return RefKind::Call;
+    }
+    RefKind::Read
+}
+
+fn is_assignment_lhs(parent: tree_sitter::Node, child: tree_sitter::Node) -> bool {
+    matches!(
+        parent.kind(),
+        "assignment_expression"
+            | "augmented_assignment_expression"
+            | "compound_assignment_expr"
+            | "assignment"
+            | "augmented_assignment"
+            | "assignment_statement"
+            | "short_var_declaration"
+    ) && parent.child_by_field_name("left") == Some(child)
+}
+
+fn classify_asm_file(text: &str, line_starts: &[usize], hits: &[Hit]) -> Vec<(bool, Option<RefKind>)> {
     use crate::syntax::asm;
     let dialect = asm::detect_dialect(text);
     let line_of = |i: usize| {
@@ -241,7 +452,7 @@ fn classify_asm_file(text: &str, line_starts: &[usize], hits: &[Hit]) -> Vec<boo
         let e = line_starts.get(i + 1).map(|e| e - 1).unwrap_or(text.len());
         &text[s..e.max(s)]
     };
-    let mut out = vec![false; hits.len()];
+    let mut out = vec![(false, Some(RefKind::Read)); hits.len()];
     let mut order: Vec<usize> = (0..hits.len()).collect();
     order.sort_by_key(|&i| hits[i].line);
     let mut state = asm::LineState::default();
@@ -268,11 +479,24 @@ fn classify_asm_file(text: &str, line_starts: &[usize], hits: &[Hit]) -> Vec<boo
             }
         };
         let col = hits[idx].col as usize;
-        out[idx] = spans.iter().any(|&(s, e, k)| {
+        let in_cs = spans.iter().any(|&(s, e, k)| {
             s <= col
                 && col < e
                 && matches!(k, crate::model::HighlightKind::Comment | crate::model::HighlightKind::String)
         });
+        if in_cs {
+            out[idx] = (true, None);
+        } else {
+            let line = line_of(target);
+            let is_call = spans.iter().any(|&(s, e, k)| {
+                k == crate::model::HighlightKind::Instruction
+                    && e <= col
+                    && line.get(s..e).map(|m| m.to_ascii_lowercase()).is_some_and(|m| {
+                        matches!(m.as_str(), "call" | "callq" | "bl" | "blr" | "jal" | "jalr" | "jmp" | "b" | "j")
+                    })
+            });
+            out[idx] = (false, Some(if is_call { RefKind::Call } else { RefKind::Read }));
+        }
     }
     out
 }
@@ -390,10 +614,75 @@ mod tests {
             col: 0,
             text: "foo".into(),
             in_comment_or_string: None,
+            ref_kind: None,
         }];
         let t = std::time::Instant::now();
         classify_hits(&root, &mut hits, 10, 1 << 20, std::time::Duration::from_secs(5), &AtomicBool::new(false));
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(hits[0].in_comment_or_string, None);
+        assert_eq!(hits[0].ref_kind, None);
+    }
+
+    #[test]
+    fn classifies_reads_writes_and_calls_across_languages() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("a.rs"),
+            "fn f(mut cnt: i32) {\n    cnt = 1;\n    cnt += 2;\n    mutate(&mut cnt);\n    let y = cnt;\n    cnt();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("b.c"), "void g(int cnt) {\n    cnt++;\n    out(&cnt);\n    int y = cnt;\n}\n")
+            .unwrap();
+        std::fs::write(root.join("c.py"), "def h(cnt):\n    cnt = 1\n    cnt += 2\n    return cnt\n").unwrap();
+        std::fs::write(
+            root.join("D.java"),
+            "class D {\n    int cnt;\n    void m() {\n        this.cnt = 1;\n        this.cnt += 2;\n        this.cnt++;\n        int y = this.cnt;\n    }\n}\n",
+        )
+        .unwrap();
+        let mut res = search(&req(&root, SearchKind::Word("cnt".into())), &AtomicBool::new(false)).unwrap();
+        classify_hits(&root, &mut res.hits, 10, 1 << 20, std::time::Duration::from_secs(5), &AtomicBool::new(false));
+        let by = |file: &str| -> Vec<(u32, Option<RefKind>)> {
+            res.hits.iter().filter(|h| h.rel_path.as_ref() == file).map(|h| (h.line, h.ref_kind)).collect()
+        };
+        assert_eq!(
+            by("a.rs"),
+            vec![
+                (0, Some(RefKind::Read)),
+                (1, Some(RefKind::Write)),
+                (2, Some(RefKind::Write)),
+                (3, Some(RefKind::Write)),
+                (4, Some(RefKind::Read)),
+                (5, Some(RefKind::Call)),
+            ]
+        );
+        assert_eq!(
+            by("b.c"),
+            vec![
+                (0, Some(RefKind::Read)),
+                (1, Some(RefKind::Write)),
+                (2, Some(RefKind::Write)),
+                (3, Some(RefKind::Read)),
+            ]
+        );
+        assert_eq!(
+            by("c.py"),
+            vec![
+                (0, Some(RefKind::Read)),
+                (1, Some(RefKind::Write)),
+                (2, Some(RefKind::Write)),
+                (3, Some(RefKind::Read)),
+            ]
+        );
+        assert_eq!(
+            by("D.java"),
+            vec![
+                (1, Some(RefKind::Read)),
+                (3, Some(RefKind::Write)),
+                (4, Some(RefKind::Write)),
+                (5, Some(RefKind::Write)),
+                (6, Some(RefKind::Read)),
+            ]
+        );
     }
 }

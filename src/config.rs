@@ -1,6 +1,8 @@
 //! User configuration (`$XDG_CONFIG_HOME/srcscope/config.toml`) and XDG paths.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -14,6 +16,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub index: IndexConfig,
     pub performance: PerformanceConfig,
+    pub lsp: LspConfig,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -103,6 +106,44 @@ fn pick(configured: usize, auto: usize) -> usize {
     if configured == 0 { auto } else { configured.min(64) }
 }
 
+/// Optional language server settings (read only from user-global `config.toml`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LspConfig {
+    /// Master switch; when `false`, no language servers start even for trusted workspaces.
+    pub enabled: bool,
+    /// Directory prefixes automatically trusted for language servers (supports leading `~/`).
+    pub trusted_prefixes: Vec<String>,
+    /// Per-request timeout in milliseconds for interactive LSP queries (default 5000).
+    pub request_timeout_ms: u64,
+    /// Per-server overrides keyed by server id (`clangd`, `rust-analyzer`, `gopls`,
+    /// `jdtls`, `pyright`, `typescript`, `bash`).
+    pub servers: HashMap<String, LspServerOverride>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        LspConfig { enabled: true, trusted_prefixes: Vec::new(), request_timeout_ms: 5_000, servers: HashMap::new() }
+    }
+}
+
+impl LspConfig {
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.request_timeout_ms.clamp(500, 60_000))
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LspServerOverride {
+    /// Replacement command line (tokenized via `shlex::split`, never passed to a shell).
+    pub command: Option<String>,
+    /// Prevent this specific server from starting even when the workspace is trusted.
+    pub disabled: bool,
+    /// Extra `initializationOptions` merged onto the server's defaults.
+    pub initialization_options: Option<toml::Value>,
+}
+
 /// Loads the config file. A missing file yields defaults. Problems never discard the whole
 /// file: a TOML syntax error falls back to defaults, while an unknown section or key, or an
 /// invalid value, is skipped and every other setting is kept. Returns the configuration and
@@ -151,6 +192,35 @@ pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
         }
         let mut kept = toml::Table::new();
         for (key, value) in entries {
+            if section == "lsp"
+                && key == "servers"
+                && let toml::Value::Table(servers) = value
+            {
+                let mut kept_servers = toml::Table::new();
+                for (srv_name, srv_val) in servers {
+                    let toml::Value::Table(srv_fields) = srv_val else {
+                        warnings.push(format!("config.toml: [lsp.servers.{srv_name}] is not a table; ignored"));
+                        continue;
+                    };
+                    let mut kept_fields = toml::Table::new();
+                    for (fk, fv) in srv_fields {
+                        let mut single_field = toml::Table::new();
+                        single_field.insert(fk.clone(), fv.clone());
+                        match LspServerOverride::deserialize(single_field) {
+                            Ok(_) => {
+                                kept_fields.insert(fk, fv);
+                            }
+                            Err(e) => warnings.push(format!(
+                                "config.toml: [lsp.servers.{srv_name}] {fk}: {}; ignored",
+                                first_line(&e)
+                            )),
+                        }
+                    }
+                    kept_servers.insert(srv_name, toml::Value::Table(kept_fields));
+                }
+                kept.insert(key, toml::Value::Table(kept_servers));
+                continue;
+            }
             let mut single = toml::Table::new();
             single.insert(key.clone(), value.clone());
             match probe(&section, single) {
@@ -231,6 +301,13 @@ mod tests {
             definition_macros = [{ pattern = "MY_FN*", arg = 0, kind = "Function" }]
             [performance]
             index_threads = 3
+            [lsp]
+            enabled = true
+            trusted_prefixes = ["~/work"]
+            request_timeout_ms = 8000
+            [lsp.servers.clangd]
+            command = "/usr/bin/clangd --background-index"
+            disabled = false
         "#;
         let cfg: Config = toml::from_str(text).unwrap();
         assert_eq!(cfg.editor.command.as_deref(), Some("nvim -u NONE"));
@@ -244,6 +321,13 @@ mod tests {
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].template, "{}");
         assert_eq!(cfg.performance.index_threads(), 3);
+        assert!(cfg.lsp.enabled);
+        assert_eq!(cfg.lsp.trusted_prefixes, vec!["~/work"]);
+        assert_eq!(cfg.lsp.request_timeout(), Duration::from_millis(8000));
+        assert_eq!(
+            cfg.lsp.servers.get("clangd").and_then(|s| s.command.as_deref()),
+            Some("/usr/bin/clangd --background-index")
+        );
     }
 
     #[test]
@@ -274,6 +358,16 @@ mod tests {
         let (cfg, warnings) = parse_tolerant("");
         assert!(warnings.is_empty());
         assert!(cfg.ui.mouse);
+
+        // Nested [lsp.servers.*]: one bad key in one server must NOT drop other servers or valid keys.
+        let (cfg, warnings) = parse_tolerant(
+            "[lsp.servers.rust-analyzer]\ndisabled = true\n\
+             [lsp.servers.clangd]\ncommand = \"/usr/bin/clangd\"\ntypo_key = 1\n",
+        );
+        assert!(cfg.lsp.servers["rust-analyzer"].disabled, "disabled=true must survive typo in sibling server");
+        assert_eq!(cfg.lsp.servers["clangd"].command.as_deref(), Some("/usr/bin/clangd"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("typo_key"), "{warnings:?}");
     }
 
     #[test]

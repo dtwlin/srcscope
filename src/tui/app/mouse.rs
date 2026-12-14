@@ -58,6 +58,10 @@ pub enum HitTarget {
     Help {
         max_scroll: usize,
     },
+    LspStatus {
+        max_scroll: usize,
+    },
+    ConfirmExport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +150,14 @@ impl App {
         match &self.overlay {
             Some(Overlay::Picker(_)) => return self.picker_mouse(ev, hit),
             Some(Overlay::Help { .. }) => return self.help_mouse(ev, hit),
+            Some(Overlay::LspStatus { .. }) => return self.lsp_status_mouse(ev, hit),
+            Some(Overlay::ConfirmExport(_)) => {
+                if down && hit.map(|r| r.target) != Some(HitTarget::ConfirmExport) {
+                    self.overlay = None;
+                    self.toast(Level::Info, "export cancelled".into());
+                }
+                return;
+            }
             Some(Overlay::Hover(_)) => {
                 if let Some(Region { target: HitTarget::Hover { max_scroll }, .. }) = hit {
                     return self.hover_mouse(ev, max_scroll);
@@ -167,6 +179,7 @@ impl App {
             _ => {}
         }
         self.preview_touch();
+        self.sync_blame_viewport();
     }
 
     // ----- wheel -----------------------------------------------------------------------
@@ -187,8 +200,20 @@ impl App {
                 }
             }
             HitTarget::DrawerFrame | HitTarget::DrawerTab(_) | HitTarget::DrawerList { .. } => {
-                let list = self.drawer.list_mut(self.drawer.active());
-                list.sel = step(list.sel, delta, list.view.len());
+                match self.drawer.active() {
+                    Tab::References | Tab::Grep => {
+                        let list = self.drawer.list_mut(self.drawer.active());
+                        list.sel = step(list.sel, delta, list.view.len());
+                    }
+                    t @ (Tab::CallGraph | Tab::Uml) => {
+                        let pane = self.drawer.graph_mut(t);
+                        pane.sel = step(pane.sel, delta, pane.rows.len());
+                    }
+                    Tab::Commit => {
+                        let c = &mut self.drawer.commit;
+                        c.scroll = step(c.scroll, delta, c.lines.len());
+                    }
+                }
             }
             _ => {}
         }
@@ -242,6 +267,7 @@ impl App {
 
     fn click(&mut self, hit: Option<Region>, x: u16, y: u16, mods: KeyModifiers) {
         let Some(r) = hit else { return };
+        self.cancel_cursor_lsp_requests();
         match r.target {
             HitTarget::CodeFrame => self.focus = Focus::Code,
             HitTarget::CodeText { gutter } => {
@@ -284,15 +310,31 @@ impl App {
             HitTarget::DrawerTab(tab) => {
                 self.focus = Focus::Drawer;
                 self.drawer.tab = Some(tab);
+                if matches!(tab, Tab::CallGraph | Tab::Uml) {
+                    self.drawer.last_graph_tab = Some(tab);
+                }
             }
             HitTarget::DrawerList { first } => {
                 self.focus = Focus::Drawer;
-                let list = self.drawer.list_mut(self.drawer.active());
+                let active = self.drawer.active();
                 let i = first + r.row(y);
-                if i < list.view.len() {
-                    list.sel = i;
-                    // Like `]q`: open the result but stay in the drawer for the next one.
-                    self.open_selected_hit(false);
+                match active {
+                    Tab::References | Tab::Grep => {
+                        let list = self.drawer.list_mut(active);
+                        if i < list.view.len() {
+                            list.sel = i;
+                            // Like `]q`: open the result but stay in the drawer for the next one.
+                            self.open_selected_hit(false);
+                        }
+                    }
+                    Tab::CallGraph | Tab::Uml => {
+                        let len = self.drawer.graph(active).rows.len();
+                        if i < len {
+                            self.drawer.graph_mut(active).sel = i;
+                            self.open_selected_graph_row(active, false);
+                        }
+                    }
+                    Tab::Commit => {}
                 }
             }
             HitTarget::DefinitionPreview => {
@@ -306,7 +348,9 @@ impl App {
             | HitTarget::PickerList { .. }
             | HitTarget::PickerPreview
             | HitTarget::Hover { .. }
-            | HitTarget::Help { .. } => {}
+            | HitTarget::Help { .. }
+            | HitTarget::LspStatus { .. }
+            | HitTarget::ConfirmExport => {}
         }
     }
 
@@ -431,6 +475,20 @@ impl App {
             _ => None,
         };
         let Some(Overlay::Help { scroll }) = &mut self.overlay else { return };
+        match ev.kind {
+            MouseEventKind::ScrollDown => *scroll = (*scroll + WHEEL_LINES as usize).min(max.unwrap_or(usize::MAX)),
+            MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(WHEEL_LINES as usize),
+            MouseEventKind::Down(_) if max.is_none() => self.overlay = None,
+            _ => {}
+        }
+    }
+
+    fn lsp_status_mouse(&mut self, ev: MouseEvent, hit: Option<Region>) {
+        let max = match hit {
+            Some(Region { target: HitTarget::LspStatus { max_scroll }, .. }) => Some(max_scroll),
+            _ => None,
+        };
+        let Some(Overlay::LspStatus { scroll, .. }) = &mut self.overlay else { return };
         match ev.kind {
             MouseEventKind::ScrollDown => *scroll = (*scroll + WHEEL_LINES as usize).min(max.unwrap_or(usize::MAX)),
             MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(WHEEL_LINES as usize),

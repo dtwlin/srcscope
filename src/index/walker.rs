@@ -68,7 +68,7 @@ impl WeightGate {
 
 /// Pipeline weight of an extracted file: its rows plus one for the file itself.
 fn weight(f: &IndexedFile) -> usize {
-    1 + f.extract.symbols.len() + f.extract.calls.len() + f.extract.imports.len()
+    1 + f.extract.symbols.len() + f.extract.calls.len() + f.extract.imports.len() + f.extract.type_relations.len()
 }
 
 /// Back-pressure and batching of the walker-to-writer pipeline in `full_walk`. Production
@@ -693,7 +693,10 @@ fn full_walk(
         }
         match rx.recv_timeout(batch_interval) {
             Ok(Work::Indexed(f)) => {
-                pending_rows += f.extract.symbols.len() + f.extract.calls.len() + f.extract.imports.len();
+                pending_rows += f.extract.symbols.len()
+                    + f.extract.calls.len()
+                    + f.extract.imports.len()
+                    + f.extract.type_relations.len();
                 pending_weight += weight(&f);
                 pending.push(f);
             }
@@ -858,10 +861,26 @@ fn extract_text_cancellable(
     (Some(tree), extract)
 }
 
-/// True when the file name could be an indexed language (cheap pre-filter before reading).
+/// True when the file name (or a 2-byte shebang sniff on extensionless files) could be an
+/// indexed language (cheap pre-filter before reading the full file).
 fn maybe_indexed(path: &Path) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    ext == "inc" || languages::from_extension(ext).is_some_and(LanguageId::is_indexed)
+    if ext == "inc" || languages::from_extension(ext).is_some_and(LanguageId::is_indexed) {
+        return true;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if matches!(name, ".bashrc" | ".bash_profile" | ".bash_aliases" | ".profile" | ".zshrc" | "PKGBUILD") {
+        return true;
+    }
+    if ext.is_empty()
+        && let Ok((mut file, meta)) = crate::nav::buffer::open_regular(path)
+        && meta.len() >= 2
+    {
+        use std::io::Read;
+        let mut head = [0u8; 2];
+        return file.read_exact(&mut head).is_ok() && &head == b"#!";
+    }
+    false
 }
 
 enum ExtractResult {
@@ -1221,6 +1240,7 @@ mod tests {
                     .collect(),
                 calls: Vec::new(),
                 imports: Vec::new(),
+                type_relations: Vec::new(),
             },
         };
         let cache = tempfile::tempdir().unwrap();

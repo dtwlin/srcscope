@@ -170,7 +170,16 @@ impl App {
 
     pub fn shutdown(&mut self) {
         // Stop background work first; saving the session touches the disk.
-        if let Some(c) = &self.search_cancel {
+        for c in [
+            self.search_cancel.as_ref(),
+            self.blame.cancel.as_ref(),
+            self.drawer.commit.cancel.as_ref(),
+            self.drawer.call_graph.cancel.as_ref(),
+            self.drawer.uml.cancel.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             c.store(true, Ordering::Relaxed);
         }
         if let Some(r) = self.restart.take() {
@@ -179,6 +188,8 @@ impl App {
         if let Some(mut svc) = self.index.take() {
             svc.shutdown();
         }
+        self.cancel_lsp_requests();
+        self.lsp.shutdown_all();
         self.save_session();
     }
 

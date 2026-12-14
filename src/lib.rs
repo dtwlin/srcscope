@@ -11,11 +11,19 @@ pub mod config;
 #[doc(hidden)]
 pub mod editor;
 #[doc(hidden)]
+pub mod eval;
+#[doc(hidden)]
+pub mod git;
+#[doc(hidden)]
+pub mod graph;
+#[doc(hidden)]
 pub mod index;
 #[doc(hidden)]
 pub mod intel;
 #[doc(hidden)]
 pub mod logging;
+#[doc(hidden)]
+pub mod lsp;
 #[doc(hidden)]
 pub mod model;
 #[doc(hidden)]
@@ -26,6 +34,8 @@ pub mod session;
 pub mod syntax;
 #[doc(hidden)]
 pub mod text;
+#[doc(hidden)]
+pub mod trust;
 #[doc(hidden)]
 pub mod tui;
 #[doc(hidden)]

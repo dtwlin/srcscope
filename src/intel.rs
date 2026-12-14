@@ -3,6 +3,7 @@
 //! Everything here is name-based ("heuristic"). Every result carries that provenance so
 //! the UI never presents a guess as exact.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +24,8 @@ pub enum Role {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provenance {
+    /// Verified by a trusted language server.
+    Exact(&'static str),
     /// Name match in the workspace index, ranked.
     Heuristic,
     /// First occurrence of the name in the current file (locals and unindexed files).
@@ -32,11 +35,12 @@ pub enum Provenance {
 }
 
 impl Provenance {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Provenance::Heuristic => "Heuristic (name match)",
-            Provenance::InFile => "Heuristic (first use in file)",
-            Provenance::LocalLabel => "Local label",
+            Provenance::Exact(server) => Cow::Owned(format!("Exact (LSP: {server})")),
+            Provenance::Heuristic => Cow::Borrowed("Heuristic (name match)"),
+            Provenance::InFile => Cow::Borrowed("Heuristic (first use in file)"),
+            Provenance::LocalLabel => Cow::Borrowed("Local label"),
         }
     }
 }
@@ -184,6 +188,79 @@ pub fn should_jump(cands: &[Candidate]) -> bool {
         [_] => true,
         [a, b, ..] => a.score - b.score >= JUMP_LEAD,
     }
+}
+
+/// True when `path` is a C/C++ header file (`.h`, `.hpp`, `.hh`, `.hxx`, `.inl`, `.inc`).
+pub fn is_c_header(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(ext.to_ascii_lowercase().as_str(), "h" | "hpp" | "hh" | "hxx" | "inl" | "inc")
+}
+
+/// Looks up non-declaration assembly definitions matching `name` (or its `_name` / bare alias).
+pub fn find_asm_definitions(arena: &Arena, root: &Path, name: &str) -> Vec<Candidate> {
+    let mut names = vec![(name.to_string(), 0)];
+    match name.strip_prefix('_') {
+        Some(bare) if !bare.is_empty() => names.push((bare.to_string(), -10)),
+        _ => names.push((format!("_{name}"), -10)),
+    }
+    let mut out = Vec::new();
+    let mut seen: HashSet<SymRef> = HashSet::new();
+    for (q, penalty) in names {
+        for (r, chunk, e) in arena.lookup(&q) {
+            if !seen.insert(r) || e.is_declaration {
+                continue;
+            }
+            let Some(file) = arena.file(e.file_id) else { continue };
+            if file.lang != LanguageId::Assembly {
+                continue;
+            }
+            let rel = file.rel_path.clone();
+            out.push(Candidate {
+                path: root.join(rel.as_ref()),
+                rel_path: rel,
+                line: e.line as usize,
+                col: e.col as usize,
+                name: chunk.name(e).to_string(),
+                owner: chunk.owner(e).map(str::to_string),
+                kind: e.kind,
+                visibility: e.visibility,
+                is_declaration: false,
+                lang: file.lang,
+                score: 200 + penalty,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.score.cmp(&a.score).then(a.rel_path.cmp(&b.rel_path)).then(a.line.cmp(&b.line)));
+    out
+}
+
+/// `clangd` does not index `.S`/`.s`/`.asm` files: when it returns only C/C++ header
+/// prototypes for `gd`, merge any matching local assembly definitions (including `_sym`
+/// aliases) ahead of the header declarations. Returns `(candidates, merged_asm)`.
+pub fn merge_clangd_header_with_asm(
+    arena: &Arena,
+    root: &Path,
+    name: &str,
+    lsp_cands: Vec<Candidate>,
+) -> (Vec<Candidate>, bool) {
+    if lsp_cands.is_empty() || !lsp_cands.iter().all(|c| is_c_header(&c.path)) {
+        return (lsp_cands, false);
+    }
+    let asm_defs = find_asm_definitions(arena, root, name);
+    if asm_defs.is_empty() {
+        return (lsp_cands, false);
+    }
+    let mut merged = asm_defs;
+    for mut hdr in lsp_cands {
+        hdr.is_declaration = true;
+        hdr.score = 100;
+        if !merged.iter().any(|m| m.path == hdr.path && m.line == hdr.line) {
+            merged.push(hdr);
+        }
+    }
+    (merged, true)
 }
 
 /// Syntactic qualifier and role of the identifier at `start..end` on `line`.
@@ -392,6 +469,47 @@ mod tests {
         s.want_declaration = true;
         let c = find_definitions(&a, Path::new("/r"), &s);
         assert_eq!(c[0].rel_path.as_ref(), "include/net/sock.h");
+    }
+
+    #[test]
+    fn merges_clangd_header_only_results_with_assembly_definitions() {
+        let a = arena();
+        let hdr = Candidate {
+            path: PathBuf::from("/r/include/start.h"),
+            rel_path: Arc::from("include/start.h"),
+            line: 4,
+            col: 5,
+            name: "start_kernel".into(),
+            owner: None,
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            is_declaration: true,
+            lang: LanguageId::C,
+            score: 100,
+        };
+        let (merged, did_merge) = merge_clangd_header_with_asm(&a, Path::new("/r"), "start_kernel", vec![hdr]);
+        assert!(did_merge);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].rel_path.as_ref(), "arch/entry.S");
+        assert_eq!(merged[1].rel_path.as_ref(), "include/start.h");
+
+        // Non-header C definition is NOT merged.
+        let c_def = Candidate {
+            path: PathBuf::from("/r/net/sock.c"),
+            rel_path: Arc::from("net/sock.c"),
+            line: 1,
+            col: 0,
+            name: "start_kernel".into(),
+            owner: None,
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            is_declaration: false,
+            lang: LanguageId::C,
+            score: 100,
+        };
+        let (untouched, did_merge) = merge_clangd_header_with_asm(&a, Path::new("/r"), "start_kernel", vec![c_def]);
+        assert!(!did_merge);
+        assert_eq!(untouched.len(), 1);
     }
 
     #[test]

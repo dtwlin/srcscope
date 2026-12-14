@@ -139,7 +139,7 @@ impl App {
                     .iter()
                     .map(|(d, s)| PickItem {
                         label: format!("{}{} {}", "  ".repeat(*d), s.kind.label(), s.name),
-                        detail: format!(":{}", s.line + 1),
+                        detail: format!(":{}", u64::from(s.line) + 1),
                         path: self.code.buf.as_ref().map(|b| b.path.clone()),
                         pos: Some((s.line as usize, s.col as usize)),
                         theme: None,
@@ -266,7 +266,7 @@ impl App {
                                 Some(PickItem {
                                     matches: arena::match_positions(&label, &query),
                                     label,
-                                    detail: format!("{} {}:{}", e.kind.label(), file.rel_path, e.line + 1),
+                                    detail: format!("{} {}:{}", e.kind.label(), file.rel_path, u64::from(e.line) + 1),
                                     path: Some(root.join(file.rel_path.as_ref())),
                                     pos: Some((e.line as usize, e.col as usize)),
                                     theme: None,

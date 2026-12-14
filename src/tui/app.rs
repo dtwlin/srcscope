@@ -16,6 +16,10 @@ use crate::index::arena::Arena;
 use crate::index::search::SearchResult;
 use crate::index::store::Store;
 use crate::index::walker::{IndexEvent, IndexService};
+use crate::lsp::client::{LspError, ServerState};
+use crate::lsp::proto::{LspHover, LspLocation, PositionEncoding};
+use crate::lsp::registry::LspServerId;
+use crate::lsp::{LspManager, NavQueryKind};
 use crate::model::MacroRule;
 use crate::nav::buffer::{BufferCache, SourceBuffer};
 use crate::nav::jump_stack::{Bookmarks, JumpStack, Location};
@@ -32,16 +36,21 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const WHICH_KEY_DELAY: Duration = Duration::from_millis(150);
 
 mod actions;
+mod blame;
 mod commands;
 mod drawer;
+mod graph;
 mod index;
+mod lsp;
 mod mouse;
 mod navigation;
 mod picker;
 mod search;
 mod syntax_cache;
 mod tree;
-pub use self::drawer::{Drawer, ResultList, Tab};
+pub use self::blame::{BlameState, CommitView};
+pub use self::drawer::{Drawer, RefFilter, ResultList, Tab};
+pub use self::graph::{GraphPaneState, PendingExport};
 pub use self::mouse::{HitTarget, Region};
 pub use self::navigation::{Alternates, Hover, PreviewState, PreviewTarget};
 pub use self::picker::{PickItem, Picker, PickerKind, PickerPreview, PreviewFile, preview_window};
@@ -84,6 +93,79 @@ pub enum AppEvent {
         index_gen: u64,
         wipe: bool,
         store: Result<Store, String>,
+    },
+    /// Visible-line `git blame` finished off the UI thread.
+    BlameLoaded {
+        req: u64,
+        path: PathBuf,
+        rev: u64,
+        result: Result<Vec<(usize, crate::git::BlameLine)>, String>,
+    },
+    /// `git show` for the cursor line finished off the UI thread.
+    CommitLoaded {
+        req: u64,
+        result: Result<crate::git::CommitInfo, String>,
+    },
+    /// A call graph or UML diagram finished building off the UI thread.
+    GraphLoaded {
+        req: u64,
+        tab: Tab,
+        result: Result<crate::graph::model::Graph, String>,
+    },
+    /// A language server changed lifecycle or `$/progress` state.
+    LspStatus {
+        id: LspServerId,
+        generation: u64,
+        seq: u64,
+        state: ServerState,
+    },
+    /// An async LSP navigation or references query finished.
+    LspLocations {
+        req: u64,
+        kind: NavQueryKind,
+        server: LspServerId,
+        enc: PositionEncoding,
+        result: Result<Vec<LspLocation>, LspError>,
+    },
+    /// LSP locations converted into `Candidate`s off the UI thread (UTF-16 & canonicalize).
+    LspNavResolved {
+        req: u64,
+        kind: NavQueryKind,
+        server: LspServerId,
+        cands: Vec<crate::intel::Candidate>,
+    },
+    /// An async LSP hover query finished.
+    LspHover {
+        req: u64,
+        server: LspServerId,
+        result: Result<Option<LspHover>, LspError>,
+    },
+    /// An async LSP definition lookup for Sticky Context Preview (`Space p`) finished.
+    LspPreview {
+        req: u64,
+        server: LspServerId,
+        enc: PositionEncoding,
+        result: Result<Vec<LspLocation>, LspError>,
+    },
+    /// First LSP preview location resolved (and loaded or failed) off the UI thread.
+    LspPreviewResolved {
+        req: u64,
+        server: LspServerId,
+        cand: Option<crate::intel::Candidate>,
+        total: usize,
+        buf: Option<Result<Arc<SourceBuffer>, String>>,
+    },
+    /// Local SQLite `type_relations_to` lookup for `gI` finished off the UI thread.
+    LocalImplsLoaded {
+        req: u64,
+        name: String,
+        cands: Vec<crate::intel::Candidate>,
+        fallback_msg: String,
+    },
+    /// Definition-preview target buffer load finished off the UI thread (`Space p`).
+    DefPreviewBufferLoaded {
+        path: PathBuf,
+        result: Result<Arc<SourceBuffer>, String>,
     },
 }
 
@@ -145,6 +227,8 @@ pub enum Overlay {
     Picker(Picker),
     Hover(Hover),
     Help { scroll: usize },
+    ConfirmExport(PendingExport),
+    LspStatus { lines: Vec<String>, scroll: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +339,15 @@ pub struct App {
     pub tree: FileTree,
     pub outline_sel: usize,
     pub drawer: Drawer,
+    pub blame: BlameState,
     pub preview: PreviewState,
+    pub lsp: LspManager,
+    lsp_nav: Option<lsp::PendingLspNav>,
+    lsp_refs_req: Option<u64>,
+    lsp_hover: Option<lsp::PendingLspHover>,
+    lsp_preview: Option<lsp::PendingLspPreview>,
+    local_impl_req: Option<lsp::PendingLocalImpl>,
+    preview_loading: Option<PathBuf>,
     pub overlay: Option<Overlay>,
     pub prompt: Option<Prompt>,
     pub keys: KeyState,
@@ -301,6 +393,10 @@ pub struct AppOptions {
     pub width: u16,
     /// Overrides the cache and state directories (tests).
     pub data_dir: Option<PathBuf>,
+    /// CLI `--no-lsp`: disable all language servers even in trusted workspaces.
+    pub no_lsp: bool,
+    /// CLI `--trust-lsp`: trust this workspace for language servers for this session.
+    pub trust_lsp: bool,
 }
 
 impl App {
@@ -331,6 +427,17 @@ impl App {
         };
         let editor_line = editor::editor_line(opts.editor.as_deref(), cfg.editor.command.as_deref());
         let macro_rules = Arc::new(cfg.index.macro_rules());
+        let lsp_tx = tx.clone();
+        let lsp = LspManager::new(
+            root.clone(),
+            cfg.lsp.clone(),
+            opts.data_dir.clone(),
+            opts.no_lsp,
+            opts.trust_lsp,
+            Arc::new(move |id, generation, seq, state| {
+                let _ = lsp_tx.send(AppEvent::LspStatus { id, generation, seq, state });
+            }),
+        );
         let mut app = App {
             root,
             theme,
@@ -367,7 +474,15 @@ impl App {
             tree: FileTree::default(),
             outline_sel: 0,
             drawer: Drawer::default(),
+            blame: BlameState::default(),
             preview: PreviewState::default(),
+            lsp,
+            lsp_nav: None,
+            lsp_refs_req: None,
+            lsp_hover: None,
+            lsp_preview: None,
+            local_impl_req: None,
+            preview_loading: None,
             overlay: None,
             prompt: None,
             keys: KeyState::default(),
@@ -455,7 +570,12 @@ impl App {
             }
             AppEvent::Parsed { path, info } => {
                 self.parsing.remove(&(path.clone(), info.rev));
-                if self.buffers.peek(&path).is_none_or(|b| b.rev == info.rev) {
+                let matches_current = if let Some(b) = self.code.buf.as_ref().filter(|b| b.path == path) {
+                    b.rev == info.rev
+                } else {
+                    self.buffers.peek(&path).is_some_and(|b| b.rev == info.rev)
+                };
+                if matches_current {
                     self.insert_syntax(path, info);
                 }
                 self.dirty = true;
@@ -507,8 +627,28 @@ impl App {
                 self.finish_restart(index_gen, wipe, store);
                 self.dirty = true;
             }
+            AppEvent::BlameLoaded { req, path, rev, result } => self.handle_blame_loaded(req, path, rev, result),
+            AppEvent::CommitLoaded { req, result } => self.handle_commit_loaded(req, result),
+            AppEvent::GraphLoaded { req, tab, result } => self.handle_graph_loaded(req, tab, result),
+            AppEvent::LspStatus { id, generation, seq, state } => self.handle_lsp_status(id, generation, seq, state),
+            AppEvent::LspLocations { req, kind, server, enc, result } => {
+                self.handle_lsp_locations(req, kind, server, enc, result)
+            }
+            AppEvent::LspNavResolved { req, kind, server, cands } => {
+                self.handle_lsp_nav_resolved(req, kind, server, cands)
+            }
+            AppEvent::LspHover { req, server, result } => self.handle_lsp_hover(req, server, result),
+            AppEvent::LspPreview { req, server, enc, result } => self.handle_lsp_preview(req, server, enc, result),
+            AppEvent::LspPreviewResolved { req, server, cand, total, buf } => {
+                self.handle_lsp_preview_resolved(req, server, cand, total, buf)
+            }
+            AppEvent::LocalImplsLoaded { req, name, cands, fallback_msg } => {
+                self.handle_local_impls_loaded(req, name, cands, fallback_msg)
+            }
+            AppEvent::DefPreviewBufferLoaded { path, result } => self.handle_def_preview_buffer(path, result),
         }
         self.sync_picker_preview();
+        self.sync_blame_viewport();
     }
 
     /// Timers: toasts, which-key, preview debounce. Returns true when a redraw is needed.
@@ -531,8 +671,15 @@ impl App {
             // Loading the preview can evict the picker's selected file from the buffer cache.
             self.sync_picker_preview();
         }
-        if self.indexing() || self.index_restarting() {
-            // Keep the status-bar spinner moving.
+        if self.indexing()
+            || self.index_restarting()
+            || self.blame.busy
+            || self.drawer.any_busy()
+            || self.lsp.any_starting_or_indexing()
+            || self.lsp_nav.is_some()
+            || self.lsp_hover.is_some()
+        {
+            // Keep the status-bar and drawer spinners moving.
             self.dirty = true;
         }
     }

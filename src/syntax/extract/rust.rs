@@ -4,7 +4,7 @@ use super::{
     Ctx, Flow, MAX_CHAIN, MAX_FILE_CALLS, MAX_FILE_IMPORTS, MAX_OWNER, MAX_PREFIX, MAX_QUALIFIER, MAX_SIGNATURE,
     Walker, clip, clip_rc, compact_clipped, extend_prefix, find_named_child, is_comment, last_segment, strip_generics,
 };
-use crate::model::{EdgeKind, SymbolKind, Visibility};
+use crate::model::{EdgeKind, RelationKind, SymbolKind, Visibility};
 
 impl<'a, 't> Walker<'a, 't> {
     // ----- Rust -----------------------------------------------------------------------
@@ -33,7 +33,12 @@ impl<'a, 't> Walker<'a, 't> {
             "field_declaration" if ctx == Ctx::Record => {
                 if let Some(mut sym) = self.named(scope, SymbolKind::Field, node) {
                     sym.visibility = self.rust_visibility(node, scope);
+                    let field_name = sym.name.clone();
                     self.push(sym);
+                    if let Some(ty) = node.child_by_field_name("type") {
+                        let type_text = self.signature(ty.start_byte(), ty.end_byte());
+                        self.field_type_relations(scope, &field_name, &type_text, false, node);
+                    }
                 }
                 Flow::Skip
             }
@@ -103,7 +108,38 @@ impl<'a, 't> Walker<'a, 't> {
         };
         sym.visibility = self.rust_visibility(node, scope);
         let access = sym.visibility;
-        self.enter_type(scope, sym, node.child_by_field_name("body"), ctx, access)
+        let type_name = sym.name.clone();
+        let body = node.child_by_field_name("body");
+        let Some(index) = self.push(sym) else {
+            return Flow::Descend;
+        };
+        if kind == SymbolKind::Trait
+            && let Some(bounds) = find_named_child(node, |c| c.kind() == "trait_bounds")
+        {
+            let mut cursor = bounds.walk();
+            for bound in bounds.named_children(&mut cursor) {
+                if bound.kind() == "lifetime" {
+                    continue;
+                }
+                let target = self.rust_type_name(bound);
+                if !target.is_empty() {
+                    self.type_relation(
+                        &type_name,
+                        None,
+                        &target,
+                        None,
+                        None,
+                        RelationKind::Extends,
+                        Some(index),
+                        bound,
+                    );
+                }
+            }
+        }
+        match body {
+            Some(body) => Flow::Only(body, self.type_scope(scope, index, &type_name, ctx, access)),
+            None => Flow::Skip,
+        }
     }
 
     fn rust_impl(&mut self, node: Node<'t>, scope: usize) -> Flow<'t> {
@@ -111,12 +147,18 @@ impl<'a, 't> Walker<'a, 't> {
             return Flow::Skip;
         };
         let owner = node.child_by_field_name("type").map(|t| self.rust_type_name(t));
+        let trait_node = node.child_by_field_name("trait");
+        if let (Some(tr), Some(owner_name)) = (trait_node, owner.as_deref().filter(|o| !o.is_empty())) {
+            let target = self.rust_type_name(tr);
+            let qual = self.rust_path_qualifier(tr).and_then(|q| q.rsplit_once("::").map(|(p, _)| p.to_string()));
+            self.type_relation(owner_name, None, &target, qual, None, RelationKind::Implements, None, node);
+        }
         let mut inner = self.scopes[scope].clone();
         if let Some(owner) = owner.as_deref().filter(|o| !o.is_empty()) {
             inner.prefix = extend_prefix(&inner.prefix, owner, "::");
         }
         inner.owner = owner.as_deref().filter(|o| !o.is_empty()).map(|o| clip_rc(o, MAX_OWNER));
-        inner.ctx = Ctx::Impl(node.child_by_field_name("trait").is_some());
+        inner.ctx = Ctx::Impl(trait_node.is_some());
         Flow::Only(body, self.add_scope(inner))
     }
 

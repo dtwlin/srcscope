@@ -15,13 +15,13 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::config::cache_dir;
-use crate::model::{EdgeKind, ExtractedImport, FileExtract, LanguageId};
+use crate::model::{EdgeKind, ExtractedImport, FileExtract, LanguageId, RelationKind, SymbolKind, Visibility};
 use crate::nav::buffer::DiskStamp;
 use crate::util::{create_private_dir, fnv1a64_hex};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 /// Bump whenever extractor or assembly-scanner output changes, forcing a re-index.
-pub const EXTRACTOR_VERSION: u32 = 1;
+pub const EXTRACTOR_VERSION: u32 = 2;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -67,6 +67,19 @@ CREATE TABLE IF NOT EXISTS file_imports (
     line INTEGER NOT NULL,
     system INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS type_relations (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    lang INTEGER NOT NULL,
+    source_type TEXT NOT NULL,
+    source_qualifier TEXT,
+    target_type TEXT NOT NULL,
+    target_qualifier TEXT,
+    field_name TEXT,
+    relation_kind INTEGER NOT NULL,
+    source_sym_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+    line INTEGER NOT NULL
+);
 ";
 
 /// Indexes required for foreign-key maintenance; cheap to keep during bulk loads
@@ -77,13 +90,17 @@ CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_symbol_id);
 CREATE INDEX IF NOT EXISTS idx_edges_file ON call_edges(file_id);
 CREATE INDEX IF NOT EXISTS idx_edges_enclosing ON call_edges(enclosing_symbol_id, edge_kind);
 CREATE INDEX IF NOT EXISTS idx_imports_file ON file_imports(file_id);
+CREATE INDEX IF NOT EXISTS idx_typerel_file ON type_relations(file_id);
+CREATE INDEX IF NOT EXISTS idx_typerel_source_sym ON type_relations(source_sym_id);
 ";
 
 /// Lookup indexes with random keys; built once after a cold bulk load.
-const LOOKUP_INDEX_STMTS: [&str; 3] = [
+const LOOKUP_INDEX_STMTS: [&str; 5] = [
     "CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name)",
     "CREATE INDEX IF NOT EXISTS idx_symbols_owner ON symbols(owner_type)",
     "CREATE INDEX IF NOT EXISTS idx_edges_callee ON call_edges(callee_name, edge_kind)",
+    "CREATE INDEX IF NOT EXISTS idx_typerel_source ON type_relations(lang, source_type, relation_kind)",
+    "CREATE INDEX IF NOT EXISTS idx_typerel_target ON type_relations(lang, target_type, relation_kind)",
 ];
 
 /// A file row as stored.
@@ -549,6 +566,102 @@ pub struct CallSite {
     pub caller: Option<String>,
 }
 
+/// Full metadata of a symbol stored in SQLite (used by call graphs and UML diagrams).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSymbol {
+    pub id: i64,
+    pub file_id: i64,
+    pub rel_path: String,
+    pub lang: LanguageId,
+    pub name: String,
+    pub qualified_name: String,
+    pub owner_type: Option<String>,
+    pub kind: SymbolKind,
+    pub visibility: Visibility,
+    pub is_declaration: bool,
+    pub line: u32,
+    pub col: u32,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub signature: String,
+    pub parent_symbol_id: Option<i64>,
+}
+
+/// An outgoing call or branch recorded inside a specific symbol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutgoingCall {
+    pub callee: String,
+    pub qualifier: Option<String>,
+    pub line: u32,
+    pub col: u32,
+    pub kind: EdgeKind,
+    pub rel_path: String,
+}
+
+/// An incoming call site along with the enclosing caller symbol when known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingCall {
+    pub rel_path: String,
+    pub lang: LanguageId,
+    pub line: u32,
+    pub col: u32,
+    pub qualifier: Option<String>,
+    pub kind: EdgeKind,
+    pub caller: Option<StoredSymbol>,
+}
+
+/// A structural type relationship stored in the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredTypeRelation {
+    pub rel_path: String,
+    pub lang: LanguageId,
+    pub source_type: String,
+    pub source_qualifier: Option<String>,
+    pub target_type: String,
+    pub target_qualifier: Option<String>,
+    pub field_name: Option<String>,
+    pub kind: RelationKind,
+    pub source_sym_id: Option<i64>,
+    pub line: u32,
+}
+
+const SYMBOL_COLS: &str = "s.id, s.file_id, f.rel_path, f.lang, s.name, s.qualified_name, s.owner_type,
+    s.kind, s.visibility, s.is_declaration, s.line, s.col, s.start_line, s.end_line,
+    s.signature, s.parent_symbol_id";
+
+fn row_to_symbol(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Option<StoredSymbol>> {
+    let kind_raw: i64 = r.get(offset + 7)?;
+    let Some(kind) = u8::try_from(kind_raw).ok().and_then(SymbolKind::from_u8) else {
+        return Ok(None);
+    };
+    Ok(Some(StoredSymbol {
+        id: r.get(offset)?,
+        file_id: r.get(offset + 1)?,
+        rel_path: r.get(offset + 2)?,
+        lang: LanguageId::from_u8(r.get::<_, i64>(offset + 3)? as u8),
+        name: r.get(offset + 4)?,
+        qualified_name: r.get(offset + 5)?,
+        owner_type: r.get(offset + 6)?,
+        kind,
+        visibility: Visibility::from_u8(r.get::<_, i64>(offset + 8)? as u8),
+        is_declaration: r.get::<_, i64>(offset + 9)? != 0,
+        line: u32::try_from(r.get::<_, i64>(offset + 10)?).unwrap_or(0),
+        col: u32::try_from(r.get::<_, i64>(offset + 11)?).unwrap_or(0),
+        start_line: u32::try_from(r.get::<_, i64>(offset + 12)?).unwrap_or(0),
+        end_line: u32::try_from(r.get::<_, i64>(offset + 13)?).unwrap_or(0),
+        signature: r.get(offset + 14)?,
+        parent_symbol_id: r.get(offset + 15)?,
+    }))
+}
+
+fn lang_in_clause(lang: LanguageId) -> String {
+    lang.compatible_family().iter().map(|l| (*l as u8).to_string()).collect::<Vec<_>>().join(", ")
+}
+
+fn known_relation_kinds() -> String {
+    RelationKind::ALL.iter().map(|k| (*k as u8).to_string()).collect::<Vec<_>>().join(", ")
+}
+
 /// Read-only queries against the persistent index. Cheap to clone and usable from any
 /// thread while the index service writes: each query runs on a pooled WAL reader and sees
 /// one consistent snapshot. Queries before the first index pass return nothing.
@@ -628,6 +741,279 @@ impl IndexReader {
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
+
+    /// Loads one symbol by its primary key.
+    pub fn symbol_by_id(&self, id: i64) -> Result<Option<StoredSymbol>> {
+        let Some(conn) = self.pool.get()? else { return Ok(None) };
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?1"
+        ))?;
+        Ok(stmt.query_row(params![id], |r| row_to_symbol(r, 0)).optional()?.flatten())
+    }
+
+    /// All symbols matching `name` (optionally restricted to languages compatible with `lang`).
+    pub fn symbols_by_name(&self, name: &str, lang: Option<LanguageId>, limit: usize) -> Result<Vec<StoredSymbol>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = match lang {
+            Some(l) => format!(
+                "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND f.lang IN ({})
+                 ORDER BY s.is_declaration ASC, f.rel_path, s.line, s.col
+                 LIMIT ?2",
+                lang_in_clause(l)
+            ),
+            None => format!(
+                "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1
+                 ORDER BY s.is_declaration ASC, f.rel_path, s.line, s.col
+                 LIMIT ?2"
+            ),
+        };
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![name, limit], |r| row_to_symbol(r, 0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(sym) = row? {
+                out.push(sym);
+            }
+        }
+        Ok(out)
+    }
+
+    /// All symbols recorded for `rel_path`, in source order.
+    pub fn symbols_in_file(&self, rel_path: &str) -> Result<Vec<StoredSymbol>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.rel_path = ?1
+             ORDER BY s.start_line, s.line, s.col"
+        ))?;
+        let rows = stmt.query_map(params![rel_path], |r| row_to_symbol(r, 0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(sym) = row? {
+                out.push(sym);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Innermost symbol enclosing `line` (0-based) in `rel_path`.
+    pub fn enclosing_symbol(&self, rel_path: &str, line: u32) -> Result<Option<StoredSymbol>> {
+        let Some(conn) = self.pool.get()? else { return Ok(None) };
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.rel_path = ?1 AND s.start_line <= ?2 AND s.end_line >= ?2
+             ORDER BY (s.end_line - s.start_line) ASC, s.id DESC
+             LIMIT 1"
+        ))?;
+        Ok(stmt.query_row(params![rel_path, line], |r| row_to_symbol(r, 0)).optional()?.flatten())
+    }
+
+    /// Outgoing call and branch edges recorded inside `symbol_id`.
+    pub fn outgoing_calls(&self, symbol_id: i64, limit: usize) -> Result<Vec<OutgoingCall>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare_cached(
+            "SELECT e.callee_name, e.qualifier, e.line, e.col, e.edge_kind, f.rel_path
+             FROM call_edges e JOIN files f ON f.id = e.file_id
+             WHERE e.enclosing_symbol_id = ?1 AND e.edge_kind IN (1, 2)
+             ORDER BY e.line, e.col
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![symbol_id, limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (callee, qualifier, line, col, kind, rel_path) = row?;
+            let Some(kind) = u8::try_from(kind).ok().and_then(EdgeKind::from_u8) else { continue };
+            out.push(OutgoingCall {
+                callee,
+                qualifier,
+                line: u32::try_from(line).unwrap_or(0),
+                col: u32::try_from(col).unwrap_or(0),
+                kind,
+                rel_path,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Incoming call and branch edges to `callee` across languages compatible with `lang`,
+    /// together with the enclosing caller symbol when known.
+    pub fn incoming_calls(&self, callee: &str, lang: LanguageId, limit: usize) -> Result<Vec<IncomingCall>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT ef.rel_path, ef.lang, e.line, e.col, e.qualifier, e.edge_kind,
+                    s.id, s.file_id, f.rel_path, f.lang, s.name, s.qualified_name, s.owner_type,
+                    s.kind, s.visibility, s.is_declaration, s.line, s.col, s.start_line, s.end_line,
+                    s.signature, s.parent_symbol_id
+             FROM call_edges e
+             JOIN files ef ON ef.id = e.file_id
+             LEFT JOIN symbols s ON s.id = e.enclosing_symbol_id
+             LEFT JOIN files f ON f.id = s.file_id
+             WHERE e.callee_name = ?1 AND e.edge_kind IN (1, 2) AND ef.lang IN ({})
+             ORDER BY ef.rel_path, e.line, e.col
+             LIMIT ?2",
+            lang_in_clause(lang)
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![callee, limit], |r| {
+            let rel_path: String = r.get(0)?;
+            let call_lang = LanguageId::from_u8(r.get::<_, i64>(1)? as u8);
+            let line = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+            let col = u32::try_from(r.get::<_, i64>(3)?).unwrap_or(0);
+            let qualifier: Option<String> = r.get(4)?;
+            let kind_raw: i64 = r.get(5)?;
+            let caller = if r.get::<_, Option<i64>>(6)?.is_some() { row_to_symbol(r, 6)? } else { None };
+            Ok((rel_path, call_lang, line, col, qualifier, kind_raw, caller))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rel_path, call_lang, line, col, qualifier, kind_raw, caller) = row?;
+            let Some(kind) = u8::try_from(kind_raw).ok().and_then(EdgeKind::from_u8) else { continue };
+            out.push(IncomingCall { rel_path, lang: call_lang, line, col, qualifier, kind, caller });
+        }
+        Ok(out)
+    }
+
+    /// Fields and methods belonging to `owner_type` (including cross-file `impl`/receiver
+    /// methods) or directly parented to `symbol_id`.
+    pub fn type_members(
+        &self,
+        owner_type: &str,
+        symbol_id: Option<i64>,
+        lang: LanguageId,
+        limit: usize,
+    ) -> Result<Vec<StoredSymbol>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.lang IN ({}) AND (s.owner_type = ?1 OR (?2 IS NOT NULL AND s.parent_symbol_id = ?2))
+             ORDER BY s.kind, s.is_declaration ASC, s.name, f.rel_path, s.line
+             LIMIT ?3",
+            lang_in_clause(lang)
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![owner_type, symbol_id, limit], |r| row_to_symbol(r, 0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(sym) = row? {
+                out.push(sym);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Outgoing type relationships whose source is `source_type` / `source_sym_id`.
+    pub fn type_relations_from(
+        &self,
+        source_type: &str,
+        source_sym_id: Option<i64>,
+        lang: LanguageId,
+        limit: usize,
+    ) -> Result<Vec<StoredTypeRelation>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT f.rel_path, r.lang, r.source_type, r.source_qualifier, r.target_type, r.target_qualifier,
+                    r.field_name, r.relation_kind, r.source_sym_id, r.line
+             FROM type_relations r JOIN files f ON f.id = r.file_id
+             WHERE r.lang IN ({}) AND r.relation_kind IN ({})
+               AND ((?2 IS NOT NULL AND r.source_sym_id = ?2)
+                    OR (r.source_sym_id IS NULL AND r.source_type = ?1)
+                    OR (?2 IS NULL AND r.source_type = ?1))
+             ORDER BY r.relation_kind, r.target_type, f.rel_path, r.line
+             LIMIT ?3",
+            lang_in_clause(lang),
+            known_relation_kinds()
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        collect_type_relations(&mut stmt, params![source_type, source_sym_id, limit])
+    }
+
+    /// Incoming type relationships pointing to `target_type` (subclasses, implementors, holders).
+    pub fn type_relations_to(
+        &self,
+        target_type: &str,
+        lang: LanguageId,
+        limit: usize,
+    ) -> Result<Vec<StoredTypeRelation>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT f.rel_path, r.lang, r.source_type, r.source_qualifier, r.target_type, r.target_qualifier,
+                    r.field_name, r.relation_kind, r.source_sym_id, r.line
+             FROM type_relations r JOIN files f ON f.id = r.file_id
+             WHERE r.lang IN ({}) AND r.relation_kind IN ({}) AND r.target_type = ?1
+             ORDER BY r.relation_kind, r.source_type, f.rel_path, r.line
+             LIMIT ?2",
+            lang_in_clause(lang),
+            known_relation_kinds()
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        collect_type_relations(&mut stmt, params![target_type, limit])
+    }
+}
+
+fn collect_type_relations(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<StoredTypeRelation>> {
+    let rows = stmt.query_map(params, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, Option<i64>>(8)?,
+            r.get::<_, i64>(9)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            rel_path,
+            lang,
+            source_type,
+            source_qualifier,
+            target_type,
+            target_qualifier,
+            field_name,
+            kind,
+            source_sym_id,
+            line,
+        ) = row?;
+        let Some(kind) = u8::try_from(kind).ok().and_then(RelationKind::from_u8) else { continue };
+        out.push(StoredTypeRelation {
+            rel_path,
+            lang: LanguageId::from_u8(lang as u8),
+            source_type,
+            source_qualifier,
+            target_type,
+            target_qualifier,
+            field_name,
+            kind,
+            source_sym_id,
+            line: u32::try_from(line).unwrap_or(0),
+        });
+    }
+    Ok(out)
 }
 
 fn install_cancellable_busy_handler(conn: &mut Connection, cancel: Arc<AtomicBool>) -> rusqlite::Result<()> {
@@ -703,7 +1089,10 @@ impl Writer {
         )?;
         let empty: bool = conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM files)", [], |r| r.get(0))?;
         let lookup_count: i64 = conn.query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_symbols_name', 'idx_symbols_owner', 'idx_edges_callee')",
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                'idx_symbols_name', 'idx_symbols_owner', 'idx_edges_callee',
+                'idx_typerel_source', 'idx_typerel_target'
+             )",
             [],
             |r| r.get(0),
         )?;
@@ -765,6 +1154,7 @@ impl Writer {
             )?;
             let mut del_edges = tx.prepare_cached("DELETE FROM call_edges WHERE file_id = ?1")?;
             let mut del_imports = tx.prepare_cached("DELETE FROM file_imports WHERE file_id = ?1")?;
+            let mut del_type_rels = tx.prepare_cached("DELETE FROM type_relations WHERE file_id = ?1")?;
             let mut del_symbols = tx.prepare_cached("DELETE FROM symbols WHERE file_id = ?1")?;
             let mut ins_symbol = tx.prepare_cached(
                 "INSERT INTO symbols(id, file_id, name, qualified_name, owner_type, kind, visibility, is_declaration,
@@ -779,6 +1169,11 @@ impl Writer {
             let mut ins_import = tx.prepare_cached(
                 "INSERT INTO file_imports(file_id, raw_path, imported_name, line, system) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
+            let mut ins_type_rel = tx.prepare_cached(
+                "INSERT INTO type_relations(file_id, lang, source_type, source_qualifier, target_type,
+                 target_qualifier, field_name, relation_kind, source_sym_id, line)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
             for f in files {
                 if cancelled() {
                     return Err(interrupted_err());
@@ -790,6 +1185,7 @@ impl Writer {
                 if !self.bulk {
                     del_edges.execute([file_id])?;
                     del_imports.execute([file_id])?;
+                    del_type_rels.execute([file_id])?;
                     del_symbols.execute([file_id])?;
                 }
                 let base = self.next_symbol_id;
@@ -843,6 +1239,23 @@ impl Writer {
                 }
                 for imp in &f.extract.imports {
                     ins_import.execute(params![file_id, imp.raw_path, imp.imported_name, imp.line, imp.system])?;
+                }
+                for (i, rel) in f.extract.type_relations.iter().enumerate() {
+                    if i.is_multiple_of(512) && cancelled() {
+                        return Err(interrupted_err());
+                    }
+                    ins_type_rel.execute(params![
+                        file_id,
+                        f.lang as u8,
+                        rel.source_type,
+                        rel.source_qualifier,
+                        rel.target_type,
+                        rel.target_qualifier,
+                        rel.field_name,
+                        rel.kind as u8,
+                        in_file(rel.source_sym),
+                        rel.line
+                    ])?;
                 }
                 ids.push(file_id);
             }
@@ -935,6 +1348,7 @@ mod tests {
                 }],
                 imports: vec![ExtractedImport { raw_path: "a::b".into(), imported_name: None, line: 0, system: false }],
                 symbols,
+                type_relations: Vec::new(),
             },
         }
     }

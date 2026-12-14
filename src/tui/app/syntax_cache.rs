@@ -9,7 +9,6 @@ use crate::model::{ExtractedImport, FileExtract, LanguageId};
 use crate::nav::buffer::SourceBuffer;
 use crate::nav::files::{self, Reference};
 use crate::syntax::{asm, highlight};
-use crate::workspace::rel_path;
 
 /// Estimated memory budget for cached Tree-sitter parse trees (~48× source size).
 const MAX_SYNTAX_BYTES: usize = 96 * 1024 * 1024;
@@ -101,14 +100,19 @@ impl App {
         let pinned = self.pinned();
         let pins: Vec<&Path> = pinned.iter().map(PathBuf::as_path).collect();
         let cached_rev = self.buffers.peek(path).map(|b| b.rev);
-        match self.buffers.get(path, &pins) {
+        let got = self.buffers.get(path, &pins);
+        for evicted in self.buffers.take_evicted() {
+            self.lsp.did_close(&evicted);
+        }
+        match got {
             Ok(b) => {
-                // The cached copy was stale (the file changed on disk): refresh its index
-                // entry too, so `gd` into it lands on current lines.
-                if cached_rev.is_some_and(|r| r != b.rev)
-                    && let Some(svc) = &self.index
-                {
-                    svc.reindex(vec![b.path.clone()]);
+                // The cached copy was stale (the file changed on disk): refresh both the
+                // local index and any running LSP server so offsets never stay out of sync.
+                if cached_rev.is_some_and(|r| r != b.rev) {
+                    if let Some(svc) = &self.index {
+                        svc.reindex(vec![b.path.clone()]);
+                    }
+                    self.lsp.reopen(&b);
                 }
                 Some(b)
             }
@@ -141,14 +145,9 @@ impl App {
                 let d = asm::detect_dialect(&buf.text);
                 (d, highlight::asm_line_states(&buf, d))
             });
-            let mut imported = HashSet::new();
-            for imp in &extract.imports {
-                if let Some(r) = import_reference(imp, buf.lang)
-                    && let Some(p) = files::resolve(&r, &buf.path, &root, &files).into_iter().next()
-                {
-                    imported.insert(Arc::from(rel_path(&root, &p).as_str()));
-                }
-            }
+            let import_refs: Vec<Reference> =
+                extract.imports.iter().filter_map(|imp| import_reference(imp, buf.lang)).collect();
+            let imported = files::resolve_imports_batch(&import_refs, &buf.path, &root, &files);
             let extract_bytes: usize = extract
                 .symbols
                 .iter()

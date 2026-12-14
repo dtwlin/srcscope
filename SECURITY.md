@@ -4,11 +4,30 @@
 
 srcscope is designed for reading code you may not trust.
 
-- **Read-only.** It never writes to files in the workspace. It writes only to its own
-  cache and state directories, created with owner-only permissions.
-- **Nothing from the repository is executed.** Indexing uses Tree-sitter parsers and a
-  built-in assembly scanner. No build scripts, language servers, or repository-provided
-  tools run in this build.
+- **Read-only by default; opt-in diagram export.** srcscope writes only to its own
+  cache and state directories (created with owner-only permissions) unless you explicitly
+  pass a destination path to `:export-graph[!] <fmt> <path>`. File export unconditionally
+  refuses `.git/` paths, refuses symlinks (`O_NOFOLLOW`), refuses to overwrite existing
+  files without `!` (`O_EXCL`), and asks for confirmation before writing inside the active
+  workspace. Diagram serializers use opaque node IDs and escape format-specific directives
+  (PlantUML `!include`/`%getenv`/`@enduml`, Mermaid `%%{init}%%`/`click`/`javascript:`,
+  Graphviz DOT quotes/HTML).
+- **Nothing from an untrusted repository is executed.** Indexing uses Tree-sitter
+  parsers and a built-in assembly scanner. Optional read-only `git blame` (`gb`) and
+  `git show` (`gB`) invoke `git` directly (never a shell) with `core.fsmonitor=false`,
+  `--no-ext-diff`, `--no-textconv`, `GIT_TERMINAL_PROMPT=0`, `--` path separation, and
+  strict hex commit hash validation so repository config cannot execute arbitrary
+  commands.
+- **Workspace Trust gate for optional language servers.** Zero language servers spawn
+  until a workspace is explicitly trusted via `:trust` (persisted with owner-only `0600`
+  permissions in `$XDG_STATE_HOME/srcscope/trusted_workspaces.json`), `--trust-lsp`
+  (session-only), or a component-wise canonical prefix in user-global
+  `[lsp].trusted_prefixes` (which rejects `/`). Relative server executable paths (such as
+  `./clangd`) and relative `$PATH` entries are refused; `rust-analyzer` defaults
+  `cargo.buildScripts.enable = false` and `procMacro.enable = false`; server-to-client
+  `workspace/applyEdit` and `workspace/executeCommand` requests are rejected (`-32601`)
+  to preserve read-only viewing; and incoming LSP messages are capped at 32 MiB.
+  Pass `--no-lsp` or set `[lsp] enabled = false` to disable LSP globally.
 - **Untrusted text is sanitized before it reaches the terminal.** Control characters
   (including escape sequences), Unicode bidirectional overrides, and zero-width
   characters in source files, file names, and search results are shown as visible
@@ -23,8 +42,8 @@ srcscope is designed for reading code you may not trust.
   created readable by its owner only, rotated at 8 MiB, and control characters in
   messages are made visible.
 
-Planned features that change this model (language servers, AI explanations, diagram
-export) will be opt-in and documented here before they ship.
+Planned features that change this model (AI explanations) will be opt-in and documented
+here before they ship.
 
 ## Reporting a vulnerability
 

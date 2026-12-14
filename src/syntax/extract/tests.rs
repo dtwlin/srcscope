@@ -809,22 +809,285 @@ fn go_definitions_and_calls() {
 }
 
 #[test]
-fn unindexed_languages_are_empty() {
-    let samples = [
-        (LanguageId::Python, "def f():\n    g()\n"),
-        (LanguageId::TypeScript, "function f(): void { g(); }\n"),
-        (LanguageId::Tsx, "const A = () => <div>{g()}</div>;\n"),
-        (LanguageId::JavaScript, "function f() { g(); }\n"),
-        (LanguageId::Bash, "f() { g; }\n"),
-    ];
-    for (lang, src) in samples {
-        let tree = parse(lang, src.as_bytes()).unwrap();
-        assert_eq!(extract(lang, &tree, src.as_bytes(), &ExtractOptions::default()), FileExtract::default());
-    }
+fn non_tree_sitter_languages_are_empty() {
     let tree = parse(LanguageId::Rust, b"fn f() {}").unwrap();
     for lang in [LanguageId::PlainText, LanguageId::Assembly] {
         assert_eq!(extract(lang, &tree, b"fn f() {}", &ExtractOptions::default()), FileExtract::default());
     }
+}
+
+#[test]
+fn python_definitions_calls_imports_and_relations() {
+    let src = "\
+import os, sys as s
+from .util import helper as h, Widget
+
+MAX_RETRIES = 3
+default_name = 'x'
+
+class Base:
+    pass
+
+class Mixin:
+    pass
+
+class Worker(Base, Mixin, Generic[T]):
+    shared: list[Widget]
+    _count: int = 0
+
+    def __init__(self, cfg: Config, items: Optional[Item]):
+        self.cfg: Config = cfg
+        self.__secret = 1
+
+    def run(self):
+        self._step()
+        h()
+
+    def _step(self):
+        pass
+
+def top():
+    Worker(None, None).run()
+";
+    let fx = run(LanguageId::Python, src);
+    expect_symbols(
+        &fx,
+        &[
+            ("MAX_RETRIES", Constant, Public, false, None),
+            ("default_name", Variable, Public, false, None),
+            ("Base", Class, Public, false, None),
+            ("Worker", Class, Public, false, None),
+            ("Worker.shared", Field, Public, false, Some("Worker")),
+            ("Worker._count", Field, Internal, false, Some("Worker")),
+            ("Worker.__init__", Method, Public, false, Some("Worker")),
+            ("Worker.cfg", Field, Public, false, Some("Worker")),
+            ("Worker.__secret", Field, Private, false, Some("Worker")),
+            ("Worker.run", Method, Public, false, Some("Worker")),
+            ("Worker._step", Method, Internal, false, Some("Worker")),
+            ("top", Function, Public, false, None),
+        ],
+    );
+    expect_calls(
+        &fx,
+        &[
+            ("_step", Some("self"), EdgeKind::Call, Some("Worker.run")),
+            ("h", None, EdgeKind::Call, Some("Worker.run")),
+            ("run", Some("Worker(None,None)"), EdgeKind::Call, Some("top")),
+        ],
+    );
+    let imports: Vec<(&str, Option<&str>)> =
+        fx.imports.iter().map(|i| (i.raw_path.as_str(), i.imported_name.as_deref())).collect();
+    assert!(imports.contains(&("os", Some("os"))), "{imports:?}");
+    assert!(imports.contains(&("sys", Some("s"))), "{imports:?}");
+    assert!(imports.contains(&(".util", Some("h"))), "{imports:?}");
+    assert!(imports.contains(&(".util", Some("Widget"))), "{imports:?}");
+    let rels: Vec<(&str, &str, RelationKind, Option<&str>)> = fx
+        .type_relations
+        .iter()
+        .map(|r| (r.source_type.as_str(), r.target_type.as_str(), r.kind, r.field_name.as_deref()))
+        .collect();
+    assert!(rels.contains(&("Worker", "Base", RelationKind::Extends, None)), "{rels:?}");
+    assert!(rels.contains(&("Worker", "Mixin", RelationKind::Extends, None)), "{rels:?}");
+    assert!(rels.contains(&("Worker", "Widget", RelationKind::Aggregates, Some("shared"))), "{rels:?}");
+    assert!(rels.contains(&("Worker", "Config", RelationKind::Composes, Some("cfg"))), "{rels:?}");
+    assert!(!rels.iter().any(|r| r.1 == "Generic" || r.1 == "int"), "{rels:?}");
+}
+
+#[test]
+fn typescript_and_javascript_extraction() {
+    let ts = "\
+import { Store } from './store';
+const legacy = require('./legacy');
+
+export interface Readable {
+    read(): string;
+}
+
+export interface Stream extends Readable {
+    close(): void;
+}
+
+export enum Mode { Fast = 1, Slow }
+export type Id = string;
+
+export class Engine extends BaseEngine implements Stream {
+    private store: Store;
+    protected items?: Array<Item>;
+    #token: string = '';
+
+    public run(): void {
+        this.store.load();
+        new Worker();
+    }
+}
+
+export const start = () => {
+    helper();
+};
+
+function helper() {}
+";
+    let fx = run(LanguageId::TypeScript, ts);
+    expect_symbols(
+        &fx,
+        &[
+            ("Readable", Interface, Public, false, None),
+            ("Stream", Interface, Public, false, None),
+            ("Mode", Enum, Public, false, None),
+            ("Mode.Fast", EnumMember, Public, false, Some("Mode")),
+            ("Mode.Slow", EnumMember, Public, false, Some("Mode")),
+            ("Id", TypeAlias, Public, false, None),
+            ("Engine", Class, Public, false, None),
+            ("Engine.store", Field, Private, false, Some("Engine")),
+            ("Engine.items", Field, Protected, false, Some("Engine")),
+            ("Engine.#token", Field, Private, false, Some("Engine")),
+            ("Engine.run", Method, Public, false, Some("Engine")),
+            ("start", Function, Public, false, None),
+            ("helper", Function, Internal, false, None),
+        ],
+    );
+    expect_calls(
+        &fx,
+        &[
+            ("load", Some("this.store"), EdgeKind::Call, Some("Engine.run")),
+            ("Worker", None, EdgeKind::TypeRef, Some("Engine.run")),
+            ("helper", None, EdgeKind::Call, Some("start")),
+        ],
+    );
+    let imports: Vec<&str> = fx.imports.iter().map(|i| i.raw_path.as_str()).collect();
+    assert!(imports.contains(&"./store"), "{imports:?}");
+    assert!(imports.contains(&"./legacy"), "{imports:?}");
+    let rels: Vec<(&str, &str, RelationKind)> =
+        fx.type_relations.iter().map(|r| (r.source_type.as_str(), r.target_type.as_str(), r.kind)).collect();
+    assert!(rels.contains(&("Stream", "Readable", RelationKind::Extends)), "{rels:?}");
+    assert!(rels.contains(&("Engine", "BaseEngine", RelationKind::Extends)), "{rels:?}");
+    assert!(rels.contains(&("Engine", "Stream", RelationKind::Implements)), "{rels:?}");
+    assert!(rels.contains(&("Engine", "Store", RelationKind::Composes)), "{rels:?}");
+    assert!(rels.contains(&("Engine", "Item", RelationKind::Aggregates)), "{rels:?}");
+
+    let js = "class Child extends Parent { work() { helper(); } }\n";
+    let jfx = run(LanguageId::JavaScript, js);
+    expect_symbols(
+        &jfx,
+        &[("Child", Class, Internal, false, None), ("Child.work", Method, Public, false, Some("Child"))],
+    );
+    assert!(
+        jfx.type_relations
+            .iter()
+            .any(|r| r.source_type == "Child" && r.target_type == "Parent" && r.kind == RelationKind::Extends)
+    );
+}
+
+#[test]
+fn bash_extraction() {
+    let sh = "\
+#!/usr/bin/env bash
+source ./lib/common.sh
+. \"./env.sh\"
+
+readonly VERSION=1
+PORT=8080
+
+setup() {
+    init_db
+    echo done
+}
+
+function run_all {
+    setup
+}
+";
+    let fx = run(LanguageId::Bash, sh);
+    expect_symbols(
+        &fx,
+        &[
+            ("VERSION", Constant, Public, false, None),
+            ("PORT", Variable, Public, false, None),
+            ("setup", Function, Public, false, None),
+            ("run_all", Function, Public, false, None),
+        ],
+    );
+    let imports: Vec<&str> = fx.imports.iter().map(|i| i.raw_path.as_str()).collect();
+    assert_eq!(imports, vec!["./lib/common.sh", "./env.sh"]);
+    expect_calls(
+        &fx,
+        &[("init_db", None, EdgeKind::Call, Some("setup")), ("setup", None, EdgeKind::Call, Some("run_all"))],
+    );
+    assert!(!fx.calls.iter().any(|c| c.callee == "echo"));
+}
+
+#[test]
+fn type_relations_across_rust_cpp_java_and_go() {
+    let rs = "\
+trait Base {}
+trait Sub: Base {}
+struct Engine {
+    core: Box<Core>,
+    pool: Arc<Pool>,
+    name: String,
+}
+impl Sub for Engine {}
+";
+    let rfx = run(LanguageId::Rust, rs);
+    let rrels: Vec<(&str, &str, RelationKind)> =
+        rfx.type_relations.iter().map(|r| (r.source_type.as_str(), r.target_type.as_str(), r.kind)).collect();
+    assert!(rrels.contains(&("Sub", "Base", RelationKind::Extends)), "{rrels:?}");
+    assert!(rrels.contains(&("Engine", "Sub", RelationKind::Implements)), "{rrels:?}");
+    assert!(rrels.contains(&("Engine", "Core", RelationKind::Composes)), "{rrels:?}");
+    assert!(rrels.contains(&("Engine", "Pool", RelationKind::Aggregates)), "{rrels:?}");
+    assert!(!rrels.iter().any(|r| r.1 == "String"), "{rrels:?}");
+
+    let cpp = "\
+class Base {};
+class Derived : public Base {
+    Core core;
+    Node *next;
+    std::shared_ptr<Cache> cache;
+    int count;
+};
+";
+    let cfx = run(LanguageId::Cpp, cpp);
+    let crels: Vec<(&str, &str, RelationKind)> =
+        cfx.type_relations.iter().map(|r| (r.source_type.as_str(), r.target_type.as_str(), r.kind)).collect();
+    assert!(crels.contains(&("Derived", "Base", RelationKind::Extends)), "{crels:?}");
+    assert!(crels.contains(&("Derived", "Core", RelationKind::Composes)), "{crels:?}");
+    assert!(crels.contains(&("Derived", "Node", RelationKind::Aggregates)), "{crels:?}");
+    assert!(crels.contains(&("Derived", "Cache", RelationKind::Aggregates)), "{crels:?}");
+
+    let java = "\
+interface A {}
+interface B extends A {}
+class Svc extends BaseSvc implements B {
+    private Repo repo;
+    private List<Task> tasks;
+}
+";
+    let jfx = run(LanguageId::Java, java);
+    let jrels: Vec<(&str, &str, RelationKind)> =
+        jfx.type_relations.iter().map(|r| (r.source_type.as_str(), r.target_type.as_str(), r.kind)).collect();
+    assert!(jrels.contains(&("B", "A", RelationKind::Extends)), "{jrels:?}");
+    assert!(jrels.contains(&("Svc", "BaseSvc", RelationKind::Extends)), "{jrels:?}");
+    assert!(jrels.contains(&("Svc", "B", RelationKind::Implements)), "{jrels:?}");
+    assert!(jrels.contains(&("Svc", "Repo", RelationKind::Composes)), "{jrels:?}");
+    assert!(jrels.contains(&("Svc", "Task", RelationKind::Aggregates)), "{jrels:?}");
+
+    let go = "\
+package p
+type Reader interface { Read() }
+type ReadCloser interface { Reader; Close() }
+type Server struct {
+    Base
+    store Store
+    peers []*Peer
+}
+";
+    let gfx = run(LanguageId::Go, go);
+    let grels: Vec<(&str, &str, RelationKind)> =
+        gfx.type_relations.iter().map(|r| (r.source_type.as_str(), r.target_type.as_str(), r.kind)).collect();
+    assert!(grels.contains(&("ReadCloser", "Reader", RelationKind::Extends)), "{grels:?}");
+    assert!(grels.contains(&("Server", "Base", RelationKind::Composes)), "{grels:?}");
+    assert!(grels.contains(&("Server", "Store", RelationKind::Composes)), "{grels:?}");
+    assert!(grels.contains(&("Server", "Peer", RelationKind::Aggregates)), "{grels:?}");
 }
 
 #[test]
@@ -1239,4 +1502,43 @@ fn extract_cpp_field_expression_decltype_stays_linear() {
     let tree = crate::syntax::languages::parse(LanguageId::Cpp, dep.as_bytes()).expect("C++ parses");
     let fx_dep = extract(LanguageId::Cpp, &tree, dep.as_bytes(), &opts);
     assert!(fx_dep.calls.iter().any(|c| c.callee == "foo"), "{:?}", fx_dep.calls);
+}
+
+#[test]
+fn bash_nested_command_substitution_and_source_stay_linear_and_bounded() {
+    let rules = crate::model::default_macro_rules();
+    let opts = ExtractOptions { macro_rules: &rules };
+    let limit = if cfg!(debug_assertions) { Duration::from_secs(3) } else { Duration::from_millis(500) };
+
+    // Nested `source "$(source "$(...)")"` must not allocate quadratic import strings.
+    let n = 2_000;
+    let src_nested = format!("{}./lib.sh{}", "source \"$(".repeat(n), ")\"".repeat(n));
+    if let Some(tree) = crate::syntax::languages::parse_deadline(
+        LanguageId::Bash,
+        src_nested.as_bytes(),
+        Instant::now() + Duration::from_secs(5),
+        None,
+    ) {
+        let t0 = Instant::now();
+        let fx = extract(LanguageId::Bash, &tree, src_nested.as_bytes(), &opts);
+        let dt = t0.elapsed();
+        let import_bytes: usize = fx.imports.iter().map(|i| i.raw_path.len()).sum();
+        assert!(dt < limit, "Bash nested source took {dt:?}");
+        assert!(import_bytes < 64 * 1024, "Bash import bytes unbounded: {import_bytes}");
+    }
+
+    // Nested `$(...x...)` command_name must stay linear.
+    let n2 = 4_000;
+    let sub_nested = format!("{}x{}", "$(".repeat(n2), ")".repeat(n2));
+    if let Some(tree) = crate::syntax::languages::parse_deadline(
+        LanguageId::Bash,
+        sub_nested.as_bytes(),
+        Instant::now() + Duration::from_secs(5),
+        None,
+    ) {
+        let t0 = Instant::now();
+        let _ = extract(LanguageId::Bash, &tree, sub_nested.as_bytes(), &opts);
+        let dt = t0.elapsed();
+        assert!(dt < limit, "Bash nested command substitution took {dt:?}");
+    }
 }

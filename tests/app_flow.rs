@@ -426,6 +426,7 @@ fn reindex_during_active_index_does_not_demote_sole_process_to_read_only() {
                         })
                         .collect(),
                     imports: Vec::new(),
+                    type_relations: Vec::new(),
                 },
             })
             .collect();
@@ -444,6 +445,8 @@ fn reindex_during_active_index_does_not_demote_sole_process_to_read_only() {
             reindex: false,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
+            no_lsp: false,
+            trust_lsp: false,
         },
         tx,
     );
@@ -497,7 +500,9 @@ fn reindex_recovers_from_corrupted_sqlite_index_db() {
 
     let idx_dir = data.path().join("index");
     std::fs::create_dir_all(&idx_dir).unwrap();
-    std::fs::write(idx_dir.join("index-v1-1.db"), b"corrupted sqlite database bytes").unwrap();
+    let db_name =
+        format!("index-v{}-{}.db", srcscope::index::store::SCHEMA_VERSION, srcscope::index::store::EXTRACTOR_VERSION);
+    std::fs::write(idx_dir.join(db_name), b"corrupted sqlite database bytes").unwrap();
 
     let target = resolve_target(Some(root.join("a.c").to_str().unwrap()), &root).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -511,6 +516,8 @@ fn reindex_recovers_from_corrupted_sqlite_index_db() {
             reindex: true,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
+            no_lsp: false,
+            trust_lsp: false,
         },
         tx,
     );
@@ -554,6 +561,8 @@ fn index_done_waits_for_queued_batches_not_just_the_progress_flag() {
             reindex: false,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
+            no_lsp: false,
+            trust_lsp: false,
         },
         tx,
     );

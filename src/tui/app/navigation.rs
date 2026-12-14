@@ -39,7 +39,8 @@ pub struct PreviewTarget {
 pub struct PreviewState {
     pub due: Option<Instant>,
     pub target: Option<PreviewTarget>,
-    pub key: Option<(PathBuf, usize, usize)>,
+    pub key: Option<(PathBuf, u64, usize, usize)>,
+    pub error: Option<String>,
 }
 
 impl App {
@@ -52,6 +53,10 @@ impl App {
     }
 
     pub fn open_path(&mut self, path: &Path, at: Option<Cursor>, record: bool) {
+        self.cancel_cursor_lsp_requests();
+        self.cancel_lsp_preview();
+        self.preview.key = None;
+        self.preview.error = None;
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let Some(buf) = self.load_buffer(&path) else { return };
         if record {
@@ -67,8 +72,12 @@ impl App {
         if !same {
             self.code.left = 0;
             self.code.top = cur.line.saturating_sub(self.code.rows / 3);
+            self.preview.target = None;
+            self.preview_loading = None;
         }
         self.ensure_syntax(&buf);
+        self.lsp.probe_availability(buf.lang);
+        self.lsp.did_open(&buf);
         self.reveal_in_tree(&path);
         self.preview_touch();
         self.dirty = true;
@@ -110,6 +119,9 @@ impl App {
                     self.code.top = top;
                     if let Some(svc) = &self.index {
                         svc.reindex(vec![buf.path.clone()]);
+                    }
+                    if let Some(reloaded) = self.code.buf.clone() {
+                        self.lsp.reopen(&reloaded);
                     }
                     self.search_refresh();
                     self.toast(Level::Info, format!("reloaded {}", self.rel(&buf.path)));
@@ -172,10 +184,19 @@ impl App {
             let lines: Vec<&str> = (0..buf.line_count()).map(|i| buf.line(i)).collect();
             if let Some((l, c)) = asm::resolve_local_label(&lines, self.code.cur.line, &line[s..e]) {
                 self.jump_to(&buf.path.clone(), l, c);
-                self.toast(Level::Info, Provenance::LocalLabel.label().into());
+                self.toast(Level::Info, Provenance::LocalLabel.label().into_owned());
                 return;
             }
         }
+        let kind = if want_decl { crate::lsp::NavQueryKind::Declaration } else { crate::lsp::NavQueryKind::Definition };
+        if self.dispatch_lsp_nav(kind) {
+            return;
+        }
+        self.goto_definition_local(want_decl);
+    }
+
+    pub(super) fn goto_definition_local(&mut self, want_decl: bool) {
+        let Some(buf) = self.code.buf.clone() else { return };
         let Some((name, cands, at_def)) = self.definition_candidates(want_decl) else {
             return self.toast(Level::Info, "no identifier under the cursor".into());
         };
@@ -250,6 +271,13 @@ impl App {
             h.focused = true;
             return;
         }
+        if self.dispatch_lsp_hover() {
+            return;
+        }
+        self.hover_local();
+    }
+
+    pub(super) fn hover_local(&mut self) {
         let Some((name, cands, at_def)) = self.definition_candidates(false) else {
             return self.toast(Level::Info, "no identifier under the cursor".into());
         };
@@ -359,13 +387,15 @@ impl App {
             return;
         }
         let Some(buf) = self.code.buf.clone() else { return };
-        let key = (buf.path.clone(), self.code.cur.line, self.code.cur.col);
+        let key = (buf.path.clone(), buf.rev, self.code.cur.line, self.code.cur.col);
         if self.preview.key.as_ref() == Some(&key) {
             return;
         }
-        self.preview.key = Some(key);
+        self.preview.key = Some(key.clone());
+        self.preview.error = None;
         let Some((_, cands, _)) = self.definition_candidates(false) else {
             self.preview.target = None;
+            self.cancel_lsp_preview();
             self.dirty = true;
             return;
         };
@@ -374,11 +404,10 @@ impl App {
             provenance: Provenance::Heuristic,
             total: cands.len(),
         });
-        if let Some(t) = self.preview.target.clone()
-            && let Some(b) = self.load_buffer(&t.cand.path)
-        {
-            self.ensure_syntax(&b);
+        if let Some(t) = self.preview.target.clone() {
+            self.ensure_preview_buffer_async(t.cand.path);
         }
+        self.dispatch_lsp_preview(key);
         self.dirty = true;
     }
 }

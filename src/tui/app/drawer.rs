@@ -5,13 +5,42 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use regex::Regex;
 
-use super::{App, AppEvent, Focus, Level, Prompt, PromptKind};
-use crate::index::search::{self, Hit, SearchKind, SearchRequest, SearchResult};
+use super::{App, AppEvent, CommitView, Focus, GraphPaneState, Level, Prompt, PromptKind};
+use crate::index::search::{self, Hit, RefKind, SearchKind, SearchRequest, SearchResult};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefFilter {
+    #[default]
+    All,
+    Writes,
+    Reads,
+}
+
+impl RefFilter {
+    pub fn next(self) -> RefFilter {
+        match self {
+            RefFilter::All => RefFilter::Writes,
+            RefFilter::Writes => RefFilter::Reads,
+            RefFilter::Reads => RefFilter::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RefFilter::All => "All",
+            RefFilter::Writes => "Writes [W]",
+            RefFilter::Reads => "Reads [R]",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     References,
+    CallGraph,
+    Uml,
     Grep,
+    Commit,
 }
 
 #[derive(Default)]
@@ -24,10 +53,13 @@ pub struct ResultList {
     pub hidden: usize,
     pub sel: usize,
     pub filter: String,
+    pub ref_filter: RefFilter,
     pub busy: bool,
     pub truncated: bool,
     pub error: Option<String>,
     pub req: u64,
+    /// Set when results came from a trusted language server (`Exact (LSP: <name>)`).
+    pub exact_server: Option<&'static str>,
 }
 
 impl ResultList {
@@ -42,6 +74,14 @@ impl ResultList {
             if hide_comments && h.in_comment_or_string == Some(true) {
                 self.hidden += 1;
                 continue;
+            }
+            if hide_comments {
+                match self.ref_filter {
+                    RefFilter::All => {}
+                    RefFilter::Writes if h.ref_kind != Some(RefKind::Write) => continue,
+                    RefFilter::Reads if h.ref_kind != Some(RefKind::Read) => continue,
+                    _ => {}
+                }
             }
             if !needle.is_empty() {
                 let hit = h.rel_path.contains(needle) || h.text.contains(needle);
@@ -62,30 +102,69 @@ impl ResultList {
 #[derive(Default)]
 pub struct Drawer {
     pub tab: Option<Tab>,
+    pub last_graph_tab: Option<Tab>,
     pub refs: ResultList,
     pub grep: ResultList,
+    pub call_graph: GraphPaneState,
+    pub uml: GraphPaneState,
+    pub commit: CommitView,
 }
 
 impl Drawer {
     pub fn active(&self) -> Tab {
-        self.tab.unwrap_or(Tab::References)
-    }
-    pub fn list(&self, tab: Tab) -> &ResultList {
-        match tab {
-            Tab::References => &self.refs,
-            Tab::Grep => &self.grep,
+        match self.tab {
+            Some(Tab::Commit) if !self.commit.open => Tab::References,
+            Some(t) => t,
+            None => Tab::References,
         }
     }
+
+    pub fn visible_tabs(&self) -> Vec<Tab> {
+        let mut tabs = vec![Tab::References, Tab::CallGraph, Tab::Uml, Tab::Grep];
+        if self.commit.open {
+            tabs.push(Tab::Commit);
+        }
+        tabs
+    }
+
+    pub fn any_busy(&self) -> bool {
+        self.refs.busy || self.grep.busy || self.call_graph.busy || self.uml.busy || self.commit.busy
+    }
+
+    pub fn list(&self, tab: Tab) -> &ResultList {
+        match tab {
+            Tab::Grep => &self.grep,
+            _ => &self.refs,
+        }
+    }
+
     pub(super) fn list_mut(&mut self, tab: Tab) -> &mut ResultList {
         match tab {
-            Tab::References => &mut self.refs,
             Tab::Grep => &mut self.grep,
+            _ => &mut self.refs,
+        }
+    }
+
+    pub fn graph(&self, tab: Tab) -> &GraphPaneState {
+        match tab {
+            Tab::Uml => &self.uml,
+            _ => &self.call_graph,
+        }
+    }
+
+    pub(super) fn graph_mut(&mut self, tab: Tab) -> &mut GraphPaneState {
+        match tab {
+            Tab::Uml => &mut self.uml,
+            _ => &mut self.call_graph,
         }
     }
 }
 
 impl App {
     pub(super) fn find_references(&mut self) {
+        if self.dispatch_lsp_references() {
+            return;
+        }
         let Some((buf, s, e)) = self.ident_under_cursor() else {
             return self.toast(Level::Info, "no identifier under the cursor".into());
         };
@@ -96,6 +175,11 @@ impl App {
     pub(super) fn start_search(&mut self, tab: Tab, kind: SearchKind) {
         if let Some(c) = self.search_cancel.take() {
             c.store(true, Ordering::Relaxed);
+        }
+        // Cancel any in-flight LSP references request too so `Space /` Grep never races a
+        // late LSP References callback sharing `search_cancel`.
+        if let Some(old_req) = self.lsp_refs_req.take() {
+            self.lsp.cancel(old_req);
         }
         self.drawer.refs.busy = false;
         self.drawer.grep.busy = false;
@@ -149,6 +233,7 @@ impl App {
             Ok(r) => {
                 list.hits = r.hits;
                 list.truncated = r.truncated;
+                list.exact_server = r.exact_server;
                 list.sel = 0;
                 list.rebuild_view(tab == Tab::References);
             }
@@ -158,7 +243,14 @@ impl App {
     }
 
     pub(super) fn step_hit(&mut self, delta: isize) {
-        let tab = self.drawer.active();
+        let tab = match self.drawer.active() {
+            Tab::Grep => Tab::Grep,
+            Tab::References => Tab::References,
+            _ if !self.drawer.refs.view.is_empty() => Tab::References,
+            _ if !self.drawer.grep.view.is_empty() => Tab::Grep,
+            _ => Tab::References,
+        };
+        self.drawer.tab = Some(tab);
         let list = self.drawer.list_mut(tab);
         if list.view.is_empty() {
             return self.toast(Level::Info, "no results in the drawer".into());
@@ -171,6 +263,13 @@ impl App {
 
     pub(super) fn open_selected_hit(&mut self, focus_code: bool) {
         let tab = self.drawer.active();
+        if matches!(tab, Tab::CallGraph | Tab::Uml) {
+            self.open_selected_graph_row(tab, focus_code);
+            return;
+        }
+        if tab == Tab::Commit {
+            return;
+        }
         let Some(hit) = self.drawer.list(tab).selected().cloned() else { return };
         let path = self.root.join(hit.rel_path.as_ref());
         self.jump_to(&path, hit.line as usize, hit.col as usize);
@@ -179,12 +278,29 @@ impl App {
         }
     }
 
+    pub(super) fn switch_drawer_tab(&mut self, delta: isize) {
+        let tabs = self.drawer.visible_tabs();
+        let cur = self.drawer.active();
+        let idx = tabs.iter().position(|&t| t == cur).unwrap_or(0) as isize;
+        let next = tabs[(idx + delta).rem_euclid(tabs.len() as isize) as usize];
+        self.drawer.tab = Some(next);
+        if matches!(next, Tab::CallGraph | Tab::Uml) {
+            self.drawer.last_graph_tab = Some(next);
+        }
+        self.dirty = true;
+    }
+
     // ----- drawer ------------------------------------------------------------------------
 
     pub(super) fn drawer_key(&mut self, key: KeyEvent) -> bool {
         let tab = self.drawer.active();
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let page = (self.layout.drawer_height as usize).saturating_sub(4).max(1);
+        match tab {
+            Tab::CallGraph | Tab::Uml => return self.graph_key(tab, key, page),
+            Tab::Commit => return self.commit_key(key, page),
+            Tab::References | Tab::Grep => {}
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let list = self.drawer.list_mut(tab);
         let n = list.view.len();
         match (key.code, ctrl) {
@@ -199,12 +315,16 @@ impl App {
                 let text = list.filter.clone();
                 self.prompt = Some(Prompt { kind: PromptKind::Filter, text });
             }
-            (KeyCode::Char('['), false) | (KeyCode::Char(']'), false) => {
-                self.drawer.tab = Some(if tab == Tab::References { Tab::Grep } else { Tab::References });
+            (KeyCode::Char('w'), false) if tab == Tab::References => {
+                list.ref_filter = list.ref_filter.next();
+                list.rebuild_view(true);
             }
+            (KeyCode::Char('['), false) => self.switch_drawer_tab(-1),
+            (KeyCode::Char(']'), false) => self.switch_drawer_tab(1),
             (KeyCode::Esc, false) => self.focus = Focus::Code,
             (KeyCode::Char('q'), false) => {
                 self.layout.drawer = false;
+                self.cancel_lsp_refs();
                 self.focus = Focus::Code;
             }
             _ => return false,

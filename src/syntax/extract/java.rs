@@ -5,7 +5,7 @@ use super::{
     body_start, clip, clip_rc, compact_clipped, end_row, field_children, find_named_child, has_child, is_comment,
     last_segment, to_u32,
 };
-use crate::model::{EdgeKind, ExtractedSymbol, SymbolKind, Visibility};
+use crate::model::{EdgeKind, ExtractedSymbol, RelationKind, SymbolKind, Visibility};
 
 impl<'a, 't> Walker<'a, 't> {
     // ----- Java -----------------------------------------------------------------------
@@ -91,12 +91,66 @@ impl<'a, 't> Walker<'a, 't> {
         let Some(sym) = self.java_symbol(scope, kind, node) else {
             return Flow::Descend;
         };
+        let type_name = sym.name.clone();
         let (ctx, access) = match kind {
             SymbolKind::Interface => (Ctx::Interface, Visibility::Public),
             SymbolKind::Enum => (Ctx::Enum, Visibility::Internal),
             _ => (Ctx::Record, Visibility::Internal),
         };
-        self.enter_type(scope, sym, node.child_by_field_name("body"), ctx, access)
+        let body = node.child_by_field_name("body");
+        let Some(index) = self.push(sym) else {
+            return Flow::Descend;
+        };
+        if let Some(sup) = find_named_child(node, |c| c.kind() == "superclass") {
+            self.java_emit_type_clause(sup, &type_name, index, RelationKind::Extends);
+        }
+        if let Some(ifaces) = find_named_child(node, |c| c.kind() == "super_interfaces") {
+            self.java_emit_type_clause(ifaces, &type_name, index, RelationKind::Implements);
+        }
+        if let Some(ext) = find_named_child(node, |c| c.kind() == "extends_interfaces") {
+            self.java_emit_type_clause(ext, &type_name, index, RelationKind::Extends);
+        }
+        let inner_scope = self.type_scope(scope, index, &type_name, ctx, access);
+        if node.kind() == "record_declaration"
+            && let Some(params) = node.child_by_field_name("parameters")
+        {
+            let mut cursor = params.walk();
+            for param in params.named_children(&mut cursor) {
+                if param.kind() == "formal_parameter"
+                    && let Some(mut field) = self.named(inner_scope, SymbolKind::Field, param)
+                {
+                    field.visibility = Visibility::Private;
+                    let field_name = field.name.clone();
+                    self.push(field);
+                    if let Some(ty) = param.child_by_field_name("type") {
+                        let ty_text = self.signature(ty.start_byte(), ty.end_byte());
+                        self.field_type_relations(inner_scope, &field_name, &ty_text, false, param);
+                    }
+                }
+            }
+        }
+        match body {
+            Some(body) => Flow::Only(body, inner_scope),
+            None => Flow::Skip,
+        }
+    }
+
+    fn java_emit_type_clause(&mut self, clause: Node<'t>, source: &str, index: u32, kind: RelationKind) {
+        let mut work = vec![clause];
+        while let Some(n) = work.pop() {
+            if matches!(n.kind(), "type_list" | "interface_type_list") || n.id() == clause.id() {
+                let mut cursor = n.walk();
+                let children: Vec<Node<'t>> = n.named_children(&mut cursor).collect();
+                for ch in children.into_iter().rev() {
+                    work.push(ch);
+                }
+                continue;
+            }
+            if let Some((name_node, qual)) = self.java_type_ref(n, true) {
+                let target = compact_clipped(self.bytes(name_node.start_byte(), name_node.end_byte()), MAX_NAME);
+                self.type_relation(source, None, &target, qual, None, kind, Some(index), n);
+            }
+        }
     }
 
     fn java_field(&mut self, node: Node<'t>, scope: usize) -> Flow<'t> {
@@ -123,7 +177,14 @@ impl<'a, 't> Walker<'a, 't> {
             sym.start_line = to_u32(node.start_position().row);
             sym.end_line = end_row(node);
             sym.visibility = visibility;
+            let field_name = sym.name.clone();
             self.push(sym);
+            if kind == SymbolKind::Field
+                && let Some(ty) = node.child_by_field_name("type")
+            {
+                let ty_text = self.signature(ty.start_byte(), ty.end_byte());
+                self.field_type_relations(scope, &field_name, &ty_text, false, node);
+            }
         }
         Flow::Descend
     }

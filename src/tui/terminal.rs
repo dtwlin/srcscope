@@ -90,10 +90,17 @@ pub fn clear_screen() -> std::io::Result<()> {
 
 /// Termination signal received (`SIGTERM`, `SIGHUP`, or `SIGQUIT`), if any.
 static TERMINATE_SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// Async-signal-safe boolean mirror of `TERMINATE_SIGNAL` for `&AtomicBool` cancellation APIs.
+static TERMINATED_BOOL: AtomicBool = AtomicBool::new(false);
 
 /// True once a termination signal has requested a graceful exit.
 pub fn terminated() -> bool {
     TERMINATE_SIGNAL.load(Ordering::Relaxed) != 0
+}
+
+/// Shared `&'static AtomicBool` flipped to `true` when a termination signal arrives.
+pub fn terminate_flag() -> &'static AtomicBool {
+    &TERMINATED_BOOL
 }
 
 /// Conventional shell exit code (`128 + signal`) when terminated by a signal.
@@ -108,6 +115,7 @@ fn exit_code_for_signal(sig: i32) -> Option<u8> {
 #[cfg(unix)]
 extern "C" fn on_terminate(sig: libc::c_int) {
     let _ = TERMINATE_SIGNAL.compare_exchange(0, sig, Ordering::Relaxed, Ordering::Relaxed);
+    TERMINATED_BOOL.store(true, Ordering::Relaxed);
 }
 
 /// Bitmask of standard descriptors (`1 << 0` for stdin, `1 << 1` for stdout) that were a
@@ -200,6 +208,7 @@ pub struct SignalGuard {
 impl SignalGuard {
     pub fn install() -> SignalGuard {
         TERMINATE_SIGNAL.store(0, Ordering::Relaxed);
+        TERMINATED_BOOL.store(false, Ordering::Relaxed);
         #[cfg(unix)]
         {
             const SIGS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];

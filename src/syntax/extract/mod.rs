@@ -15,13 +15,16 @@ use std::rc::Rc;
 use tree_sitter::{Node, Point, Tree};
 
 use crate::model::{
-    EdgeKind, ExtractedCall, ExtractedImport, ExtractedSymbol, FileExtract, LanguageId, MacroRule, SymbolKind,
-    Visibility,
+    EdgeKind, ExtractedCall, ExtractedImport, ExtractedSymbol, ExtractedTypeRelation, FileExtract, LanguageId,
+    MacroRule, RelationKind, SymbolKind, Visibility,
 };
 
+mod bash;
 mod c_cpp;
 mod go;
 mod java;
+mod js_ts;
+mod python;
 mod rust;
 
 /// Options for [`extract`].
@@ -51,6 +54,8 @@ const MAX_FILE_SYMBOLS: usize = 65_536;
 const MAX_FILE_CALLS: usize = 65_536;
 /// Maximum imports recorded per file (bounds adversarial nested Rust `use` trees).
 const MAX_FILE_IMPORTS: usize = 16_384;
+/// Maximum type relationships recorded per file.
+const MAX_FILE_TYPE_RELATIONS: usize = 16_384;
 
 /// Extracts definitions, calls, and imports from a parsed file.
 ///
@@ -139,6 +144,11 @@ enum Syntax {
     Cpp,
     Java,
     Go,
+    Python,
+    TypeScript,
+    Tsx,
+    JavaScript,
+    Bash,
 }
 
 impl Syntax {
@@ -149,13 +159,12 @@ impl Syntax {
             LanguageId::Cpp => Some(Syntax::Cpp),
             LanguageId::Java => Some(Syntax::Java),
             LanguageId::Go => Some(Syntax::Go),
-            LanguageId::Python
-            | LanguageId::TypeScript
-            | LanguageId::Tsx
-            | LanguageId::JavaScript
-            | LanguageId::Bash
-            | LanguageId::PlainText
-            | LanguageId::Assembly => None,
+            LanguageId::Python => Some(Syntax::Python),
+            LanguageId::TypeScript => Some(Syntax::TypeScript),
+            LanguageId::Tsx => Some(Syntax::Tsx),
+            LanguageId::JavaScript => Some(Syntax::JavaScript),
+            LanguageId::Bash => Some(Syntax::Bash),
+            LanguageId::PlainText | LanguageId::Assembly => None,
         }
     }
 
@@ -163,7 +172,13 @@ impl Syntax {
     fn separator(self) -> &'static str {
         match self {
             Syntax::Rust | Syntax::C | Syntax::Cpp => "::",
-            Syntax::Java | Syntax::Go => ".",
+            Syntax::Java
+            | Syntax::Go
+            | Syntax::Python
+            | Syntax::TypeScript
+            | Syntax::Tsx
+            | Syntax::JavaScript
+            | Syntax::Bash => ".",
         }
     }
 
@@ -171,8 +186,8 @@ impl Syntax {
     fn file_access(self) -> Visibility {
         match self {
             Syntax::Rust => Visibility::Private,
-            Syntax::C | Syntax::Cpp => Visibility::Public,
-            Syntax::Java => Visibility::Internal,
+            Syntax::C | Syntax::Cpp | Syntax::Python | Syntax::Bash => Visibility::Public,
+            Syntax::Java | Syntax::TypeScript | Syntax::Tsx | Syntax::JavaScript => Visibility::Internal,
             Syntax::Go => Visibility::Unknown,
         }
     }
@@ -305,6 +320,9 @@ impl<'a, 't> Walker<'a, 't> {
                 Syntax::C | Syntax::Cpp => self.visit_c(node, scope),
                 Syntax::Java => self.visit_java(node, scope),
                 Syntax::Go => self.visit_go(node, scope),
+                Syntax::Python => self.visit_python(node, scope),
+                Syntax::TypeScript | Syntax::Tsx | Syntax::JavaScript => self.visit_js_ts(node, scope),
+                Syntax::Bash => self.visit_bash(node, scope),
             };
             let (scope, wrapper) = match flow {
                 Flow::Skip => continue,
@@ -531,12 +549,80 @@ impl<'a, 't> Walker<'a, 't> {
         if raw_path.is_empty() || self.out.imports.len() >= MAX_FILE_IMPORTS {
             return;
         }
+        let raw_path = clip(&raw_path, MAX_NAME);
+        if raw_path.is_empty() {
+            return;
+        }
         self.out.imports.push(ExtractedImport {
             raw_path,
-            imported_name: imported_name.filter(|n| !n.is_empty()),
+            imported_name: imported_name.map(|n| clip(&n, MAX_NAME)).filter(|n| !n.is_empty()),
             line: to_u32(node.start_position().row),
             system,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn type_relation(
+        &mut self,
+        source_type: &str,
+        source_qualifier: Option<String>,
+        target_type: &str,
+        target_qualifier: Option<String>,
+        field_name: Option<String>,
+        kind: RelationKind,
+        source_sym: Option<u32>,
+        node: Node,
+    ) {
+        if self.out.type_relations.len() >= MAX_FILE_TYPE_RELATIONS {
+            return;
+        }
+        let src = source_type.trim();
+        let tgt = target_type.trim();
+        if src.is_empty() || tgt.is_empty() || src == tgt || is_noise_type(tgt) {
+            return;
+        }
+        let source_type = if src.len() > MAX_OWNER { clip(src, MAX_OWNER) } else { src.to_string() };
+        let target_type = if tgt.len() > MAX_OWNER { clip(tgt, MAX_OWNER) } else { tgt.to_string() };
+        let source_qualifier = source_qualifier
+            .filter(|q| !q.is_empty())
+            .map(|q| if q.len() > MAX_QUALIFIER { clip(&q, MAX_QUALIFIER) } else { q });
+        let target_qualifier = target_qualifier
+            .filter(|q| !q.is_empty())
+            .map(|q| if q.len() > MAX_QUALIFIER { clip(&q, MAX_QUALIFIER) } else { q });
+        let field_name =
+            field_name.filter(|f| !f.is_empty()).map(|f| if f.len() > MAX_NAME { clip(&f, MAX_NAME) } else { f });
+        self.out.type_relations.push(ExtractedTypeRelation {
+            source_type,
+            source_qualifier,
+            target_type,
+            target_qualifier,
+            field_name,
+            kind,
+            source_sym,
+            line: to_u32(node.start_position().row),
+        });
+    }
+
+    /// Emits `Composes` / `Aggregates` relations from a field's type expression for the
+    /// enclosing record scope.
+    fn field_type_relations(
+        &mut self,
+        scope: usize,
+        field_name: &str,
+        type_text: &str,
+        indirect_declarator: bool,
+        node: Node,
+    ) {
+        if self.out.type_relations.len() >= MAX_FILE_TYPE_RELATIONS {
+            return;
+        }
+        let Some(owner) = self.scopes[scope].owner.as_deref().map(str::to_string) else {
+            return;
+        };
+        let source_sym = self.scopes[scope].parent;
+        for (target, qualifier, kind) in unwrap_type_targets(type_text, indirect_declarator) {
+            self.type_relation(&owner, None, &target, qualifier, Some(field_name.to_string()), kind, source_sym, node);
+        }
     }
 
     /// Precomputes the shared type prefix of a multi-declarator declaration once:
@@ -750,6 +836,419 @@ fn strip_generics(text: &str) -> String {
         }
     }
     if out.is_empty() { text.to_string() } else { out }
+}
+
+/// True for language primitives, stdlib value types, and single-letter generic parameters
+/// that would clutter UML diagrams if recorded as target types.
+pub(super) fn is_noise_type(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    matches!(
+        name,
+        "bool"
+            | "boolean"
+            | "byte"
+            | "bytes"
+            | "char"
+            | "str"
+            | "string"
+            | "String"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+            | "int8_t"
+            | "int16_t"
+            | "int32_t"
+            | "int64_t"
+            | "uint8_t"
+            | "uint16_t"
+            | "uint32_t"
+            | "uint64_t"
+            | "size_t"
+            | "ssize_t"
+            | "ptrdiff_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "short"
+            | "long"
+            | "signed"
+            | "unsigned"
+            | "float"
+            | "float32"
+            | "float64"
+            | "double"
+            | "complex64"
+            | "complex128"
+            | "rune"
+            | "void"
+            | "Void"
+            | "number"
+            | "Number"
+            | "bigint"
+            | "symbol"
+            | "any"
+            | "Any"
+            | "unknown"
+            | "never"
+            | "null"
+            | "undefined"
+            | "None"
+            | "object"
+            | "Object"
+            | "auto"
+            | "Self"
+            | "self"
+            | "error"
+            | "Error"
+            | "Integer"
+            | "Long"
+            | "Short"
+            | "Byte"
+            | "Double"
+            | "Float"
+            | "Boolean"
+            | "Character"
+            | "Class"
+            | "Exception"
+            | "RuntimeException"
+            | "Throwable"
+            | "dict"
+            | "list"
+            | "set"
+            | "tuple"
+            | "frozenset"
+            | "type"
+            | "Duration"
+            | "Instant"
+            | "Path"
+            | "PathBuf"
+            | "OsStr"
+            | "OsString"
+            | "AtomicBool"
+            | "AtomicU8"
+            | "AtomicU16"
+            | "AtomicU32"
+            | "AtomicU64"
+            | "AtomicUsize"
+            | "AtomicI32"
+            | "AtomicI64"
+            | "AtomicIsize"
+            | "Function"
+            | "RegExp"
+            | "Date"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+    )
+}
+
+/// Ownership wrappers whose inner type stays a `Composes` relation unless otherwise indirect.
+fn is_owning_wrapper(name: &str) -> bool {
+    matches!(name, "Box" | "unique_ptr" | "Pin" | "ManuallyDrop" | "NonNull" | "Cell" | "RefCell" | "Mutex" | "RwLock")
+}
+
+/// Shared, optional, or collection wrappers whose inner type becomes `Aggregates`.
+fn is_aggregating_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "Arc"
+            | "Rc"
+            | "Weak"
+            | "Option"
+            | "Result"
+            | "Cow"
+            | "Vec"
+            | "VecDeque"
+            | "LinkedList"
+            | "HashSet"
+            | "BTreeSet"
+            | "HashMap"
+            | "BTreeMap"
+            | "shared_ptr"
+            | "weak_ptr"
+            | "optional"
+            | "vector"
+            | "list"
+            | "deque"
+            | "set"
+            | "unordered_set"
+            | "map"
+            | "unordered_map"
+            | "span"
+            | "array"
+            | "pair"
+            | "tuple"
+            | "variant"
+            | "List"
+            | "ArrayList"
+            | "Set"
+            | "Map"
+            | "Optional"
+            | "Collection"
+            | "Iterable"
+            | "Stream"
+            | "Future"
+            | "CompletableFuture"
+            | "Supplier"
+            | "Array"
+            | "ReadonlyArray"
+            | "Promise"
+            | "Record"
+            | "Partial"
+            | "Required"
+            | "Readonly"
+            | "Pick"
+            | "Omit"
+            | "Sequence"
+            | "Mapping"
+            | "MutableMapping"
+            | "MutableSequence"
+            | "Dict"
+            | "dict"
+            | "Tuple"
+            | "Union"
+            | "Annotated"
+            | "Final"
+            | "ClassVar"
+            | "Iterator"
+            | "Callable"
+    )
+}
+
+/// Splits `s` on any separator char in `seps` at nesting depth 0 across `<>`, `[]`, `()`, `{}`.
+fn split_top_level<'s>(s: &'s str, seps: &[char]) -> Vec<&'s str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '<' | '[' | '(' | '{' => depth += 1,
+            '>' | ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && seps.contains(&c) => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Splits a qualified type path (`std::sync::Arc` or `pkg.Foo`) into `(leaf, qualifier)`.
+pub(super) fn split_type_path(path: &str) -> (String, Option<String>) {
+    let path = path.trim();
+    for sep in ["::", "."] {
+        if let Some((q, leaf)) = path.rsplit_once(sep) {
+            let leaf = leaf.trim();
+            let q = q.trim();
+            if !leaf.is_empty() {
+                return (leaf.to_string(), (!q.is_empty()).then(|| q.to_string()));
+            }
+        }
+    }
+    (path.to_string(), None)
+}
+
+/// Extracts non-primitive referenced type targets and whether they are `Composes` or
+/// `Aggregates` from a field type expression. Bounded in depth and size.
+pub(super) fn unwrap_type_targets(raw: &str, indirect_declarator: bool) -> Vec<(String, Option<String>, RelationKind)> {
+    let bounded = if raw.len() > MAX_SCAN {
+        let mut end = MAX_SCAN;
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    let mut out: Vec<(String, Option<String>, RelationKind)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut work: Vec<(&str, bool, usize)> = vec![(bounded.trim(), indirect_declarator, 0)];
+    while let Some((mut s, mut indirect, depth)) = work.pop() {
+        if depth >= 12 || out.len() >= 8 {
+            continue;
+        }
+        s = s.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // Strip outer parentheses or tuple wrappers.
+        if (s.starts_with('(') && s.ends_with(')')) || (s.starts_with('[') && s.ends_with(']')) {
+            if s.starts_with('[') {
+                indirect = true;
+            }
+            let inner = &s[1..s.len() - 1];
+            for part in split_top_level(inner, &[',', ';']) {
+                work.push((part, indirect, depth + 1));
+            }
+            continue;
+        }
+        // Top-level union/intersection (`A | B`, `A & B` in TS/Python) or `+` trait bounds.
+        let parts = split_top_level(s, &['|']);
+        if parts.len() > 1 {
+            for part in parts {
+                work.push((part, true, depth + 1));
+            }
+            continue;
+        }
+        // Strip leading Go slices/arrays/channels/maps and C/Rust/Go pointers/refs/qualifiers.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            s = s.trim();
+            for prefix in [
+                "const ",
+                "volatile ",
+                "mut ",
+                "dyn ",
+                "impl ",
+                "struct ",
+                "enum ",
+                "class ",
+                "union ",
+                "typename ",
+                "readonly ",
+                "static ",
+                "final ",
+                "chan ",
+                "<-chan ",
+                "chan<- ",
+            ] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    if prefix.contains("chan") {
+                        indirect = true;
+                    }
+                    s = rest.trim();
+                    changed = true;
+                }
+            }
+            if let Some(rest) = s.strip_prefix("map[") {
+                indirect = true;
+                if let Some(close) = rest.find(']') {
+                    work.push((&rest[..close], true, depth + 1));
+                    s = rest[close + 1..].trim();
+                    changed = true;
+                    continue;
+                }
+            }
+            if let Some(rest) = s.strip_prefix("[]") {
+                indirect = true;
+                s = rest.trim();
+                changed = true;
+            } else if s.starts_with('[')
+                && let Some(close) = s.find(']')
+            {
+                s = s[close + 1..].trim();
+                changed = true;
+            } else if let Some(rest) = s.strip_prefix('&') {
+                indirect = true;
+                s = rest.trim();
+                // Skip Rust lifetimes (`'a `, `'static `).
+                if let Some(after_quote) = s.strip_prefix('\'') {
+                    let skip =
+                        after_quote.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(after_quote.len());
+                    s = after_quote[skip..].trim();
+                }
+                changed = true;
+            } else if let Some(rest) = s.strip_prefix('*') {
+                indirect = true;
+                s = rest.trim();
+                changed = true;
+            }
+            for suffix in ["[]", "?", " const", " volatile", "*", "&"] {
+                if let Some(rest) = s.strip_suffix(suffix) {
+                    if matches!(suffix, "[]" | "?" | "*" | "&") {
+                        indirect = true;
+                    }
+                    s = rest.trim();
+                    changed = true;
+                }
+            }
+        }
+        if s.is_empty() {
+            continue;
+        }
+        // Check for generic arguments `<...>` (Rust/C++/Java/TS) or `[...]` (Python/Go).
+        let gen_open = s.find(['<', '[']);
+        if let Some(open) = gen_open {
+            let close_ch = if s.as_bytes()[open] == b'<' { '>' } else { ']' };
+            if s.ends_with(close_ch) {
+                let head = s[..open].trim().trim_end_matches("::");
+                let args = &s[open + 1..s.len() - 1];
+                let (leaf, qual) = split_type_path(head);
+                if is_owning_wrapper(&leaf) {
+                    for arg in split_top_level(args, &[',']) {
+                        work.push((arg, indirect, depth + 1));
+                    }
+                    continue;
+                }
+                if is_aggregating_wrapper(&leaf) {
+                    for arg in split_top_level(args, &[',']) {
+                        work.push((arg, true, depth + 1));
+                    }
+                    continue;
+                }
+                // User-defined generic type (e.g. `MyContainer<Item>`): record `MyContainer`.
+                if is_valid_type_ident(&leaf)
+                    && !is_noise_type(&leaf)
+                    && !is_type_param(&leaf)
+                    && seen.insert(leaf.clone())
+                {
+                    let kind = if indirect { RelationKind::Aggregates } else { RelationKind::Composes };
+                    out.push((leaf, qual, kind));
+                }
+                continue;
+            }
+        }
+        let (leaf, qual) = split_type_path(s);
+        if is_valid_type_ident(&leaf) && !is_noise_type(&leaf) && !is_type_param(&leaf) && seen.insert(leaf.clone()) {
+            let kind = if indirect { RelationKind::Aggregates } else { RelationKind::Composes };
+            out.push((leaf, qual, kind));
+        }
+    }
+    out
+}
+
+fn is_type_param(s: &str) -> bool {
+    s.len() == 1 && s.as_bytes()[0].is_ascii_uppercase()
+}
+
+fn is_valid_type_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else { return false };
+    (first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 #[cfg(test)]
