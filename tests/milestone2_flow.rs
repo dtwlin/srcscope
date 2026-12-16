@@ -40,9 +40,11 @@ impl Harness {
             AppOptions {
                 target,
                 cfg: Config::default(),
+                config_path: None,
                 config_error: None,
                 editor: Some("true".into()),
                 theme: Some("tokyonight".into()),
+                ai_model: None,
                 reindex: false,
                 width: W,
                 data_dir: Some(data.path().to_path_buf()),

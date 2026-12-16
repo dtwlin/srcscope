@@ -7,16 +7,49 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{App, AppEvent, Focus, Level, Overlay, Prompt, PromptKind, Tab};
 use crate::graph::export::{self, ExportFormat};
+use crate::graph::layout::CanvasLayout;
 use crate::graph::model::{
     self, CallDir, DEFAULT_DEPTH, Graph, GraphKind, GraphRequest, GraphRow, MAX_DEPTH, MIN_DEPTH, RowKind, UmlDetail,
 };
 
-/// State for one graph tab (`CallGraph` or `Uml`) inside the bottom drawer.
+/// Minimum outer drawer height (rows) required to render the 2D box-and-arrow canvas inline.
+pub const DRAWER_CANVAS_MIN_HEIGHT: u16 = 18;
+/// Columns panned per horizontal key press (`h`/`l`/arrows) in the 2D canvas.
+const CANVAS_PAN_X_STEP: isize = 6;
+/// Rows panned per vertical key press (`j`/`k`/arrows) in the 2D canvas.
+const CANVAS_PAN_Y_STEP: isize = 3;
+
+/// Active presentation mode for a graph pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphViewMode {
+    #[default]
+    Tree,
+    Canvas,
+}
+
+/// State of the full-screen `Space G` graph canvas overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphCanvasState {
+    pub tab: Tab,
+    pub prior_focus: Focus,
+    pub prior_drawer: bool,
+}
+
+/// State for one graph tab (`CallGraph` or `Uml`) inside the bottom drawer (and `Space G`).
 #[derive(Default)]
 pub struct GraphPaneState {
     pub graph: Option<Graph>,
     pub rows: Vec<GraphRow>,
     pub sel: usize,
+    pub view_mode: GraphViewMode,
+    pub canvas: Option<CanvasLayout>,
+    pub canvas_focus: Option<usize>,
+    pub canvas_pan: (usize, usize),
+    pub canvas_auto_center: bool,
+    /// Inner canvas viewport `(width, height)` from the most recent render.
+    pub canvas_view: (u16, u16),
+    /// Outer drawer rectangle height from the most recent render (`0` before first draw).
+    pub last_drawer_height: u16,
     pub busy: bool,
     pub req: u64,
     pub error: Option<String>,
@@ -38,6 +71,99 @@ impl GraphPaneState {
 
     pub fn selected(&self) -> Option<&GraphRow> {
         self.rows.get(self.sel)
+    }
+
+    /// Returns true if the bottom drawer is tall enough (or zoomed) to render the 2D canvas.
+    pub fn drawer_can_show_canvas(&self, configured_height: u16, zoomed: bool) -> bool {
+        zoomed
+            || self.last_drawer_height >= DRAWER_CANVAS_MIN_HEIGHT
+            || (self.last_drawer_height == 0 && configured_height >= DRAWER_CANVAS_MIN_HEIGHT)
+    }
+
+    /// Rebuilds the cached Sugiyama 2D layout from the active graph and focus state.
+    pub fn rebuild_canvas(&mut self) {
+        let Some(g) = &self.graph else {
+            self.canvas = None;
+            self.canvas_focus = None;
+            return;
+        };
+        let valid_focus = self.canvas_focus.filter(|&id| id < g.nodes.len());
+        let focus = valid_focus.or_else(|| g.roots.first().copied().filter(|&id| id < g.nodes.len()));
+        self.canvas_focus = focus;
+        let lay = CanvasLayout::build(g, &self.expanded, focus);
+        if let Some(fid) = focus
+            && lay.box_for(fid).is_none()
+        {
+            self.canvas_focus = lay.boxes.first().map(|b| b.node_id);
+        }
+        self.canvas = Some(lay);
+        self.clamp_pan();
+    }
+
+    /// Clamps `canvas_pan` to the current canvas and viewport dimensions.
+    pub fn clamp_pan(&mut self) {
+        let Some(lay) = &self.canvas else {
+            self.canvas_pan = (0, 0);
+            return;
+        };
+        let max_x = lay.width.saturating_sub(self.canvas_view.0 as usize);
+        let max_y = lay.height.saturating_sub(self.canvas_view.1 as usize);
+        self.canvas_pan.0 = self.canvas_pan.0.min(max_x);
+        self.canvas_pan.1 = self.canvas_pan.1.min(max_y);
+    }
+
+    /// Pans the 2D canvas by `(dx, dy)` terminal cells and clamps to bounds.
+    pub fn pan_by(&mut self, dx: isize, dy: isize) {
+        self.canvas_auto_center = false;
+        self.canvas_pan.0 = (self.canvas_pan.0 as isize + dx).max(0) as usize;
+        self.canvas_pan.1 = (self.canvas_pan.1 as isize + dy).max(0) as usize;
+        self.clamp_pan();
+    }
+
+    /// Centers `canvas_pan` around `canvas_focus` inside `canvas_view` and clears `canvas_auto_center`.
+    pub fn center_on_focus(&mut self) {
+        self.canvas_auto_center = false;
+        let (Some(lay), Some(fid)) = (&self.canvas, self.canvas_focus) else {
+            self.clamp_pan();
+            return;
+        };
+        if let Some(b) = lay.box_for(fid) {
+            let cx = b.x + b.width / 2;
+            let cy = b.y + b.height / 2;
+            let vw = self.canvas_view.0 as usize;
+            let vh = self.canvas_view.1 as usize;
+            self.canvas_pan.0 = cx.saturating_sub(vw / 2);
+            self.canvas_pan.1 = cy.saturating_sub(vh / 2);
+        }
+        self.clamp_pan();
+    }
+
+    /// Sets the focused node box (rebuilding the canvas when UML detail can expand/collapse).
+    pub fn set_canvas_focus(&mut self, nid: usize) {
+        if self.canvas_focus == Some(nid) {
+            return;
+        }
+        self.canvas_focus = Some(nid);
+        if self.graph.is_some() {
+            self.rebuild_canvas();
+        }
+    }
+
+    /// Cycles the focused node box in layout order and requests auto-centering.
+    pub fn cycle_canvas_focus(&mut self, delta: isize) {
+        if self.canvas.is_none() && self.graph.is_some() {
+            self.rebuild_canvas();
+        }
+        let Some(lay) = &self.canvas else { return };
+        if lay.boxes.is_empty() {
+            return;
+        }
+        let cur = self.canvas_focus.and_then(|fid| lay.boxes.iter().position(|b| b.node_id == fid)).unwrap_or(0);
+        let len = lay.boxes.len() as isize;
+        let next = ((cur as isize + delta).rem_euclid(len)) as usize;
+        let next_id = lay.boxes[next].node_id;
+        self.set_canvas_focus(next_id);
+        self.canvas_auto_center = true;
     }
 }
 
@@ -162,8 +288,10 @@ impl App {
         pane.cancel = Some(cancel.clone());
         self.drawer.tab = Some(tab);
         self.drawer.last_graph_tab = Some(tab);
-        self.layout.drawer = true;
-        self.focus = Focus::Drawer;
+        if !matches!(self.overlay, Some(Overlay::GraphCanvas(_))) {
+            self.layout.drawer = true;
+            self.focus = Focus::Drawer;
+        }
         let tx = self.tx.clone();
         let root = self.root.clone();
         let req_lang = match &request {
@@ -188,6 +316,7 @@ impl App {
     }
 
     pub(super) fn handle_graph_loaded(&mut self, req: u64, tab: Tab, result: Result<Graph, String>) {
+        let in_overlay = matches!(self.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == tab);
         let pane = self.drawer.graph_mut(tab);
         if pane.req != req {
             return;
@@ -195,15 +324,224 @@ impl App {
         pane.busy = false;
         match result {
             Ok(graph) => {
+                pane.canvas_focus = graph.roots.first().copied();
+                pane.canvas_auto_center = true;
                 pane.graph = Some(graph);
                 pane.error = None;
                 pane.rebuild_rows();
+                if in_overlay || pane.view_mode == GraphViewMode::Canvas {
+                    pane.rebuild_canvas();
+                } else {
+                    pane.canvas = None;
+                }
             }
             Err(e) => {
                 pane.error = Some(e);
             }
         }
         self.dirty = true;
+    }
+
+    /// Opens `Space G`: expands the active graph in a full-screen 2D canvas, or builds a
+    /// Call Graph / UML diagram for the symbol under the cursor when none is loaded yet.
+    pub(super) fn open_graph_canvas(&mut self) {
+        let prior_focus = self.focus;
+        let prior_drawer = self.layout.drawer;
+        let existing = match self.drawer.active() {
+            t @ (Tab::CallGraph | Tab::Uml)
+                if prior_focus == Focus::Drawer
+                    && (self.drawer.graph(t).graph.is_some() || self.drawer.graph(t).busy) =>
+            {
+                Some(t)
+            }
+            _ => self
+                .drawer
+                .last_graph_tab
+                .filter(|&t| self.drawer.graph(t).graph.is_some() || self.drawer.graph(t).busy)
+                .or_else(|| {
+                    (self.drawer.call_graph.graph.is_some() || self.drawer.call_graph.busy).then_some(Tab::CallGraph)
+                })
+                .or_else(|| (self.drawer.uml.graph.is_some() || self.drawer.uml.busy).then_some(Tab::Uml)),
+        };
+
+        let tab = if let Some(t) = existing {
+            t
+        } else {
+            let Some(buf) = self.code.buf.clone() else {
+                return self.toast(Level::Info, "no file open".into());
+            };
+            if self.index.is_none() {
+                return self.toast(Level::Warn, "index is not available for graphs".into());
+            }
+            let prefer_uml = self.cursor_is_type(&buf);
+            if prefer_uml {
+                self.open_uml_symbol();
+                Tab::Uml
+            } else {
+                self.open_call_graph(None);
+                Tab::CallGraph
+            }
+        };
+
+        let pane = self.drawer.graph_mut(tab);
+        pane.view_mode = GraphViewMode::Canvas;
+        pane.canvas_auto_center = true;
+        if pane.graph.is_some() && pane.canvas.is_none() {
+            pane.rebuild_canvas();
+        }
+        self.overlay = Some(Overlay::GraphCanvas(GraphCanvasState { tab, prior_focus, prior_drawer }));
+        self.dirty = true;
+    }
+
+    /// Opens the full-screen 2D canvas for a specific graph tab.
+    pub(super) fn open_graph_canvas_for_tab(&mut self, tab: Tab) {
+        let prior_focus = self.focus;
+        let prior_drawer = self.layout.drawer;
+        let pane = self.drawer.graph_mut(tab);
+        pane.view_mode = GraphViewMode::Canvas;
+        pane.canvas_auto_center = true;
+        if pane.graph.is_some() && pane.canvas.is_none() {
+            pane.rebuild_canvas();
+        }
+        self.overlay = Some(Overlay::GraphCanvas(GraphCanvasState { tab, prior_focus, prior_drawer }));
+        self.dirty = true;
+    }
+
+    pub(super) fn close_graph_canvas(&mut self, state: GraphCanvasState) {
+        self.layout.drawer = state.prior_drawer;
+        self.focus =
+            if state.prior_focus == Focus::Drawer && !state.prior_drawer { Focus::Code } else { state.prior_focus };
+        self.dirty = true;
+    }
+
+    fn cursor_is_type(&self, buf: &crate::nav::buffer::SourceBuffer) -> bool {
+        let line = self.code.cur.line as u32;
+        if let Some(syn) = self.syntax_for(buf)
+            && syn.extract.symbols.iter().any(|s| s.kind.is_type() && s.start_line == line)
+        {
+            return true;
+        }
+        if let Some((b, s, e)) = self.ident_under_cursor() {
+            let name = &b.line(self.code.cur.line)[s..e];
+            let hits = self.arena.lookup(name);
+            let has_type = hits.iter().any(|(_, _, sym)| sym.kind.is_type());
+            let has_call = hits.iter().any(|(_, _, sym)| sym.kind.is_callable());
+            if has_type && !has_call {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn toggle_graph_view_mode(&mut self, tab: Tab, full_screen: bool) {
+        let zoomed = self.layout.zoom;
+        let cfg_h = self.layout.drawer_height;
+        let pane = self.drawer.graph_mut(tab);
+        if !full_screen && pane.view_mode == GraphViewMode::Tree && !pane.drawer_can_show_canvas(cfg_h, zoomed) {
+            self.toast(
+                Level::Info,
+                format!("2D canvas needs drawer height >= {DRAWER_CANVAS_MIN_HEIGHT} (Ctrl-w + or Space G)"),
+            );
+            return;
+        }
+        pane.view_mode = match pane.view_mode {
+            GraphViewMode::Tree => GraphViewMode::Canvas,
+            GraphViewMode::Canvas => GraphViewMode::Tree,
+        };
+        if pane.view_mode == GraphViewMode::Canvas {
+            pane.canvas_auto_center = true;
+            if pane.graph.is_some() && pane.canvas.is_none() {
+                pane.rebuild_canvas();
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Jumps to the currently focused node in the 2D canvas. Returns true when a jump occurred.
+    pub(super) fn graph_jump_canvas(&mut self, tab: Tab, focus_code: bool) -> bool {
+        let target = {
+            let pane = self.drawer.graph(tab);
+            let Some(fid) = pane.canvas_focus else { return false };
+            pane.graph.as_ref().and_then(|g| g.nodes.get(fid)).and_then(|n| n.target.clone())
+        };
+        let Some(target) = target else { return false };
+        let path = self.root.join(&target.rel_path);
+        self.jump_to(&path, target.line as usize, target.col as usize);
+        if focus_code {
+            self.focus = Focus::Code;
+        }
+        true
+    }
+
+    pub(super) fn graph_recenter_active(&mut self, tab: Tab, full_screen: bool) {
+        let use_canvas = self.graph_is_canvas_active(tab, full_screen);
+        let nid = if use_canvas {
+            self.drawer.graph(tab).canvas_focus
+        } else {
+            self.drawer.graph(tab).selected().and_then(|r| r.focus_node)
+        };
+        if let Some(nid) = nid {
+            self.recenter_graph_node(tab, nid);
+        }
+    }
+
+    pub(super) fn graph_expand_active(&mut self, tab: Tab, full_screen: bool) {
+        let use_canvas = self.graph_is_canvas_active(tab, full_screen);
+        let nid = if use_canvas {
+            self.drawer.graph(tab).canvas_focus
+        } else {
+            self.drawer.graph(tab).selected().and_then(|r| r.expand_node)
+        };
+        if let Some(nid) = nid {
+            self.expand_graph_node(tab, nid);
+        }
+    }
+
+    pub fn graph_is_canvas_active(&self, tab: Tab, full_screen: bool) -> bool {
+        let pane = self.drawer.graph(tab);
+        pane.view_mode == GraphViewMode::Canvas
+            && (full_screen || pane.drawer_can_show_canvas(self.layout.drawer_height, self.layout.zoom))
+    }
+
+    pub(super) fn graph_cycle_dir(&mut self) {
+        if let Some(GraphRequest::CallGraph { name, rel_path, line, col, lang, symbol_id, dir, depth, .. }) =
+            self.drawer.call_graph.request.clone()
+        {
+            self.drawer.call_graph.expanded.clear();
+            self.start_graph(
+                Tab::CallGraph,
+                GraphRequest::CallGraph {
+                    name,
+                    rel_path,
+                    line,
+                    col,
+                    lang,
+                    symbol_id,
+                    dir: dir.next(),
+                    depth,
+                    expanded: HashSet::new(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn graph_cycle_uml_detail(&mut self) {
+        let pane = self.drawer.graph_mut(Tab::Uml);
+        if let Some(g) = &mut pane.graph
+            && let GraphKind::Uml { detail, file_scope } = g.kind
+        {
+            let next = detail.next();
+            g.kind = GraphKind::Uml { detail: next, file_scope };
+            if let Some(GraphRequest::UmlSymbol { detail: rd, .. } | GraphRequest::UmlFile { detail: rd, .. }) =
+                &mut pane.request
+            {
+                *rd = next;
+            }
+            pane.rebuild_rows();
+            if pane.canvas.is_some() {
+                pane.rebuild_canvas();
+            }
+        }
     }
 
     pub(super) fn open_selected_graph_row(&mut self, tab: Tab, focus_code: bool) {
@@ -238,6 +576,9 @@ impl App {
                 pane.expanded.remove(&nid);
             }
             pane.rebuild_rows();
+            if pane.canvas.is_some() {
+                pane.rebuild_canvas();
+            }
             self.dirty = true;
             return;
         }
@@ -309,27 +650,152 @@ impl App {
         self.start_graph(tab, req);
     }
 
+    pub(super) fn graph_canvas_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::GraphCanvas(state)) = &self.overlay else { return };
+        let state = *state;
+        let tab = state.tab;
+        if self.drawer.graph(tab).awaiting_yank_format {
+            self.handle_yank_format_key(tab, key);
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let in_canvas = self.drawer.graph(tab).view_mode == GraphViewMode::Canvas;
+        match (key.code, ctrl) {
+            (KeyCode::Esc | KeyCode::Char('q'), false) | (KeyCode::Char('c'), true) => {
+                self.overlay = None;
+                self.close_graph_canvas(state);
+                return;
+            }
+            (KeyCode::Char('v'), false) => self.toggle_graph_view_mode(tab, true),
+            (KeyCode::Enter, false) => {
+                if in_canvas {
+                    if self.graph_jump_canvas(tab, true) {
+                        self.overlay = None;
+                        self.layout.drawer = state.prior_drawer;
+                        self.focus = Focus::Code;
+                    }
+                } else {
+                    let prev_loc = self.current_location();
+                    self.open_selected_graph_row(tab, true);
+                    if self.current_location() != prev_loc {
+                        self.overlay = None;
+                        self.layout.drawer = state.prior_drawer;
+                        self.focus = Focus::Code;
+                    }
+                }
+            }
+            (KeyCode::Tab, false) if in_canvas => self.drawer.graph_mut(tab).cycle_canvas_focus(1),
+            (KeyCode::BackTab, _) if in_canvas => self.drawer.graph_mut(tab).cycle_canvas_focus(-1),
+            (KeyCode::Char('h') | KeyCode::Left, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(-CANVAS_PAN_X_STEP, 0);
+            }
+            (KeyCode::Char('l') | KeyCode::Right, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(CANVAS_PAN_X_STEP, 0);
+            }
+            (KeyCode::Char('j') | KeyCode::Down, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(0, CANVAS_PAN_Y_STEP);
+            }
+            (KeyCode::Char('k') | KeyCode::Up, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(0, -CANVAS_PAN_Y_STEP);
+            }
+            (KeyCode::Char('0') | KeyCode::Home, false) if in_canvas => {
+                let p = self.drawer.graph_mut(tab);
+                p.canvas_auto_center = false;
+                p.canvas_pan = (0, 0);
+            }
+            (KeyCode::Char('c'), false) if in_canvas => {
+                self.drawer.graph_mut(tab).canvas_auto_center = true;
+            }
+            (KeyCode::Char('j') | KeyCode::Down, false) => {
+                let n = self.drawer.graph(tab).rows.len();
+                let p = self.drawer.graph_mut(tab);
+                p.sel = (p.sel + 1).min(n.saturating_sub(1));
+            }
+            (KeyCode::Char('k') | KeyCode::Up, false) => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = p.sel.saturating_sub(1);
+            }
+            (KeyCode::Char('g'), false) if !in_canvas => self.drawer.graph_mut(tab).sel = 0,
+            (KeyCode::Char('G'), false) if !in_canvas => {
+                let n = self.drawer.graph(tab).rows.len();
+                self.drawer.graph_mut(tab).sel = n.saturating_sub(1);
+            }
+            (KeyCode::Char('d'), false) if tab == Tab::CallGraph => self.graph_cycle_dir(),
+            (KeyCode::Char('m'), false) if tab == Tab::Uml => self.graph_cycle_uml_detail(),
+            (KeyCode::Char('+' | '='), false) => self.adjust_graph_depth(tab, 1),
+            (KeyCode::Char('-'), false) => self.adjust_graph_depth(tab, -1),
+            (KeyCode::Char('f'), false) => self.graph_recenter_active(tab, true),
+            (KeyCode::Char('o'), false) => self.graph_expand_active(tab, true),
+            (KeyCode::Char('y'), false) => self.begin_graph_yank(tab),
+            (KeyCode::Char('x'), false) => {
+                self.prompt = Some(Prompt::with_text(PromptKind::Command, "export-graph mermaid ".into()));
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn handle_yank_format_key(&mut self, tab: Tab, key: KeyEvent) {
+        self.drawer.graph_mut(tab).awaiting_yank_format = false;
+        let fmt = match key.code {
+            KeyCode::Char('m') => Some(ExportFormat::Mermaid),
+            KeyCode::Char('p') => Some(ExportFormat::PlantUml),
+            KeyCode::Char('d') => Some(ExportFormat::Dot),
+            KeyCode::Char('u') => Some(ExportFormat::Unicode),
+            _ => None,
+        };
+        if let Some(fmt) = fmt {
+            self.yank_graph(tab, fmt);
+        } else {
+            self.toast(Level::Info, "graph yank cancelled".into());
+        }
+        self.dirty = true;
+    }
+
+    fn begin_graph_yank(&mut self, tab: Tab) {
+        if self.drawer.graph(tab).graph.is_none() {
+            self.toast(Level::Info, "no graph to copy yet".into());
+        } else {
+            self.drawer.graph_mut(tab).awaiting_yank_format = true;
+            self.toast(Level::Info, "yank format: m:Mermaid  p:PlantUML  d:DOT  u:Unicode  Esc:cancel".into());
+        }
+    }
+
     pub(super) fn graph_key(&mut self, tab: Tab, key: KeyEvent, page: usize) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.drawer.graph(tab).awaiting_yank_format {
-            self.drawer.graph_mut(tab).awaiting_yank_format = false;
-            let fmt = match key.code {
-                KeyCode::Char('m') => Some(ExportFormat::Mermaid),
-                KeyCode::Char('p') => Some(ExportFormat::PlantUml),
-                KeyCode::Char('d') => Some(ExportFormat::Dot),
-                KeyCode::Char('u') => Some(ExportFormat::Unicode),
-                _ => None,
-            };
-            if let Some(fmt) = fmt {
-                self.yank_graph(tab, fmt);
-            } else {
-                self.toast(Level::Info, "graph yank cancelled".into());
-            }
-            self.dirty = true;
+            self.handle_yank_format_key(tab, key);
             return true;
         }
+        let in_canvas = self.graph_is_canvas_active(tab, false);
         let n = self.drawer.graph(tab).rows.len();
         match (key.code, ctrl) {
+            (KeyCode::Char('v'), false) => self.toggle_graph_view_mode(tab, false),
+            (KeyCode::Tab, false) if in_canvas => self.drawer.graph_mut(tab).cycle_canvas_focus(1),
+            (KeyCode::BackTab, _) if in_canvas => self.drawer.graph_mut(tab).cycle_canvas_focus(-1),
+            (KeyCode::Char('h') | KeyCode::Left, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(-CANVAS_PAN_X_STEP, 0);
+            }
+            (KeyCode::Char('l') | KeyCode::Right, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(CANVAS_PAN_X_STEP, 0);
+            }
+            (KeyCode::Char('j') | KeyCode::Down, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(0, CANVAS_PAN_Y_STEP);
+            }
+            (KeyCode::Char('k') | KeyCode::Up, false) if in_canvas => {
+                self.drawer.graph_mut(tab).pan_by(0, -CANVAS_PAN_Y_STEP);
+            }
+            (KeyCode::Char('0') | KeyCode::Home, false) if in_canvas => {
+                let p = self.drawer.graph_mut(tab);
+                p.canvas_auto_center = false;
+                p.canvas_pan = (0, 0);
+            }
+            (KeyCode::Char('c'), false) if in_canvas => {
+                self.drawer.graph_mut(tab).canvas_auto_center = true;
+            }
+            (KeyCode::Enter, false) if in_canvas => {
+                self.graph_jump_canvas(tab, true);
+            }
             (KeyCode::Char('j') | KeyCode::Down, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
@@ -349,65 +815,15 @@ impl App {
             (KeyCode::Char('g'), false) => self.drawer.graph_mut(tab).sel = 0,
             (KeyCode::Char('G'), false) => self.drawer.graph_mut(tab).sel = n.saturating_sub(1),
             (KeyCode::Enter, false) => self.open_selected_graph_row(tab, true),
-            (KeyCode::Char('d'), false) if tab == Tab::CallGraph => {
-                if let Some(GraphRequest::CallGraph {
-                    name, rel_path, line, col, lang, symbol_id, dir, depth, ..
-                }) = self.drawer.call_graph.request.clone()
-                {
-                    self.drawer.call_graph.expanded.clear();
-                    self.start_graph(
-                        Tab::CallGraph,
-                        GraphRequest::CallGraph {
-                            name,
-                            rel_path,
-                            line,
-                            col,
-                            lang,
-                            symbol_id,
-                            dir: dir.next(),
-                            depth,
-                            expanded: HashSet::new(),
-                        },
-                    );
-                }
-            }
-            (KeyCode::Char('m'), false) if tab == Tab::Uml => {
-                let pane = self.drawer.graph_mut(Tab::Uml);
-                if let Some(g) = &mut pane.graph
-                    && let GraphKind::Uml { detail, file_scope } = g.kind
-                {
-                    let next = detail.next();
-                    g.kind = GraphKind::Uml { detail: next, file_scope };
-                    if let Some(GraphRequest::UmlSymbol { detail: rd, .. } | GraphRequest::UmlFile { detail: rd, .. }) =
-                        &mut pane.request
-                    {
-                        *rd = next;
-                    }
-                    pane.rebuild_rows();
-                }
-            }
+            (KeyCode::Char('d'), false) if tab == Tab::CallGraph => self.graph_cycle_dir(),
+            (KeyCode::Char('m'), false) if tab == Tab::Uml => self.graph_cycle_uml_detail(),
             (KeyCode::Char('+' | '='), false) => self.adjust_graph_depth(tab, 1),
             (KeyCode::Char('-'), false) => self.adjust_graph_depth(tab, -1),
-            (KeyCode::Char('f'), false) => {
-                if let Some(nid) = self.drawer.graph(tab).selected().and_then(|r| r.focus_node) {
-                    self.recenter_graph_node(tab, nid);
-                }
-            }
-            (KeyCode::Char('o'), false) => {
-                if let Some(nid) = self.drawer.graph(tab).selected().and_then(|r| r.expand_node) {
-                    self.expand_graph_node(tab, nid);
-                }
-            }
-            (KeyCode::Char('y'), false) => {
-                if self.drawer.graph(tab).graph.is_none() {
-                    self.toast(Level::Info, "no graph to copy yet".into());
-                } else {
-                    self.drawer.graph_mut(tab).awaiting_yank_format = true;
-                    self.toast(Level::Info, "yank format: m:Mermaid  p:PlantUML  d:DOT  u:Unicode  Esc:cancel".into());
-                }
-            }
+            (KeyCode::Char('f'), false) => self.graph_recenter_active(tab, false),
+            (KeyCode::Char('o'), false) => self.graph_expand_active(tab, false),
+            (KeyCode::Char('y'), false) => self.begin_graph_yank(tab),
             (KeyCode::Char('x'), false) => {
-                self.prompt = Some(Prompt { kind: PromptKind::Command, text: "export-graph mermaid ".into() });
+                self.prompt = Some(Prompt::with_text(PromptKind::Command, "export-graph mermaid ".into()));
             }
             (KeyCode::Char('['), false) => self.switch_drawer_tab(-1),
             (KeyCode::Char(']'), false) => self.switch_drawer_tab(1),
@@ -440,7 +856,7 @@ impl App {
         self.start_graph(tab, req);
     }
 
-    fn yank_graph(&mut self, tab: Tab, fmt: ExportFormat) {
+    pub(super) fn yank_graph(&mut self, tab: Tab, fmt: ExportFormat) {
         let Some(g) = self.drawer.graph(tab).graph.as_ref() else {
             return self.toast(Level::Info, "no graph to copy".into());
         };

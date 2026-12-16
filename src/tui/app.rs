@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyEventKind};
 
 use self::index::{BACKGROUND_THREADS, IndexRestart};
-use crate::config::Config;
+use crate::ai::context::{BuiltContext, ContextError};
+use crate::ai::{ModelInfo, StreamEvent};
+use crate::config::{ApiKeySource, Config};
 use crate::editor::{self, EditorCommand};
 use crate::index::arena::Arena;
 use crate::index::search::SearchResult;
@@ -27,7 +29,7 @@ use crate::session::Session;
 use crate::syntax::highlight;
 use crate::text;
 use crate::tui::keys::KeyState;
-use crate::tui::theme::{ColorMode, Theme};
+use crate::tui::theme::{ColorMode, Theme, list_themes};
 use crate::tui::view::Cursor;
 use crate::workspace::{Target, rel_path};
 
@@ -36,8 +38,10 @@ const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(150);
 pub const WHICH_KEY_DELAY: Duration = Duration::from_millis(150);
 
 mod actions;
+pub mod ai;
 mod blame;
 mod commands;
+pub mod context_menu;
 mod drawer;
 mod graph;
 mod index;
@@ -46,15 +50,19 @@ mod mouse;
 mod navigation;
 mod picker;
 mod search;
+pub mod settings;
 mod syntax_cache;
 mod tree;
+pub use self::ai::{AiState, ConfirmAiState, ModelPickerState};
 pub use self::blame::{BlameState, CommitView};
+pub use self::context_menu::{ContextMenuState, MenuCommand, MenuEntry};
 pub use self::drawer::{Drawer, RefFilter, ResultList, Tab};
-pub use self::graph::{GraphPaneState, PendingExport};
+pub use self::graph::{DRAWER_CANVAS_MIN_HEIGHT, GraphCanvasState, GraphPaneState, GraphViewMode, PendingExport};
 pub use self::mouse::{HitTarget, Region};
 pub use self::navigation::{Alternates, Hover, PreviewState, PreviewTarget};
 pub use self::picker::{PickItem, Picker, PickerKind, PickerPreview, PreviewFile, preview_window};
 pub use self::search::SearchState;
+pub use self::settings::SettingsState;
 pub use self::syntax_cache::SyntaxInfo;
 pub use self::tree::{FileTree, TreeRow};
 
@@ -167,6 +175,26 @@ pub enum AppEvent {
         path: PathBuf,
         result: Result<Arc<SourceBuffer>, String>,
     },
+    /// Off-UI AI context assembly and secret redaction finished.
+    AiContextBuilt {
+        req: u64,
+        result: Result<BuiltContext, ContextError>,
+    },
+    /// Off-UI Gemini `/v1beta/models` fetch finished.
+    AiModelsLoaded {
+        req: u64,
+        result: Result<Vec<ModelInfo>, String>,
+    },
+    /// Off-UI API key resolution (`GEMINI_API_KEY` / `api_key_cmd` / `config.toml`) finished.
+    AiKeyResolved {
+        req: u64,
+        result: Result<Option<(secrecy::SecretString, ApiKeySource)>, String>,
+    },
+    /// Incremental Gemini SSE event or terminal stream error.
+    AiStream {
+        req: u64,
+        event: Result<StreamEvent, String>,
+    },
 }
 
 enum ArenaDelta {
@@ -179,6 +207,7 @@ pub enum Focus {
     Code,
     Sidebar,
     Drawer,
+    Ai,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +249,11 @@ pub struct LayoutState {
     pub drawer: bool,
     pub drawer_height: u16,
     pub preview: bool,
+    pub ai: bool,
+    pub ai_width: u16,
+    /// Tracks whether opening `AiPanel` on a medium terminal (`86..129` cols) collapsed the
+    /// sidebar, so closing `AiPanel` restores it without clobbering a manual `Space e`.
+    pub sidebar_before_ai: Option<bool>,
     pub zoom: bool,
 }
 
@@ -229,6 +263,11 @@ pub enum Overlay {
     Help { scroll: usize },
     ConfirmExport(PendingExport),
     LspStatus { lines: Vec<String>, scroll: usize },
+    ModelPicker(ModelPickerState),
+    ConfirmAiSend(ConfirmAiState),
+    Settings(Box<SettingsState>),
+    GraphCanvas(GraphCanvasState),
+    ContextMenu(ContextMenuState),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +281,19 @@ pub enum PromptKind {
 pub struct Prompt {
     pub kind: PromptKind,
     pub text: String,
+    /// Byte offset of the editing cursor within `text` (always a UTF-8 char boundary).
+    pub cursor: usize,
+}
+
+impl Prompt {
+    pub fn new(kind: PromptKind) -> Prompt {
+        Prompt { kind, text: String::new(), cursor: 0 }
+    }
+
+    pub fn with_text(kind: PromptKind, text: String) -> Prompt {
+        let cursor = text.len();
+        Prompt { kind, text, cursor }
+    }
 }
 
 pub struct EditorRequest {
@@ -342,6 +394,7 @@ pub struct App {
     pub blame: BlameState,
     pub preview: PreviewState,
     pub lsp: LspManager,
+    pub ai: AiState,
     lsp_nav: Option<lsp::PendingLspNav>,
     lsp_refs_req: Option<u64>,
     lsp_hover: Option<lsp::PendingLspHover>,
@@ -361,6 +414,13 @@ pub struct App {
     search_cancel: Option<Arc<AtomicBool>>,
     macro_rules: Arc<Vec<MacroRule>>,
     editor_line: String,
+    cli_editor: Option<String>,
+    /// Active config file path (`--config PATH` or `$XDG_CONFIG_HOME/srcscope/config.toml`).
+    pub config_path: Option<PathBuf>,
+    /// Most recently observed terminal width (updated on resize and draw).
+    pub last_width: u16,
+    /// Most recently observed terminal height (updated on resize and draw).
+    pub last_height: u16,
     /// `None` without a state directory (no `$HOME`): sessions are not kept.
     session_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -386,9 +446,13 @@ pub struct App {
 pub struct AppOptions {
     pub target: Target,
     pub cfg: Config,
+    /// Active config file path (`--config PATH` or `$XDG_CONFIG_HOME/srcscope/config.toml`).
+    pub config_path: Option<PathBuf>,
     pub config_error: Option<String>,
     pub editor: Option<String>,
     pub theme: Option<String>,
+    /// CLI `--ai-model`: session-only model override (never written to `config.toml`).
+    pub ai_model: Option<String>,
     pub reindex: bool,
     pub width: u16,
     /// Overrides the cache and state directories (tests).
@@ -404,7 +468,8 @@ impl App {
         let cfg = opts.cfg;
         let color_mode = ColorMode::detect(&cfg.ui.color_mode);
         let theme_name = opts.theme.clone().unwrap_or_else(|| cfg.ui.theme.clone());
-        let (theme, theme_note) = Theme::named(&theme_name, color_mode);
+        let t_dir = resolve_themes_dir(opts.config_path.as_deref(), opts.data_dir.is_some());
+        let (theme, theme_note) = Theme::resolve(&theme_name, color_mode, t_dir.as_deref(), &cfg.ui.theme_overrides);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(cfg.performance.interactive_threads())
             .thread_name(|i| format!("srcscope-ui-{i}"))
@@ -426,6 +491,7 @@ impl App {
             None => Session::path_for(&root),
         };
         let editor_line = editor::editor_line(opts.editor.as_deref(), cfg.editor.command.as_deref());
+        let (ai, ai_note) = AiState::new(opts.data_dir.as_deref(), &cfg.ai, opts.ai_model);
         let macro_rules = Arc::new(cfg.index.macro_rules());
         let lsp_tx = tx.clone();
         let lsp = LspManager::new(
@@ -468,6 +534,9 @@ impl App {
                 drawer: false,
                 drawer_height: 12,
                 preview: false,
+                ai: false,
+                ai_width: 48,
+                sidebar_before_ai: None,
                 zoom: false,
             },
             focus: Focus::Code,
@@ -477,6 +546,7 @@ impl App {
             blame: BlameState::default(),
             preview: PreviewState::default(),
             lsp,
+            ai,
             lsp_nav: None,
             lsp_refs_req: None,
             lsp_hover: None,
@@ -496,6 +566,10 @@ impl App {
             search_cancel: None,
             macro_rules,
             editor_line,
+            cli_editor: opts.editor,
+            config_path: opts.config_path,
+            last_width: opts.width,
+            last_height: 24,
             session_path,
             data_dir: opts.data_dir.clone(),
             editor_request: None,
@@ -513,7 +587,7 @@ impl App {
             quit: false,
             cfg,
         };
-        if let Some(note) = opts.config_error.or(theme_note) {
+        if let Some(note) = opts.config_error.or(theme_note).or(ai_note) {
             app.toast(Level::Warn, note);
         }
         app.rebuild_tree();
@@ -548,6 +622,22 @@ impl App {
         self.cfg.ui.tab_width.clamp(1, 64)
     }
 
+    /// Directory searched for custom `<name>.toml` themes (hermetic under `data_dir` tests
+    /// unless `--config PATH` was explicitly provided).
+    pub fn themes_dir(&self) -> Option<PathBuf> {
+        resolve_themes_dir(self.config_path.as_deref(), self.data_dir.is_some())
+    }
+
+    /// Lists all 8 built-in themes plus valid custom themes in [`Self::themes_dir`].
+    pub fn available_themes(&self) -> Vec<String> {
+        list_themes(self.themes_dir().as_deref())
+    }
+
+    /// Resolves a theme using the active color mode, custom themes dir, and `[ui.theme_overrides]`.
+    pub fn resolve_theme(&self, name: &str) -> (Theme, Option<String>) {
+        Theme::resolve(name, self.color_mode, self.themes_dir().as_deref(), &self.cfg.ui.theme_overrides)
+    }
+
     pub fn current_location(&self) -> Option<Location> {
         let buf = self.code.buf.as_ref()?;
         Some(Location { path: buf.path.clone(), line: self.code.cur.line, col: self.code.cur.col, top: self.code.top })
@@ -558,7 +648,11 @@ impl App {
     pub fn handle_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => self.handle_key(k),
-            AppEvent::Input(Event::Resize(..)) => self.dirty = true,
+            AppEvent::Input(Event::Resize(w, h)) => {
+                self.last_width = w;
+                self.last_height = h;
+                self.dirty = true;
+            }
             AppEvent::Input(Event::FocusGained) => self.reload_active(false),
             AppEvent::Input(Event::Paste(s)) => self.handle_paste(&s),
             AppEvent::Input(Event::Mouse(m)) => self.handle_mouse(m),
@@ -646,6 +740,10 @@ impl App {
                 self.handle_local_impls_loaded(req, name, cands, fallback_msg)
             }
             AppEvent::DefPreviewBufferLoaded { path, result } => self.handle_def_preview_buffer(path, result),
+            AppEvent::AiContextBuilt { req, result } => self.handle_ai_context_built(req, result),
+            AppEvent::AiModelsLoaded { req, result } => self.handle_ai_models_loaded(req, result),
+            AppEvent::AiKeyResolved { req, result } => self.handle_ai_key_resolved(req, result),
+            AppEvent::AiStream { req, event } => self.handle_ai_stream(req, event),
         }
         self.sync_picker_preview();
         self.sync_blame_viewport();
@@ -678,6 +776,7 @@ impl App {
             || self.lsp.any_starting_or_indexing()
             || self.lsp_nav.is_some()
             || self.lsp_hover.is_some()
+            || self.ai.is_busy()
         {
             // Keep the status-bar and drawer spinners moving.
             self.dirty = true;
@@ -701,11 +800,33 @@ impl App {
 
     fn handle_paste(&mut self, s: &str) {
         const MAX_PASTE_BYTES: usize = 512;
+        if let Some(Overlay::Settings(st)) = &mut self.overlay {
+            st.paste(s);
+            self.dirty = true;
+            return;
+        }
+        if let Some(Overlay::ModelPicker(mp)) = &mut self.overlay {
+            let first = s.lines().next().unwrap_or("").trim();
+            mp.filter.insert_str(first, 256);
+            mp.sel = 0;
+            mp.scroll = 0;
+            self.dirty = true;
+            return;
+        }
+        if self.layout.ai && self.focus == Focus::Ai && self.ai.input_focused {
+            let joined = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+            self.ai.input.insert_str(&joined, 2048);
+            self.dirty = true;
+            return;
+        }
         let first = s.lines().next().unwrap_or("");
         if let Some(p) = &mut self.prompt {
             let avail = MAX_PASTE_BYTES.saturating_sub(p.text.len());
             if avail > 0 {
-                p.text.push_str(crate::util::truncate_on_char_boundary(first, avail));
+                let slice = crate::util::truncate_on_char_boundary(first, avail);
+                let cur = text::clamp_to_boundary(&p.text, p.cursor);
+                p.text.insert_str(cur, slice);
+                p.cursor = cur + slice.len();
             }
             if p.kind == PromptKind::Filter {
                 let text = p.text.clone();
@@ -720,6 +841,13 @@ impl App {
         }
         self.dirty = true;
     }
+}
+
+fn resolve_themes_dir(config_path: Option<&Path>, isolated_data_dir: bool) -> Option<PathBuf> {
+    if config_path.is_none() && isolated_data_dir {
+        return None;
+    }
+    crate::config::themes_dir(config_path)
 }
 
 #[cfg(test)]

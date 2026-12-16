@@ -42,6 +42,10 @@ struct Cli {
     #[arg(long, conflicts_with = "no_lsp")]
     trust_lsp: bool,
 
+    /// Gemini model ID for this session (overrides $SRCSCOPE_AI_MODEL and config.toml).
+    #[arg(long, value_name = "MODEL")]
+    ai_model: Option<String>,
+
     /// Write a diagnostic log to PATH (level from $SRCSCOPE_LOG, default info).
     #[arg(long, value_name = "PATH")]
     log_file: Option<PathBuf>,
@@ -92,6 +96,9 @@ struct EvalArgs {
 }
 
 fn main() -> ExitCode {
+    // `ring` is chosen intentionally over `aws-lc-rs` to avoid CMake/Go/NASM build deps.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     if let Some(Command::Eval(args)) = cli.command {
         return run_eval_cli(args);
@@ -136,9 +143,11 @@ fn main() -> ExitCode {
     let opts = AppOptions {
         target,
         cfg,
+        config_path: config::active_config_path(cli.config.as_deref()),
         config_error,
         editor: cli.editor,
         theme: cli.theme,
+        ai_model: cli.ai_model,
         reindex: cli.reindex,
         width,
         data_dir: None,

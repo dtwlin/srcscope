@@ -16,12 +16,13 @@ use crate::model::{LanguageId, SymbolKind};
 use crate::nav::buffer::SourceBuffer;
 use crate::syntax::highlight::{self, HlSpan};
 use crate::text;
+use crate::tui::app::ai::AI_SIDE_MIN_TOTAL_WIDTH;
 use crate::tui::app::{
     App, Focus, HitTarget, HlCache, Level, Overlay, PickerKind, PreviewFile, PromptKind, Region, SideTab, SyntaxInfo,
     Tab, WHICH_KEY_DELAY, preview_window,
 };
 use crate::tui::keys::{BINDINGS, Category};
-use crate::tui::theme::Theme;
+use crate::tui::theme::{THEME_PICKER_WIDTH, Theme};
 
 /// Screen regions for one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,12 +32,14 @@ pub struct Panes {
     pub preview: Option<Rect>,
     pub drawer: Option<Rect>,
     pub drawer_preview: Option<Rect>,
+    pub ai: Option<Rect>,
     pub status: Rect,
 }
 
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 12;
 const MIN_CODE_WIDTH: u16 = 50;
+const MIN_AI_WIDTH: u16 = 36;
 const MIN_CODE_HEIGHT: u16 = 12;
 
 /// Computes pane rectangles, protecting a minimum code viewport.
@@ -47,19 +50,45 @@ pub fn compute_layout(area: Rect, app: &App) -> Panes {
         match app.focus {
             Focus::Sidebar if app.layout.sidebar => p.sidebar = Some(main),
             Focus::Drawer if app.layout.drawer => p.drawer = Some(main),
+            Focus::Ai if app.layout.ai => p.ai = Some(main),
             _ => p.code = main,
         }
-        if p.sidebar.is_some() || p.drawer.is_some() {
+        if p.sidebar.is_some() || p.drawer.is_some() || p.ai.is_some() {
             p.code = Rect::default();
         }
         return p;
     }
-    let mut right = main;
-    let side_w = app.layout.sidebar_width.min(main.width * 2 / 5);
-    if app.layout.sidebar && main.width >= side_w + MIN_CODE_WIDTH {
-        let [s, r] = Layout::horizontal([Constraint::Length(side_w), Constraint::Min(1)]).areas(main);
+    let mut work = main;
+    // On `>= 86` cols, `AiPanel` sits on the right; below 86 cols it docks in the bottom slot.
+    let ai_bottom = app.layout.ai && main.width < AI_SIDE_MIN_TOTAL_WIDTH;
+    if app.layout.ai && !ai_bottom {
+        let max_ai = (main.width * 45 / 100).max(MIN_AI_WIDTH).min(main.width.saturating_sub(MIN_CODE_WIDTH));
+        let ai_w = app.layout.ai_width.clamp(MIN_AI_WIDTH, max_ai.max(MIN_AI_WIDTH));
+        if main.width >= ai_w + MIN_CODE_WIDTH {
+            let [l, a] = Layout::horizontal([Constraint::Min(1), Constraint::Length(ai_w)]).areas(main);
+            p.ai = Some(a);
+            work = l;
+        }
+    }
+    let mut right = work;
+    let side_w = app.layout.sidebar_width.min(work.width * 2 / 5);
+    if app.layout.sidebar && work.width >= side_w + MIN_CODE_WIDTH {
+        let [s, r] = Layout::horizontal([Constraint::Length(side_w), Constraint::Min(1)]).areas(work);
         p.sidebar = Some(s);
         right = r;
+    }
+    if ai_bottom {
+        let desired = ((right.height as usize * 45) / 100).max(4) as u16;
+        let max_h = right.height.saturating_sub(4);
+        let h = desired.min(max_h);
+        if h >= 4 {
+            let [c, a] = Layout::vertical([Constraint::Min(4), Constraint::Length(h)]).areas(right);
+            p.code = c;
+            p.ai = Some(a);
+        } else {
+            p.code = right;
+        }
+        return p;
     }
     let code_min = MIN_CODE_HEIGHT.max(right.height / 2);
     let spare = right.height.saturating_sub(code_min);
@@ -97,6 +126,8 @@ pub fn compute_layout(area: Rect, app: &App) -> Panes {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    app.last_width = area.width;
+    app.last_height = area.height;
     // Clickable regions, in drawing order: later entries (overlays) are on top.
     let mut hits: Vec<Region> = Vec::new();
     f.render_widget(Block::default().style(app.theme.base), area);
@@ -131,6 +162,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             hits.push(Region::new(r, HitTarget::DefinitionPreview));
         }
     }
+    if let Some(r) = panes.ai {
+        super::render_ai::draw_ai_panel(f, app, r, &mut hits);
+    }
     draw_status(f, app, panes.status);
     draw_which_key(f, app, panes.status);
     match &app.overlay {
@@ -139,6 +173,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Overlay::Help { .. }) => draw_help(f, app, area, &mut hits),
         Some(Overlay::LspStatus { .. }) => draw_lsp_status(f, app, area, &mut hits),
         Some(Overlay::ConfirmExport(_)) => draw_confirm_export(f, app, area, &mut hits),
+        Some(Overlay::ModelPicker(_)) => super::render_ai::draw_model_picker(f, app, area, &mut hits),
+        Some(Overlay::ConfirmAiSend(_)) => super::render_ai::draw_confirm_ai_send(f, app, area, &mut hits),
+        Some(Overlay::Settings(_)) => super::render_ai::draw_settings_modal(f, app, area, &mut hits),
+        Some(Overlay::GraphCanvas(st)) => {
+            let tab = st.tab;
+            super::render_graph::draw_graph_canvas_overlay(f, app, area, tab, &mut hits);
+        }
+        Some(Overlay::ContextMenu(_)) => {
+            if let Some(Overlay::ContextMenu(mut menu)) = app.overlay.take() {
+                if let Some(c) = menu.prior_canvas {
+                    super::render_graph::draw_graph_canvas_overlay(f, app, area, c.tab, &mut hits);
+                }
+                super::render_graph::draw_context_menu(f, &app.theme, &mut menu, area, &mut hits);
+                app.overlay = Some(Overlay::ContextMenu(menu));
+            }
+        }
         None => {}
     }
     app.hits = hits;
@@ -146,7 +196,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 // ----- shared helpers -----------------------------------------------------------------
 
-fn pane_block<'a>(theme: &Theme, title: Vec<Span<'a>>, right: Option<Line<'a>>, focused: bool) -> Block<'a> {
+pub(super) fn pane_block<'a>(theme: &Theme, title: Vec<Span<'a>>, right: Option<Line<'a>>, focused: bool) -> Block<'a> {
     let (border, ty) =
         if focused { (theme.border_focus, BorderType::Thick) } else { (theme.border, BorderType::Plain) };
     let mut b = Block::default()
@@ -161,7 +211,7 @@ fn pane_block<'a>(theme: &Theme, title: Vec<Span<'a>>, right: Option<Line<'a>>, 
     b
 }
 
-fn title_style(theme: &Theme, focused: bool) -> Style {
+pub(super) fn title_style(theme: &Theme, focused: bool) -> Style {
     if focused { theme.title_focus } else { theme.title }
 }
 
@@ -179,13 +229,13 @@ fn push_tab_regions(hits: &mut Vec<Region>, area: Rect, labels: &[(String, HitTa
     }
 }
 
-fn spinner() -> char {
+pub(super) fn spinner() -> char {
     const FRAMES: [char; 4] = ['-', '\\', '|', '/'];
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     FRAMES[(ms / 120 % 4) as usize]
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(super) fn clip(s: &str, max: usize) -> String {
     let fits = text::line_width(s, 4) <= max;
     let limit = if fits { max } else { max.saturating_sub(1) };
     let mut out = String::new();
@@ -731,7 +781,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
+fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     let t = &app.theme;
     let focused = app.focus == Focus::Drawer && app.overlay.is_none() && app.prompt.is_none();
     let active = app.drawer.active();
@@ -804,8 +854,18 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
             Tab::Uml if app.drawer.uml.awaiting_yank_format => {
                 " yank: m:Mermaid p:PlantUML d:DOT u:Unicode Esc:cancel ".into()
             }
-            Tab::CallGraph => " Enter:jump d:dir +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into(),
-            Tab::Uml => " Enter:jump m:detail +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into(),
+            Tab::CallGraph if app.graph_is_canvas_active(Tab::CallGraph, false) => {
+                " Tab:node hjkl/drag:pan Enter:jump v:tree d:dir +/-:depth f:center o:expand [ ]:tab ".into()
+            }
+            Tab::Uml if app.graph_is_canvas_active(Tab::Uml, false) => {
+                " Tab:node hjkl/drag:pan Enter:jump v:tree m:detail +/-:depth f:center o:expand [ ]:tab ".into()
+            }
+            Tab::CallGraph => {
+                " Enter:jump v:canvas d:dir +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into()
+            }
+            Tab::Uml => {
+                " Enter:jump v:canvas m:detail +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into()
+            }
             Tab::Commit => " j/k:scroll Ctrl-d/u:page [ ]:tab q:close ".into(),
         };
         Line::from(Span::styled(text, t.dim))
@@ -816,7 +876,7 @@ fn draw_drawer(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     match active {
-        Tab::CallGraph | Tab::Uml => draw_drawer_graph(f, app, active, inner, hits),
+        Tab::CallGraph | Tab::Uml => draw_drawer_graph(f, app, active, inner, area.height, hits),
         Tab::Commit => draw_drawer_commit(f, app, inner, hits),
         Tab::References | Tab::Grep => draw_drawer_list(f, app, active, inner, hits),
     }
@@ -895,7 +955,16 @@ fn draw_drawer_list(f: &mut Frame, app: &App, active: Tab, inner: Rect, hits: &m
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_drawer_graph(f: &mut Frame, app: &App, tab: Tab, inner: Rect, hits: &mut Vec<Region>) {
+fn draw_drawer_graph(f: &mut Frame, app: &mut App, tab: Tab, inner: Rect, drawer_height: u16, hits: &mut Vec<Region>) {
+    app.drawer.graph_mut(tab).last_drawer_height = drawer_height;
+    if app.graph_is_canvas_active(tab, false) {
+        super::render_graph::draw_graph_canvas_inner(f, app, tab, inner, false, hits);
+    } else {
+        draw_drawer_graph_tree(f, app, tab, inner, hits);
+    }
+}
+
+pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: Rect, hits: &mut Vec<Region>) {
     let t = &app.theme;
     let pane = app.drawer.graph(tab);
     let width = inner.width as usize;
@@ -1071,7 +1140,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             PromptKind::Filter => "filter (!x excludes)> ",
         };
         let shown = format!("{prefix}{}", text::sanitize_inline(&p.text));
-        let x = text::line_width(&shown, 4).min(width.saturating_sub(1));
+        let cur = text::clamp_to_boundary(&p.text, p.cursor);
+        let before = text::sanitize_inline(&p.text[..cur]);
+        let x = (text::line_width(prefix, 4) + text::line_width(&before, 4)).min(width.saturating_sub(1));
         f.render_widget(Paragraph::new(clip(&shown, width)).style(t.status), area);
         f.set_cursor_position((area.x + x as u16, area.y));
         return;
@@ -1182,7 +1253,7 @@ fn draw_which_key(f: &mut Frame, app: &App, status: Rect) {
 
 // ----- overlays -------------------------------------------------------------------------
 
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
+pub(super) fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
     Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 2, width: w, height: h }
@@ -1191,10 +1262,19 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let Some(Overlay::Picker(p)) = &app.overlay else { return };
     let t = &app.theme;
-    let box_area = centered(area, 140.min(area.width * 9 / 10), 34.min(area.height * 8 / 10));
+    let is_themes = p.kind == PickerKind::Themes;
+    let box_area = if is_themes {
+        let w = THEME_PICKER_WIDTH.min(area.width.saturating_sub(2)).max(20.min(area.width));
+        let h = (p.all.len() as u16 + 4).min(area.height.saturating_sub(3)).max(6.min(area.height));
+        let x = area.x + area.width.saturating_sub(w + 1);
+        let y = area.y + if area.height > h + 2 { 1 } else { 0 };
+        Rect::new(x, y, w, h).intersection(area)
+    } else {
+        centered(area, 140.min(area.width * 9 / 10), 34.min(area.height * 8 / 10))
+    };
     f.render_widget(Clear, box_area);
     hits.push(Region::new(box_area, HitTarget::PickerFrame));
-    let show_preview = box_area.width >= 90 && p.kind != PickerKind::Themes;
+    let show_preview = box_area.width >= 90 && !is_themes;
     let (list_area, prev_area) = if show_preview {
         let [l, r] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(box_area);
         (l, Some(r))
@@ -1202,13 +1282,18 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
         (box_area, None)
     };
     let busy = if p.busy { format!(" {}", spinner()) } else { String::new() };
+    let bottom_hint = if is_themes {
+        " Enter:keep Esc:revert "
+    } else {
+        " Enter:open Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview "
+    };
     let block = pane_block(
         t,
         vec![Span::styled(format!(" {}{busy} ", text::sanitize_inline(&p.title)), t.title_focus)],
         None,
         true,
     )
-    .title_bottom(Line::from(Span::styled(" Enter:open Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview ", t.dim)));
+    .title_bottom(Line::from(Span::styled(bottom_hint, t.dim)));
     let inner = block.inner(list_area);
     f.render_widget(block, list_area);
     let [input, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
@@ -1441,15 +1526,18 @@ const HELP_WIDTH: u16 = 100;
 
 /// The help overlay's "In panes" section. Each line fits inside the overlay
 /// (`HELP_WIDTH` minus the borders).
-const PANE_HELP: [&str; 8] = [
+const PANE_HELP: [&str; 11] = [
     "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
     "  Drawer: j/k move · Enter open · / filter (!x) · w All/W/R · [ ] tab · ]q [q step · q close",
-    "  Graphs: d callers/callees · m UML detail · +/- depth · f center · o expand · y yank · x export",
+    "  Graphs: d dir · m UML detail · +/- depth · f center · o expand · v canvas · y yank · x export",
+    "  2D Canvas (Space G): Tab/S-Tab node · hjkl/drag pan · Enter jump · 0 reset · Esc/q close",
+    "  AI panel: j/k/G/g scroll · r regen · c clear · y copy · m model · S settings · i ask · q close",
     "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
-    "  Mouse: wheel scrolls · click focuses, places the cursor, or opens · Ctrl/Alt+click = gd",
-    "         drag selects (y copies) · Shift+drag uses the terminal's own selection · :mouse toggles",
+    "  Mouse: wheel scrolls · click focuses/opens · right-click menu · Ctrl/Alt+click = gd",
+    "         drag selects code (y copies) or pans canvas · Shift+drag terminal select · :mouse",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
-    "            :trust  :untrust  :lsp  :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]",
+    "            :trust  :untrust  :lsp  :ai-config  :settings  :model [id]  :ai-clear",
+    "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]",
 ];
 
 #[cfg(test)]

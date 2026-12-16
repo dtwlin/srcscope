@@ -2,7 +2,10 @@
 
 pub mod app;
 pub mod keys;
+pub mod markdown;
 pub mod render;
+mod render_ai;
+mod render_graph;
 pub mod terminal;
 pub mod theme;
 pub mod view;

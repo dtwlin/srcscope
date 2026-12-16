@@ -185,6 +185,7 @@ impl App {
         if let Some(r) = self.restart.take() {
             r.abort.store(true, Ordering::Relaxed);
         }
+        self.ai_cancel();
         if let Some(mut svc) = self.index.take() {
             svc.shutdown();
         }

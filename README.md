@@ -8,11 +8,12 @@ want to change something, it hands the file to your own editor at the exact line
 srcscope never modifies your source files and never executes anything from an untrusted
 repository.
 
-> Status: early development (milestone 3 of 5). Local navigation works immediately with
+> Status: v0.1 feature-complete (milestone 5 of 5). Local navigation works immediately with
 > zero setup and labels name-based results `Heuristic`; optional Workspace-Trust-gated
 > language servers (`:trust` / `--trust-lsp`) upgrade navigation, references, hover, and
-> call graphs to `Exact (LSP: <server>)`. AI explanations and the 2D graph canvas are
-> planned for milestones 4–5.
+> call graphs to `Exact (LSP: <server>)`. Optional Gemini AI explanations (`ge`,
+> `Space a`, `Space A`, `Space q`), model picker (`Space m`), and unified settings modal
+> (`:settings`) are opt-in and gated by per-repository informed consent.
 
 ## Features in this build
 
@@ -37,20 +38,36 @@ repository.
   results at 0 ms. Use `:lsp` to inspect/control servers and `srcscope eval` to measure
   local-vs-LSP accuracy.
 - **Structure views & Git Blame**: interactive call graphs (`gc`) and UML class/type
-  diagrams (`gu` / `Space g`) rendered as compact Unicode trees with cycle markers,
-  expandable heuristic candidates, clipboard yank (`y`), and injection-safe
-  `:export-graph[!] <fmt> [path]` (Mermaid, PlantUML, DOT, Unicode); read-only inline
-  `git blame` gutter (`gb`) and commit diff viewer (`gB`).
+  diagrams (`gu` / `Space g`) rendered as compact Unicode trees or as a pannable **2D
+  box-and-arrow canvas** (`Space G` full-screen, or `v` in a drawer at least 18 rows
+  tall, with Sugiyama layered layout, `Tab`/`Shift-Tab` node focus, mouse drag pan,
+  and `[x/W, y/H]` indicator), cycle markers, expandable heuristic candidates, clipboard
+  yank (`y`), and injection-safe `:export-graph[!] <fmt> [path]` (Mermaid, PlantUML, DOT,
+  Unicode); read-only inline `git blame` gutter (`gb`) and commit diff viewer (`gB`).
+- **Optional AI explanations (Gemini API)**: explain a symbol or visual selection (`ge` /
+  `Space a`), explain the current file (`Space A`), or ask anchored follow-up questions
+  (`Space q`) inside a Markdown-rendered streaming side panel (which auto-docks at the
+  bottom on terminals narrower than 86 columns). Context is assembled off the UI thread
+  from the index (and ready trusted LSP, when enabled), redacted locally, and previewed in
+  a confirmation modal before the first send per repository. Pick a model via `Space m` or
+  `:model [id]` (paginated from `/v1beta/models` with manual model ID fallback;
+  precedence `--ai-model` > `SRCSCOPE_AI_MODEL` > `[ai].model`). Open the unified
+  Settings modal with `:settings`, `:options`, or `:ai-config` (or `S` in the AI panel).
 - **Reading aids**: sticky scope headers, a definition preview that follows the cursor
   (`Space p`), hover with doc comments (`K`), an outline, a file tree, and highlighting
   of other uses of the word under the cursor.
 - **Search**: fuzzy file and symbol pickers, and workspace grep built on ripgrep's
   search engine, with live filtering of results.
 - **Terminal friendly**: works over SSH and inside tmux, copy via OSC 52, `NO_COLOR`
-  support, three themes.
+  support, 8 built-in themes (`ansi`, `tokyonight`, `catppuccin-latte`,
+  `catppuccin-mocha`, `gruvbox-dark`, `nord`, `solarized-light`, `high-contrast`), custom
+  TOML themes (`themes/<name>.toml`), `[ui.theme_overrides]`, contrast-guarded xterm-256
+  quantization, and a compact 34-column top-right live theme switcher (`Space T` / `:theme`).
 - **Mouse or keyboard**: everything works from the keyboard; the mouse adds wheel
-  scrolling, click to place the cursor or open an item, Ctrl+click (or Alt+click) to go
-  to a definition, and drag to select (`y` copies).
+  scrolling, click to place the cursor or open an item, right-click context menus across
+  every pane (code, active selection, sidebar, drawer, graphs, AI panel), Ctrl+click (or
+  Alt+click) to go to a definition, drag to select code (`y` copies), and drag to pan the
+  2D graph canvas.
 
 ## Install
 
@@ -70,6 +87,7 @@ srcscope path/to/repo    # a directory
 srcscope src/main.c:120  # a file at a line (and optional :column)
 srcscope --trust-lsp     # trust this workspace for LSP for this session
 srcscope --no-lsp        # force local-only mode even in trusted workspaces
+srcscope --ai-model gemini-2.5-flash  # override the configured Gemini model for this session
 srcscope eval --trust-lsp --lang c   # measure local index accuracy vs. trusted LSP
 ```
 
@@ -84,7 +102,7 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `gd` / `Enter`, `gD`, `gt`, `gI`, `gL` | definition, declaration, type definition, implementations, alternates |
 | `:trust`, `:untrust`, `:lsp` | manage workspace LSP trust and inspect/start/stop/restart servers |
 | `gr` | references (`[R]`/`[W]`/`[C]` badges; `w` filters writes/reads, `/` filters, `!text` excludes) |
-| `gc`, `gu`, `Space g` | call graph, UML for type, UML for file (`d`/`m`/`+`/`-`/`f`/`o`/`y`/`x` in drawer) |
+| `gc`, `gu`, `Space g`, `Space G` | call graph, UML for type, UML for file, full-screen 2D graph canvas (`v` toggles tree/canvas, `Tab` cycles nodes) |
 | `gb`, `gB` | toggle read-only `git blame` gutter, show commit diff for cursor line |
 | `gf`, `ga` | open include/import, header ↔ source |
 | `Ctrl-o`, `Ctrl-i` (`Tab`) | back, forward |
@@ -92,6 +110,9 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `Space f` / `Ctrl-p`, `Space s`, `Space o` | find file, symbol, symbol in file |
 | `Space /` | grep the workspace (regex, smart case) |
 | `Space e`, `Space t`, `Space p` | file tree, outline, definition preview |
+| `ge` / `Space a`, `Space A`, `Space q` | AI explain symbol/selection, explain file, ask follow-up |
+| `Space m`, `Space i` / `Alt-a`, `Space 4` | choose AI model, toggle AI panel, focus AI panel |
+| `:settings` / `:options` / `:ai-config` | open unified Settings modal (`Ctrl-s` saves, `Esc` cancels) |
 | `]q` / `[q` | next / previous result without leaving the code |
 | `Space E` | open the current position in your editor |
 | `v`, `V`, `yy` | select and copy |
@@ -104,9 +125,10 @@ Mouse support is on by default. Every mouse action has a keyboard equivalent.
 | Mouse | Action |
 | :--- | :--- |
 | Wheel | scroll the code (`Shift`+wheel scrolls sideways); move the selection in lists |
-| Click | focus a pane, place the cursor, switch tabs, open a file, symbol, or result |
-| Ctrl+click or Alt+click | go to definition (`gd`); `Ctrl-o` comes back |
-| Drag | select text (`y` copies, `Esc` clears) |
+| Click | focus a pane, place the cursor, switch tabs, open an item, or focus a 2D canvas node |
+| Right-click | open a context menu for code, selection, sidebar, drawer, graph, preview, or AI panel |
+| Ctrl+click or Alt+click | go to definition (`gd`), or jump straight to a clicked 2D canvas node; `Ctrl-o` comes back |
+| Drag | select text in code (`y` copies, `Esc` clears), or pan the 2D graph canvas |
 | Click a sticky header | jump to that scope |
 
 While srcscope uses the mouse, your terminal's own click-and-drag selection needs a
@@ -138,12 +160,14 @@ macOS without `XDG_CONFIG_HOME`, `~/Library/Application Support/srcscope/config.
 command = "nvim"            # default: $VISUAL, then $EDITOR, then vi
 
 [ui]
-theme = "tokyonight"        # ansi (default), tokyonight, catppuccin-latte
+theme = "tokyonight"        # ansi, tokyonight, catppuccin-latte, catppuccin-mocha, gruvbox-dark, nord, solarized-light, high-contrast
 color_mode = "auto"         # auto, truecolor, 256, ansi16
 tab_width = 4
 sticky_headers = true
 relative_line_numbers = false
-mouse = true                # wheel, click, drag; false keeps the terminal's own selection
+mouse = true                # wheel, click, right-click, drag; false keeps the terminal's own selection
+# [ui.theme_overrides]      # optional per-slot overrides (e.g. "#RRGGBB [bold|italic|dim|underline] [bg:#RRGGBB]")
+# keyword = "#ff79c6 bold"
 
 [index]
 max_file_size_bytes = 2097152
@@ -162,6 +186,16 @@ request_timeout_ms = 5000
 # [lsp.servers.clangd]
 # command = "/usr/bin/clangd --background-index"
 # disabled = false
+
+[ai]
+# API key precedence: GEMINI_API_KEY env > api_key_cmd > api_key (saved at 0600).
+# api_key_cmd = "pass show gemini/api-key"  # tokenized directly (no shell), 5 s timeout, 4 KiB cap
+# model = "gemini-2.5-flash"                # or choose via `Space m` / `:model` / `--ai-model`
+# base_url = "https://generativelanguage.googleapis.com"
+allow_insecure_http = false                 # non-loopback http:// requires true
+context_budget_chars = 28000                # clamped to 4000..=120000
+temperature = 0.2                           # clamped to 0.0..=2.0
+# max_output_tokens = 2048
 ```
 
 Files listed in `.gitignore` and `.srcscopeignore` are skipped.
@@ -187,9 +221,9 @@ Linux and macOS.
 - Index cache: `$XDG_CACHE_HOME/srcscope/` (`~/.cache/srcscope/`;
   macOS: `~/Library/Caches/srcscope/`), one subdirectory per workspace. Safe to delete;
   it is rebuilt on demand, or run with `--reindex`.
-- Session (last position, bookmarks, jump history) and trusted workspace roots
-  (`trusted_workspaces.json`): in the state directory,
-  `$XDG_STATE_HOME/srcscope/` (`~/.local/state/srcscope/`;
+- Session (last position, bookmarks, jump history), trusted workspace roots
+  (`trusted_workspaces.json`), and per-repository AI consent (`ai_consent.json`): in the
+  state directory, `$XDG_STATE_HOME/srcscope/` (`~/.local/state/srcscope/`;
   macOS: `~/Library/Application Support/srcscope/`).
 - Diagnostic log, only when requested: `srcscope.log` in the state directory (see
   [Diagnostics](#diagnostics)).

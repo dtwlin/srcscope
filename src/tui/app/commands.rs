@@ -3,7 +3,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::{App, EditorRequest, Level, Overlay, PickerKind, PromptKind, Tab};
 use crate::editor;
 use crate::index::search::{self, SearchKind};
-use crate::tui::theme::Theme;
+use crate::text;
 use crate::tui::view::{self, Cursor};
 
 impl App {
@@ -20,19 +20,53 @@ impl App {
                     self.apply_filter(String::new());
                 }
             }
+            KeyCode::Left => {
+                let cur = text::clamp_to_boundary(&p.text, p.cursor);
+                if let Some(c) = p.text[..cur].chars().next_back() {
+                    p.cursor = cur - c.len_utf8();
+                }
+            }
+            KeyCode::Right => {
+                let cur = text::clamp_to_boundary(&p.text, p.cursor);
+                if let Some(c) = p.text[cur..].chars().next() {
+                    p.cursor = cur + c.len_utf8();
+                }
+            }
+            KeyCode::Home => p.cursor = 0,
+            KeyCode::End => p.cursor = p.text.len(),
+            KeyCode::Char('a') if ctrl => p.cursor = 0,
+            KeyCode::Char('e') if ctrl => p.cursor = p.text.len(),
             KeyCode::Char('c') if ctrl => self.prompt = None,
             KeyCode::Char('u') if ctrl => {
                 p.text.clear();
+                p.cursor = 0;
                 if p.kind == PromptKind::Filter {
                     self.apply_filter(String::new());
                 }
             }
             KeyCode::Backspace => {
-                if p.text.pop().is_none() {
+                let cur = text::clamp_to_boundary(&p.text, p.cursor);
+                if p.text.is_empty() {
                     self.prompt = None;
-                } else if p.kind == PromptKind::Filter {
-                    let t = p.text.clone();
-                    self.apply_filter(t);
+                } else if cur > 0 {
+                    let prev = p.text[..cur].chars().next_back().map(char::len_utf8).unwrap_or(0);
+                    p.text.drain(cur - prev..cur);
+                    p.cursor = cur - prev;
+                    if p.kind == PromptKind::Filter {
+                        let t = p.text.clone();
+                        self.apply_filter(t);
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                let cur = text::clamp_to_boundary(&p.text, p.cursor);
+                if cur < p.text.len() {
+                    let next = p.text[cur..].chars().next().map(char::len_utf8).unwrap_or(0);
+                    p.text.drain(cur..cur + next);
+                    if p.kind == PromptKind::Filter {
+                        let t = p.text.clone();
+                        self.apply_filter(t);
+                    }
                 }
             }
             KeyCode::Enter => {
@@ -56,7 +90,9 @@ impl App {
                 }
             }
             KeyCode::Char(c) if !ctrl => {
-                p.text.push(c);
+                let cur = text::clamp_to_boundary(&p.text, p.cursor);
+                p.text.insert(cur, c);
+                p.cursor = cur + c.len_utf8();
                 if p.kind == PromptKind::Filter {
                     let t = p.text.clone();
                     self.apply_filter(t);
@@ -104,9 +140,10 @@ impl App {
             "trust" => self.cmd_trust(arg),
             "untrust" => self.cmd_untrust(),
             "lsp" => self.cmd_lsp(arg),
-            "ai-config" | "ai-clear" => {
-                self.toast(Level::Info, "AI explanations arrive in milestone 4; not in this build".into())
-            }
+            "ai-config" | "settings" | "options" => self.open_settings(),
+            "ai-clear" => self.ai_clear_thread(),
+            "model" | "ai-model" if arg.is_empty() => self.open_model_picker(false),
+            "model" | "ai-model" => self.set_ai_model(arg, true),
             "blame" => self.toggle_blame(),
             "graph" => {
                 let dir = match arg.to_ascii_lowercase().as_str() {
@@ -134,7 +171,7 @@ impl App {
     }
 
     pub(super) fn set_theme(&mut self, name: &str) {
-        let (theme, note) = Theme::named(name, self.color_mode);
+        let (theme, note) = self.resolve_theme(name);
         self.theme = theme;
         self.theme_gen += 1;
         match note {

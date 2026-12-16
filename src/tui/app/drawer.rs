@@ -152,7 +152,7 @@ impl Drawer {
         }
     }
 
-    pub(super) fn graph_mut(&mut self, tab: Tab) -> &mut GraphPaneState {
+    pub fn graph_mut(&mut self, tab: Tab) -> &mut GraphPaneState {
         match tab {
             Tab::Uml => &mut self.uml,
             _ => &mut self.call_graph,
@@ -313,7 +313,7 @@ impl App {
             (KeyCode::Enter, false) => self.open_selected_hit(true),
             (KeyCode::Char('/'), false) => {
                 let text = list.filter.clone();
-                self.prompt = Some(Prompt { kind: PromptKind::Filter, text });
+                self.prompt = Some(Prompt::with_text(PromptKind::Filter, text));
             }
             (KeyCode::Char('w'), false) if tab == Tab::References => {
                 list.ref_filter = list.ref_filter.next();

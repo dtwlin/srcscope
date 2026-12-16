@@ -190,17 +190,21 @@ fn line_number_commands_jump_and_clamp() {
 #[test]
 fn unknown_and_planned_commands_explain_themselves() {
     let mut f = fixture("src/main.c");
-    for (cmd, want, level) in [
-        ("frobnicate", "unknown command :frobnicate", Level::Warn),
-        ("ai-config", "AI explanations arrive in milestone 4; not in this build", Level::Info),
-        ("ai-clear", "AI explanations arrive in milestone 4; not in this build", Level::Info),
-    ] {
-        command(&mut f, cmd);
-        assert_eq!(toast(&f), want, ":{cmd}");
-        assert_eq!(toast_level(&f), Some(level), ":{cmd}");
-    }
+    command(&mut f, "frobnicate");
+    assert_eq!(toast(&f), "unknown command :frobnicate", ":frobnicate");
+    assert_eq!(toast_level(&f), Some(Level::Warn), ":frobnicate");
     let screen = f.render(W, H);
-    assert!(status_line(&screen).contains("AI explanations arrive in milestone 4"), "{screen}");
+    assert!(status_line(&screen).contains("unknown command :frobnicate"), "{screen}");
+    // `:ai-config`, `:settings`, `:options` open the unified Settings modal.
+    for cmd in ["ai-config", "settings", "options"] {
+        command(&mut f, cmd);
+        assert!(matches!(f.app.overlay, Some(Overlay::Settings(_))), ":{cmd}");
+        f.key(KeyCode::Esc);
+        assert!(f.app.overlay.is_none(), "Esc after :{cmd}");
+    }
+    command(&mut f, "ai-clear");
+    assert_eq!(toast(&f), "AI conversation cleared");
+    assert_eq!(toast_level(&f), Some(Level::Info));
     // `:lsp` opens the LSP status overlay.
     command(&mut f, "lsp");
     assert!(matches!(f.app.overlay, Some(Overlay::LspStatus { .. })));
@@ -278,7 +282,8 @@ fn theme_command_switches_themes_and_reports_unknown_names() {
     command(&mut f, "theme");
     assert_eq!(picker(&f).kind, PickerKind::Themes);
     assert_eq!(labels(&f), THEME_NAMES);
-    assert!(f.render(W, H).contains("Theme (Enter keeps it for this session)"));
+    let screen = f.render(W, H);
+    assert!(screen.contains(" Theme ") && screen.contains("Enter:keep"), "{screen}");
 }
 
 #[test]
@@ -666,7 +671,9 @@ fn pane_focus_moves_between_tree_code_and_drawer() {
     assert!(screen.starts_with("┏ Files "), "{screen}");
     assert_eq!(screen.lines().next().unwrap().chars().nth(code_pane_x(&screen)), Some('┌'));
     f.keys(" 4");
-    assert_eq!(toast(&f), "AI panel arrives in milestone 4; not in this build");
+    assert!(f.app.layout.ai && f.app.focus == Focus::Ai);
+    f.keys("q");
+    assert!(!f.app.layout.ai && f.app.layout.sidebar);
     // Hidden panes are skipped.
     f.keys(" 2 e");
     assert!(!f.app.layout.sidebar);
@@ -918,11 +925,19 @@ fn q_closes_panes_before_hinting_and_quit_commands_quit() {
 fn unbound_and_planned_keys_explain_themselves() {
     let mut f = fixture("src/main.c");
     f.keys(" G");
-    assert_eq!(toast(&f), "full-screen graph canvas arrives in milestone 5; not in this build");
-    f.keys(" a");
-    assert_eq!(toast(&f), "AI explanations arrives in milestone 4; not in this build");
+    assert!(matches!(f.app.overlay, Some(Overlay::GraphCanvas(_))));
+    f.key(KeyCode::Esc);
+    assert!(f.app.overlay.is_none());
+    if std::env::var_os("GEMINI_API_KEY").is_none() {
+        f.keys(" a");
+        assert!(matches!(f.app.overlay, Some(Overlay::Settings(_))));
+        assert!(toast(&f).contains("GEMINI_API_KEY"), "got: {}", toast(&f));
+        f.key(KeyCode::Esc);
+    }
     alt(&mut f, 'a');
-    assert_eq!(toast(&f), "AI panel arrives in milestone 4; not in this build");
+    assert!(f.app.layout.ai && f.app.focus == Focus::Ai);
+    alt(&mut f, 'a');
+    assert!(!f.app.layout.ai && f.app.focus == Focus::Code);
     f.keys("gx");
     assert_eq!(toast(&f), "no binding for g x — press F1 for help");
     assert_eq!(cursor(&f), (0, 0), "none of these move the cursor");
@@ -1525,10 +1540,10 @@ fn theme_picker_previews_while_moving_and_restores_on_escape() {
     use_true_color(&mut f);
     f.keys(" T");
     assert_eq!(picker(&f).kind, PickerKind::Themes);
-    assert_eq!(picker(&f).original_theme, Some("tokyonight"));
+    assert_eq!(picker(&f).original_theme.as_deref(), Some("tokyonight"));
     assert_eq!(f.app.theme.name, "tokyonight", "opening the picker keeps the theme");
     let screen = f.render(W, H);
-    assert!(screen.contains("Theme (Enter keeps it for this session)") && screen.contains("catppuccin-latte"));
+    assert!(screen.contains(" Theme ") && screen.contains("catppuccin-latte"));
     // Moving the selection previews each theme.
     for (c, want) in [('n', "tokyonight"), ('j', "catppuccin-latte"), ('k', "tokyonight"), ('p', "ansi")] {
         f.ctrl(c);

@@ -439,9 +439,11 @@ fn reindex_during_active_index_does_not_demote_sole_process_to_read_only() {
         AppOptions {
             target,
             cfg: Config::default(),
+            config_path: None,
             config_error: None,
             editor: Some("true".into()),
             theme: Some("ansi".into()),
+            ai_model: None,
             reindex: false,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
@@ -510,9 +512,11 @@ fn reindex_recovers_from_corrupted_sqlite_index_db() {
         AppOptions {
             target,
             cfg: Config::default(),
+            config_path: None,
             config_error: None,
             editor: Some("true".into()),
             theme: Some("ansi".into()),
+            ai_model: None,
             reindex: true,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
@@ -555,9 +559,11 @@ fn index_done_waits_for_queued_batches_not_just_the_progress_flag() {
         AppOptions {
             target,
             cfg: Config::default(),
+            config_path: None,
             config_error: None,
             editor: Some("true".into()),
             theme: Some("ansi".into()),
+            ai_model: None,
             reindex: false,
             width: 120,
             data_dir: Some(data.path().to_path_buf()),
@@ -608,7 +614,7 @@ fn backward_search_question_and_hash_search_backward() {
     // Ctrl-c inside the theme picker must restore the original theme just like Esc.
     f.app.color_mode = srcscope::tui::theme::ColorMode::TrueColor;
     f.app.theme = srcscope::tui::theme::Theme::named("ansi", f.app.color_mode).0;
-    let before = f.app.theme.name;
+    let before = f.app.theme.name.clone();
     f.keys(" T");
     assert!(matches!(f.app.overlay, Some(Overlay::Picker(_))));
     f.key(KeyCode::Down);

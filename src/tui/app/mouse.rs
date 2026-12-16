@@ -8,6 +8,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
+use super::context_menu::{ContextMenuState, build_menu};
+use super::graph::{GraphCanvasState, GraphViewMode};
 use super::picker::scroll_preview;
 use super::{App, Focus, Level, Overlay, PromptKind, SideTab, Tab};
 use crate::tui::view::{self, Cursor};
@@ -62,6 +64,39 @@ pub enum HitTarget {
         max_scroll: usize,
     },
     ConfirmExport,
+    AiFrame,
+    AiModelBadge,
+    AiBody {
+        max_scroll: usize,
+    },
+    AiInput,
+    ModelPickerFrame,
+    ModelPickerRefresh,
+    ModelPickerList {
+        first: usize,
+    },
+    ConfirmAiFrame,
+    ConfirmAiAlways,
+    ConfirmAiSession,
+    ConfirmAiCancel,
+    SettingsFrame,
+    SettingsRow {
+        row: usize,
+    },
+    SettingsSave,
+    SettingsCancel,
+    GraphCanvasFrame,
+    /// Interactive 2D box-and-arrow graph canvas viewport (drawer or full-screen `Space G`).
+    GraphCanvas {
+        tab: Tab,
+        full_screen: bool,
+        pan_x: usize,
+        pan_y: usize,
+    },
+    ContextMenuFrame,
+    ContextMenuList {
+        first: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,18 +115,20 @@ impl Region {
     }
 
     /// Row of `y` inside the region.
+    pub(super) fn row_index(&self, y: u16) -> usize {
+        self.row(y)
+    }
+
     fn row(&self, y: u16) -> usize {
         y.saturating_sub(self.rect.y) as usize
     }
 }
 
-/// A left-button drag that started on code text.
+/// An active left-button drag (either text selection in code view or panning a 2D canvas).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DragState {
-    anchor: Cursor,
-    rect: Rect,
-    gutter: u16,
-    rev: u64,
+pub(super) enum DragState {
+    Code { anchor: Cursor, rect: Rect, gutter: u16, rev: u64 },
+    Canvas { tab: Tab, last_x: u16, last_y: u16 },
 }
 
 fn step(sel: usize, delta: isize, len: usize) -> usize {
@@ -158,6 +195,14 @@ impl App {
                 }
                 return;
             }
+            Some(Overlay::ModelPicker(_)) => return self.model_picker_mouse(ev, hit),
+            Some(Overlay::ConfirmAiSend(_)) => return self.confirm_ai_mouse(ev, hit),
+            Some(Overlay::Settings(_)) => return self.settings_mouse(ev, hit),
+            Some(Overlay::GraphCanvas(state)) => {
+                let state = *state;
+                return self.graph_canvas_mouse(ev, hit, state);
+            }
+            Some(Overlay::ContextMenu(_)) => return self.context_menu_mouse(ev, hit),
             Some(Overlay::Hover(_)) => {
                 if let Some(Region { target: HitTarget::Hover { max_scroll }, .. }) = hit {
                     return self.hover_mouse(ev, max_scroll);
@@ -176,6 +221,7 @@ impl App {
             MouseEventKind::ScrollRight => self.wheel_cols(hit, WHEEL_COLS),
             MouseEventKind::ScrollLeft => self.wheel_cols(hit, -WHEEL_COLS),
             MouseEventKind::Down(MouseButton::Left) => self.click(hit, x, y, ev.modifiers),
+            MouseEventKind::Down(MouseButton::Right) => self.open_context_menu_at(x, y, None),
             _ => {}
         }
         self.preview_touch();
@@ -215,16 +261,28 @@ impl App {
                     }
                 }
             }
+            HitTarget::GraphCanvas { tab, .. } => self.drawer.graph_mut(tab).pan_by(0, delta),
+            HitTarget::AiBody { max_scroll } => self.ai_wheel(max_scroll, delta),
+            HitTarget::AiFrame | HitTarget::AiModelBadge | HitTarget::AiInput => {
+                let max = self
+                    .last_frame(|t| match t {
+                        HitTarget::AiBody { max_scroll } => Some(max_scroll),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                self.ai_wheel(max, delta);
+            }
             _ => {}
         }
     }
 
     fn wheel_cols(&mut self, hit: Option<Region>, delta: isize) {
-        if matches!(
-            hit.map(|r| r.target),
-            Some(HitTarget::CodeFrame | HitTarget::CodeText { .. } | HitTarget::Sticky { .. })
-        ) {
-            self.scroll_code_cols(delta);
+        match hit.map(|r| r.target) {
+            Some(HitTarget::CodeFrame | HitTarget::CodeText { .. } | HitTarget::Sticky { .. }) => {
+                self.scroll_code_cols(delta);
+            }
+            Some(HitTarget::GraphCanvas { tab, .. }) => self.drawer.graph_mut(tab).pan_by(delta, 0),
+            _ => {}
         }
     }
 
@@ -266,7 +324,13 @@ impl App {
     // ----- clicks ----------------------------------------------------------------------
 
     fn click(&mut self, hit: Option<Region>, x: u16, y: u16, mods: KeyModifiers) {
-        let Some(r) = hit else { return };
+        let Some(r) = hit else {
+            self.ai.input_focused = false;
+            return;
+        };
+        if r.target != HitTarget::AiInput {
+            self.ai.input_focused = false;
+        }
         self.cancel_cursor_lsp_requests();
         match r.target {
             HitTarget::CodeFrame => self.focus = Focus::Code,
@@ -279,7 +343,7 @@ impl App {
                 if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
                     self.goto_definition(false);
                 } else if let Some(rev) = self.code.buf.as_ref().map(|b| b.rev) {
-                    self.drag = Some(DragState { anchor: pos, rect: r.rect, gutter, rev });
+                    self.drag = Some(DragState::Code { anchor: pos, rect: r.rect, gutter, rev });
                 }
             }
             HitTarget::Sticky { line } => {
@@ -344,13 +408,40 @@ impl App {
                 }
             }
             HitTarget::HitPreview => self.open_selected_hit(true),
+            HitTarget::AiFrame | HitTarget::AiBody { .. } => self.focus = Focus::Ai,
+            HitTarget::AiModelBadge => {
+                self.focus = Focus::Ai;
+                self.open_model_picker(false);
+            }
+            HitTarget::AiInput => {
+                self.focus = Focus::Ai;
+                self.ai.input_focused = true;
+            }
+            HitTarget::GraphCanvas { tab, pan_x, pan_y, .. } => {
+                self.focus = Focus::Drawer;
+                self.click_graph_canvas(tab, r.rect, pan_x, pan_y, x, y, mods, None);
+            }
             HitTarget::PickerFrame
             | HitTarget::PickerList { .. }
             | HitTarget::PickerPreview
             | HitTarget::Hover { .. }
             | HitTarget::Help { .. }
             | HitTarget::LspStatus { .. }
-            | HitTarget::ConfirmExport => {}
+            | HitTarget::ConfirmExport
+            | HitTarget::ModelPickerFrame
+            | HitTarget::ModelPickerRefresh
+            | HitTarget::ModelPickerList { .. }
+            | HitTarget::ConfirmAiFrame
+            | HitTarget::ConfirmAiAlways
+            | HitTarget::ConfirmAiSession
+            | HitTarget::ConfirmAiCancel
+            | HitTarget::SettingsFrame
+            | HitTarget::SettingsRow { .. }
+            | HitTarget::SettingsSave
+            | HitTarget::SettingsCancel
+            | HitTarget::GraphCanvasFrame
+            | HitTarget::ContextMenuFrame
+            | HitTarget::ContextMenuList { .. } => {}
         }
     }
 
@@ -364,7 +455,7 @@ impl App {
         Some(view::clamp(buf, Cursor::new(line, col)))
     }
 
-    fn click_sidebar_item(&mut self, i: usize) {
+    pub(super) fn click_sidebar_item(&mut self, i: usize) {
         match self.layout.side_tab {
             SideTab::Files => {
                 let Some(row) = self.tree.rows.get(i).cloned() else { return };
@@ -395,34 +486,48 @@ impl App {
     // ----- drag selection ----------------------------------------------------------------
 
     fn drag_to(&mut self, x: u16, y: u16) {
-        let Some(d) = self.drag else { return };
-        if self.code.buf.as_ref().map(|b| b.rev) != Some(d.rev) {
-            self.drag = None;
-            return;
+        let Some(drag) = self.drag else { return };
+        match drag {
+            DragState::Code { anchor, rect, gutter, rev } => {
+                if self.code.buf.as_ref().map(|b| b.rev) != Some(rev) {
+                    self.drag = None;
+                    return;
+                }
+                if rect.height == 0 {
+                    return;
+                }
+                // Dragging past the top or bottom edge scrolls one line per reported move.
+                let y = if y < rect.y {
+                    self.scroll_code_lines(-1);
+                    rect.y
+                } else if y >= rect.y + rect.height {
+                    self.scroll_code_lines(1);
+                    rect.y + rect.height - 1
+                } else {
+                    y
+                };
+                let Some(pos) = self.code_pos(rect, gutter, x, y) else { return };
+                self.code.cur = pos;
+                self.code.want_x = None;
+                self.code.visual = (pos != anchor).then_some((anchor, false));
+                self.dirty = true;
+            }
+            DragState::Canvas { tab, last_x, last_y } => {
+                let dx = last_x as isize - x as isize;
+                let dy = last_y as isize - y as isize;
+                self.drag = Some(DragState::Canvas { tab, last_x: x, last_y: y });
+                if dx != 0 || dy != 0 {
+                    self.drawer.graph_mut(tab).pan_by(dx, dy);
+                    self.dirty = true;
+                }
+            }
         }
-        let r = d.rect;
-        if r.height == 0 {
-            return;
-        }
-        // Dragging past the top or bottom edge scrolls one line per reported move.
-        let y = if y < r.y {
-            self.scroll_code_lines(-1);
-            r.y
-        } else if y >= r.y + r.height {
-            self.scroll_code_lines(1);
-            r.y + r.height - 1
-        } else {
-            y
-        };
-        let Some(pos) = self.code_pos(r, d.gutter, x, y) else { return };
-        self.code.cur = pos;
-        self.code.want_x = None;
-        self.code.visual = (pos != d.anchor).then_some((d.anchor, false));
-        self.dirty = true;
     }
 
     fn end_drag(&mut self) {
-        if self.drag.take().is_some() && self.code.visual.is_some() {
+        if let Some(DragState::Code { .. }) = self.drag.take()
+            && self.code.visual.is_some()
+        {
             // The status bar shows VISUAL; explain the keys once per session.
             if !self.drag_hint_shown {
                 self.drag_hint_shown = true;
@@ -430,6 +535,203 @@ impl App {
             }
             self.dirty = true;
         }
+    }
+
+    // ----- 2D graph canvas & right-click context menu ------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn click_graph_canvas(
+        &mut self,
+        tab: Tab,
+        rect: Rect,
+        pan_x: usize,
+        pan_y: usize,
+        x: u16,
+        y: u16,
+        mods: KeyModifiers,
+        overlay_state: Option<GraphCanvasState>,
+    ) {
+        let cx = pan_x + x.saturating_sub(rect.x) as usize;
+        let cy = pan_y + y.saturating_sub(rect.y) as usize;
+        let hit_node = self.drawer.graph(tab).canvas.as_ref().and_then(|lay| lay.node_at(cx, cy));
+        if let Some(nid) = hit_node {
+            self.drawer.graph_mut(tab).set_canvas_focus(nid);
+            if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && self.graph_jump_canvas(tab, true) {
+                if let Some(st) = overlay_state {
+                    self.overlay = None;
+                    self.layout.drawer = st.prior_drawer;
+                    self.focus = Focus::Code;
+                }
+                return;
+            }
+        }
+        self.drag = Some(DragState::Canvas { tab, last_x: x, last_y: y });
+    }
+
+    fn graph_canvas_mouse(&mut self, ev: MouseEvent, hit: Option<Region>, state: GraphCanvasState) {
+        let tab = state.tab;
+        let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+        let in_canvas = self.drawer.graph(tab).view_mode == GraphViewMode::Canvas;
+        match ev.kind {
+            MouseEventKind::ScrollDown if shift && in_canvas => self.drawer.graph_mut(tab).pan_by(WHEEL_COLS, 0),
+            MouseEventKind::ScrollUp if shift && in_canvas => self.drawer.graph_mut(tab).pan_by(-WHEEL_COLS, 0),
+            MouseEventKind::ScrollRight if in_canvas => self.drawer.graph_mut(tab).pan_by(WHEEL_COLS, 0),
+            MouseEventKind::ScrollLeft if in_canvas => self.drawer.graph_mut(tab).pan_by(-WHEEL_COLS, 0),
+            MouseEventKind::ScrollDown if in_canvas => self.drawer.graph_mut(tab).pan_by(0, WHEEL_LINES),
+            MouseEventKind::ScrollUp if in_canvas => self.drawer.graph_mut(tab).pan_by(0, -WHEEL_LINES),
+            MouseEventKind::ScrollDown => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = step(p.sel, WHEEL_LINES, p.rows.len());
+            }
+            MouseEventKind::ScrollUp => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = step(p.sel, -WHEEL_LINES, p.rows.len());
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(r) = hit {
+                    match r.target {
+                        HitTarget::GraphCanvas { tab: ht, pan_x, pan_y, .. } => {
+                            self.click_graph_canvas(
+                                ht,
+                                r.rect,
+                                pan_x,
+                                pan_y,
+                                ev.column,
+                                ev.row,
+                                ev.modifiers,
+                                Some(state),
+                            );
+                        }
+                        HitTarget::DrawerList { first } if !in_canvas => {
+                            let i = first + r.row(ev.row);
+                            if i < self.drawer.graph(tab).rows.len() {
+                                self.drawer.graph_mut(tab).sel = i;
+                                let prev = self.current_location();
+                                self.open_selected_graph_row(tab, true);
+                                if self.current_location() != prev {
+                                    self.overlay = None;
+                                    self.layout.drawer = state.prior_drawer;
+                                    self.focus = Focus::Code;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => self.open_context_menu_at(ev.column, ev.row, Some(state)),
+            _ => {}
+        }
+    }
+
+    pub(super) fn open_context_menu_at(&mut self, x: u16, y: u16, prior_canvas: Option<GraphCanvasState>) {
+        self.drag = None;
+        // Skip any stale context-menu regions so right-clicking while open targets what is beneath.
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|r| {
+                r.contains(x, y) && !matches!(r.target, HitTarget::ContextMenuFrame | HitTarget::ContextMenuList { .. })
+            })
+            .copied();
+        let Some(r) = hit else {
+            if let Some(c) = prior_canvas {
+                self.overlay = Some(Overlay::GraphCanvas(c));
+            }
+            return;
+        };
+        let mut on_selection = false;
+        match r.target {
+            HitTarget::CodeText { gutter } => {
+                self.focus = Focus::Code;
+                if let Some(pos) = self.code_pos(r.rect, gutter, x, y) {
+                    if self.cursor_in_visual(pos) {
+                        on_selection = true;
+                    } else {
+                        self.code.cur = pos;
+                        self.code.want_x = None;
+                        self.code.visual = None;
+                    }
+                }
+            }
+            HitTarget::CodeFrame | HitTarget::Sticky { .. } => self.focus = Focus::Code,
+            HitTarget::SidebarFrame | HitTarget::SidebarTab(_) => self.focus = Focus::Sidebar,
+            HitTarget::SidebarList { first } => {
+                self.focus = Focus::Sidebar;
+                let i = first + r.row(y);
+                match self.layout.side_tab {
+                    SideTab::Files if i < self.tree.rows.len() => self.tree.sel = i,
+                    SideTab::Outline if i < self.outline().len() => self.outline_sel = i,
+                    _ => {}
+                }
+            }
+            HitTarget::DrawerFrame | HitTarget::DrawerTab(_) => self.focus = Focus::Drawer,
+            HitTarget::DrawerList { first } => {
+                if prior_canvas.is_none() {
+                    self.focus = Focus::Drawer;
+                }
+                let active = prior_canvas.map(|c| c.tab).unwrap_or_else(|| self.drawer.active());
+                let i = first + r.row(y);
+                match active {
+                    Tab::References | Tab::Grep => {
+                        let list = self.drawer.list_mut(active);
+                        if i < list.view.len() {
+                            list.sel = i;
+                        }
+                    }
+                    Tab::CallGraph | Tab::Uml => {
+                        let pane = self.drawer.graph_mut(active);
+                        if i < pane.rows.len() {
+                            pane.sel = i;
+                        }
+                    }
+                    Tab::Commit => {}
+                }
+            }
+            HitTarget::GraphCanvas { tab, full_screen, pan_x, pan_y } => {
+                if !full_screen {
+                    self.focus = Focus::Drawer;
+                }
+                let cx = pan_x + x.saturating_sub(r.rect.x) as usize;
+                let cy = pan_y + y.saturating_sub(r.rect.y) as usize;
+                if let Some(nid) = self.drawer.graph(tab).canvas.as_ref().and_then(|lay| lay.node_at(cx, cy)) {
+                    self.drawer.graph_mut(tab).set_canvas_focus(nid);
+                }
+            }
+            HitTarget::AiFrame | HitTarget::AiBody { .. } | HitTarget::AiModelBadge | HitTarget::AiInput => {
+                self.focus = Focus::Ai;
+                self.ai.input_focused = false;
+            }
+            _ => {}
+        }
+        let target_for_menu = match r.target {
+            HitTarget::DrawerList { .. } | HitTarget::DrawerFrame if prior_canvas.is_some() => {
+                let tab = prior_canvas.unwrap().tab;
+                HitTarget::GraphCanvas { tab, full_screen: true, pan_x: 0, pan_y: 0 }
+            }
+            other => other,
+        };
+        let Some((title, entries)) = build_menu(self, target_for_menu, on_selection) else {
+            if let Some(c) = prior_canvas {
+                self.overlay = Some(Overlay::GraphCanvas(c));
+            }
+            return;
+        };
+        let mut menu = ContextMenuState { title, anchor_x: x, anchor_y: y, entries, sel: 0, scroll: 0, prior_canvas };
+        menu.sel = menu.first_item();
+        self.overlay = Some(Overlay::ContextMenu(menu));
+        self.dirty = true;
+    }
+
+    fn cursor_in_visual(&self, pos: Cursor) -> bool {
+        let (Some(buf), Some((anchor, linewise))) = (self.code.buf.as_ref(), self.code.visual) else {
+            return false;
+        };
+        let anchor = view::clamp(buf, anchor);
+        let cur = view::clamp(buf, self.code.cur);
+        let (a, b) = if anchor <= cur { (anchor, cur) } else { (cur, anchor) };
+        if linewise { pos.line >= a.line && pos.line <= b.line } else { pos >= a && pos <= b }
     }
 
     // ----- overlays ----------------------------------------------------------------------

@@ -1,0 +1,298 @@
+//! Milestone 5 verification for full theming (8 built-in themes, custom TOML themes,
+//! `[ui.theme_overrides]`, xterm-256 contrast guard, `NO_COLOR`, compact 34-col top-right
+//! live switcher), right-click context menus (all pane `HitTarget`s, viewport edge
+//! clamping, keyboard/mouse dispatch, `Esc`/outside-click dismissal), sticky scope headers,
+//! `Space p` sticky preview, and narrow/wide/giant-file rendering frame bounds.
+
+mod common;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::style::Color;
+use srcscope::config::{Config, parse_tolerant};
+use srcscope::model::HighlightKind;
+use srcscope::tui::app::{App, AppEvent, AppOptions, Focus, HitTarget, Overlay, PickerKind, SideTab};
+use srcscope::tui::render;
+use srcscope::tui::theme::{ColorMode, THEME_NAMES, THEME_PICKER_WIDTH, Theme};
+use srcscope::workspace::resolve_target;
+
+fn draw(app: &mut App, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| render::draw(f, app)).unwrap();
+    let buf = term.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..h {
+        for x in 0..w {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn all_eight_themes_custom_toml_overrides_and_compact_top_right_switcher() {
+    assert_eq!(
+        THEME_NAMES,
+        [
+            "ansi",
+            "tokyonight",
+            "catppuccin-latte",
+            "catppuccin-mocha",
+            "gruvbox-dark",
+            "nord",
+            "solarized-light",
+            "high-contrast",
+        ]
+    );
+
+    // Every built-in theme renders cleanly in TrueColor and Ansi256 (strictly 16..=255, fg != bg).
+    for name in THEME_NAMES {
+        let (tc, note) = Theme::named(name, ColorMode::TrueColor);
+        assert!(note.is_none(), "{name}: {note:?}");
+        assert_eq!(tc.name, name);
+        let (c256, note) = Theme::named(name, ColorMode::Ansi256);
+        assert!(note.is_none(), "{name}: {note:?}");
+        for s in c256.syntax_styles() {
+            if let (Some(fg), Some(bg)) = (s.fg, s.bg.or(c256.base.bg)) {
+                assert_ne!(fg, bg, "{name}: 256-color fg == bg");
+            }
+            for c in [s.fg, s.bg].into_iter().flatten() {
+                if let Color::Indexed(i) = c {
+                    assert!(i >= 16, "{name}: remappable ANSI-16 index {i}");
+                }
+            }
+        }
+    }
+
+    // `NO_COLOR=""` does NOT suppress color; `NO_COLOR="1"` forces Mono.
+    let empty_nc = |k: &str| match k {
+        "NO_COLOR" => Some(OsString::new()),
+        "TERM" => Some(OsString::from("xterm-256color")),
+        _ => None,
+    };
+    assert_eq!(ColorMode::detect_with("auto", &empty_nc), ColorMode::Ansi256);
+    let set_nc = |k: &str| match k {
+        "NO_COLOR" => Some(OsString::from("1")),
+        "COLORTERM" => Some(OsString::from("truecolor")),
+        _ => None,
+    };
+    assert_eq!(ColorMode::detect_with("truecolor", &set_nc), ColorMode::Mono);
+
+    // Tolerant config parses `[ui.theme_overrides]` while skipping bad non-string entries.
+    let (cfg, warns) =
+        parse_tolerant("[ui]\ntheme = \"nord\"\n[ui.theme_overrides]\nkeyword = \"#ff0088 bold\"\nbad_entry = 123\n");
+    assert_eq!(cfg.ui.theme, "nord");
+    assert_eq!(cfg.ui.theme_overrides.get("keyword").map(String::as_str), Some("#ff0088 bold"));
+    assert_eq!(warns.len(), 1);
+
+    // Custom TOML theme sibling of `--config PATH` + live top-right 34-col switcher.
+    let ws = tempfile::tempdir().unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "Cargo.toml", "[package]\nname = \"demo\"\n");
+    common::write(&root, "src/main.rs", "fn main() {}\n");
+    let themes_dir = cfg_dir.path().join("themes");
+    std::fs::create_dir_all(&themes_dir).unwrap();
+    std::fs::write(
+        themes_dir.join("midnight.toml"),
+        "base = \"catppuccin-mocha\"\n[palette]\nbg = \"#05070a\"\n[syntax]\nfunction = \"#00e5ff\"\n",
+    )
+    .unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    let mut app_cfg = Config::default();
+    app_cfg.ui.color_mode = "truecolor".into();
+    app_cfg.ui.theme_overrides = HashMap::from([("keyword".into(), "#ff3366".into())]);
+    let target = resolve_target(Some(root.join("src/main.rs").to_str().unwrap()), &root).unwrap();
+    let (tx, _rx) = mpsc::channel::<AppEvent>();
+    let mut app = App::new(
+        AppOptions {
+            target,
+            cfg: app_cfg,
+            config_path: Some(cfg_path),
+            config_error: None,
+            editor: Some("true".into()),
+            theme: Some("midnight".into()),
+            ai_model: None,
+            reindex: false,
+            width: 140,
+            data_dir: Some(cfg_dir.path().join("data")),
+            no_lsp: true,
+            trust_lsp: false,
+        },
+        tx,
+    );
+    assert_eq!(app.theme.name, "midnight");
+    assert_eq!(app.theme.base.bg, Some(Color::Rgb(0x05, 0x07, 0x0a)));
+    assert_eq!(app.theme.syntax(HighlightKind::Function).fg, Some(Color::Rgb(0x00, 0xe5, 0xff)));
+    assert_eq!(app.theme.syntax(HighlightKind::Keyword).fg, Some(Color::Rgb(0xff, 0x33, 0x66)));
+
+    // Open live theme switcher via `Space T`: verify compact 34-col top-right popup and `Esc` revert.
+    let gen0 = app.theme_gen;
+    app.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE));
+    assert!(matches!(&app.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::Themes));
+    let _ = draw(&mut app, 140, 36);
+    let frame = app.hits.iter().rev().find(|r| r.target == HitTarget::PickerFrame).unwrap().rect;
+    assert_eq!(frame.width, THEME_PICKER_WIDTH);
+    assert!(frame.x >= 100, "theme picker should anchor top-right, got x={}", frame.x);
+    assert!(frame.y <= 2);
+
+    // Move to preview `tokyonight`, then `Esc` restores `midnight`.
+    app.handle_key(crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.theme.name, "tokyonight");
+    assert!(app.theme_gen > gen0);
+    app.handle_key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.theme.name, "midnight");
+    app.shutdown();
+}
+
+#[test]
+fn right_click_context_menus_cover_all_panes_and_clamp_to_edges() {
+    let mut f = common::fixture("src/main.c");
+    f.app.layout.ai = true;
+    f.app.layout.sidebar = true;
+    let _ = f.render(160, 40);
+
+    // 1. Code pane (normal) -> right-click moves cursor and shows "Go to definition".
+    let (cx, cy) = f.code_cell(4, 15); // on `helper`
+    f.right_click(cx, cy);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Code"));
+    let screen = f.render(160, 40);
+    assert!(screen.contains("Go to definition"), "{screen}");
+    // Left-click "Go to definition" (first row of ContextMenuList).
+    let (list_rect, _) = f.region(|t| matches!(t, HitTarget::ContextMenuList { .. }));
+    f.click(list_rect.x + 1, list_rect.y);
+    assert!(f.app.overlay.is_none());
+    assert_eq!(f.current_file(), "src/util.c");
+
+    // 2. Active visual selection -> right-click inside preserves selection and shows "Selection".
+    f.ctrl('o');
+    assert_eq!(f.current_file(), "src/main.c");
+    let _ = f.render(160, 40);
+    f.keys("5G0V");
+    assert!(f.app.code.visual.is_some());
+    let (sx, sy) = f.code_cell(4, 6);
+    f.right_click(sx, sy);
+    assert!(f.app.code.visual.is_some(), "right-click inside selection must keep it");
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Selection"));
+    // Activate "Copy selection" via Enter.
+    f.key(KeyCode::Enter);
+    assert!(f.app.clipboard_request.as_deref().is_some_and(|s| s.contains("helper(2)")));
+
+    // 3. Sidebar (Files) -> "Files" menu; keyboard navigation + "Switch to Outline".
+    let (side_rect, _) = f.region(|t| matches!(t, HitTarget::SidebarList { .. }));
+    f.right_click(side_rect.x + 1, side_rect.y);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Files"));
+    // Step down 2 items (skipping separator) to "Switch to Outline".
+    f.key(KeyCode::Down);
+    f.key(KeyCode::Down);
+    f.key(KeyCode::Enter);
+    assert_eq!(f.app.layout.side_tab, SideTab::Outline);
+
+    // 4. AI panel -> "AI Panel" menu; clicking near bottom-right corner clamps inside viewport.
+    let (ai_rect, _) = f.region(|t| matches!(t, HitTarget::AiBody { .. } | HitTarget::AiFrame));
+    f.right_click(ai_rect.x + ai_rect.width - 1, ai_rect.y + ai_rect.height - 1);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "AI Panel"));
+    let _ = f.render(160, 40);
+    let (menu_rect, _) = f.region(|t| matches!(t, HitTarget::ContextMenuFrame));
+    assert!(menu_rect.x + menu_rect.width <= 160);
+    assert!(menu_rect.y + menu_rect.height < 40, "must stay above status line");
+    // Clicking outside dismisses the context menu.
+    f.click(menu_rect.x.saturating_sub(2), menu_rect.y.saturating_sub(2));
+    assert!(f.app.overlay.is_none());
+
+    // 5. Drawer (References) -> open via `gr`, right-click shows "References", `Esc` dismisses.
+    f.app.layout.ai = false;
+    f.app.focus = Focus::Code;
+    f.keys("5G0www");
+    f.keys("gr");
+    assert!(f.pump(|a| !a.drawer.refs.busy, 10));
+    let _ = f.render(160, 40);
+    let (dr_rect, _) = f.region(|t| matches!(t, HitTarget::DrawerFrame));
+    f.right_click(dr_rect.x + 2, dr_rect.y + 1);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "References"));
+    f.key(KeyCode::Esc);
+    assert!(f.app.overlay.is_none());
+
+    // 6. Right-click while a context menu is already open repositions to the new target.
+    f.right_click(dr_rect.x + 2, dr_rect.y + 1);
+    let _ = f.render(160, 40);
+    let (cx2, cy2) = f.code_cell(2, 5);
+    f.mouse(MouseEventKind::Down(MouseButton::Right), cx2, cy2, KeyModifiers::NONE);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Code"));
+    f.app.shutdown();
+}
+
+#[test]
+fn sticky_headers_preview_and_viewport_sizes_including_giant_and_minified_files() {
+    let mut f = common::fixture("lib/long.rs");
+    f.wait_parsed();
+    f.keys("40G");
+    // Tall viewport: sticky scope header pins `fn long_function`.
+    let tall = f.render(120, 30);
+    assert!(tall.contains("fn long_function"), "sticky header missing on tall viewport");
+    // Very short viewport (code height < 14): sticky scope header auto-hides.
+    f.app.code.top = 35;
+    let short = f.render(80, 12);
+    assert!(!short.contains("fn long_function"), "sticky header should auto-hide below 14 rows");
+
+    // `Space p` Sticky Context Preview does not alter the jump stack.
+    f.keys("gg");
+    let before_jumps = f.app.jumps.depth();
+    f.keys(" p");
+    assert!(f.app.layout.preview);
+    f.settle();
+    assert_eq!(f.app.jumps.depth(), before_jumps);
+    f.keys(" p");
+    f.app.shutdown();
+
+    // 200k-line file and 500 KB single-line file render quickly at 40x12, 80x24, 160x48.
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let mut big = String::with_capacity(200_000 * 16);
+    for i in 0..200_000 {
+        big.push_str(&format!("let v_{i} = {i};\n"));
+    }
+    let mini = "const x = 1; ".repeat(40_000);
+    common::write(&root, "big.rs", &big);
+    common::write(&root, "mini.js", &mini);
+
+    for rel in ["big.rs", "mini.js"] {
+        let target = resolve_target(Some(root.join(rel).to_str().unwrap()), &root).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(
+            AppOptions {
+                target,
+                cfg: Config::default(),
+                config_path: None,
+                config_error: None,
+                editor: Some("true".into()),
+                theme: Some("tokyonight".into()),
+                ai_model: None,
+                reindex: false,
+                width: 160,
+                data_dir: Some(data.path().join(rel)),
+                no_lsp: true,
+                trust_lsp: false,
+            },
+            tx,
+        );
+        for (w, h) in [(40, 12), (80, 24), (160, 48)] {
+            let t0 = Instant::now();
+            let _ = draw(&mut app, w, h);
+            let elapsed = t0.elapsed();
+            let limit = Duration::from_millis(if cfg!(debug_assertions) { 1000 } else { 150 });
+            assert!(elapsed < limit, "{rel} at {w}x{h} took {elapsed:?} (limit {limit:?})");
+        }
+        app.shutdown();
+    }
+}

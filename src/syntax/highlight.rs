@@ -323,6 +323,35 @@ pub fn highlight_asm(
         .collect()
 }
 
+/// Highlights a standalone in-memory code snippet (e.g. a Markdown fenced block in the AI pane).
+/// Bounded to 32 KiB, 256 lines, and a 40ms parse deadline so streaming never stalls the UI thread.
+pub fn highlight_snippet(lang: LanguageId, src: &str) -> Vec<Vec<HlSpan>> {
+    const MAX_SNIPPET_BYTES: usize = 32 * 1024;
+    const MAX_SNIPPET_LINES: usize = 256;
+    const SNIPPET_BUDGET: Duration = Duration::from_millis(40);
+    if lang == LanguageId::PlainText || src.is_empty() || src.len() > MAX_SNIPPET_BYTES {
+        return Vec::new();
+    }
+    let buf = SourceBuffer::from_bytes(
+        std::path::Path::new("snippet"),
+        lang,
+        src.as_bytes(),
+        crate::nav::buffer::DiskStamp { mtime_ns: 0, size: src.len() as u64 },
+    );
+    if buf.line_count() > MAX_SNIPPET_LINES {
+        return Vec::new();
+    }
+    if lang == LanguageId::Assembly {
+        let dialect = asm::detect_dialect(&buf.text);
+        let states = asm_line_states(&buf, dialect);
+        return highlight_asm(&buf, dialect, &states, 0, buf.line_count());
+    }
+    let Some(tree) = languages::parse_deadline(lang, buf.text.as_bytes(), Instant::now() + SNIPPET_BUDGET, None) else {
+        return Vec::new();
+    };
+    highlight_tree(lang, &tree, &buf, 0, buf.line_count())
+}
+
 /// Header lines of the scopes enclosing `top` that are scrolled out of view
 /// (outermost first, at most `max`, keeping the innermost).
 pub fn sticky_headers(lang: LanguageId, tree: &Tree, buf: &SourceBuffer, top: usize, max: usize) -> Vec<usize> {

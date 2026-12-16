@@ -5,6 +5,8 @@
 //! in any release without notice. Depend on the binary, not on this crate.
 
 #[doc(hidden)]
+pub mod ai;
+#[doc(hidden)]
 pub mod clipboard;
 #[doc(hidden)]
 pub mod config;

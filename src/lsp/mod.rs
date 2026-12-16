@@ -150,6 +150,22 @@ impl LspManager {
         matches!(self.trust_status, TrustStatus::Disabled)
     }
 
+    /// Updates `[lsp].enabled` live (e.g. from Settings modal), stopping active servers when disabled.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.cfg.enabled = enabled;
+        if !enabled {
+            self.stop_all_async();
+        }
+        self.trust_status = evaluate(
+            &self.root,
+            self.cfg.enabled,
+            self.cli_no_lsp,
+            self.cli_trust_lsp,
+            &self.cfg.trusted_prefixes,
+            &self.trust_store,
+        );
+    }
+
     /// Updates cached slot state when a client's status callback fires on the UI thread.
     /// Returns `false` if `(id, generation, seq)` belongs to a stopped/superseded server
     /// instance, arrived out of order, or would overwrite a terminal `Failed`/`Stopped` state.

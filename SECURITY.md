@@ -41,9 +41,35 @@ srcscope is designed for reading code you may not trust.
 - **Diagnostic log.** Off unless requested (`--log-file` or `SRCSCOPE_LOG`). The file is
   created readable by its owner only, rotated at 8 MiB, and control characters in
   messages are made visible.
+- **Custom themes.** Optional `<name>.toml` files under `$XDG_CONFIG_HOME/srcscope/themes/`
+  (or sibling `themes/` of `--config PATH`) validate names strictly (`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`,
+  rejecting `..` and path separators), skip symlinks during discovery, and are read via
+  regular-file open capped at 64 KiB. Invalid keys or colors are ignored with a sanitized
+  warning.
 
-Planned features that change this model (AI explanations) will be opt-in and documented
-here before they ship.
+- **Opt-in AI explanations (Gemini API) & informed consent.** Zero network requests are
+  made unless you explicitly invoke an AI command (`ge`, `Space a`, `Space A`, `Space q`,
+  or `Space m`). Before the first transmission for a repository, srcscope checks the
+  canonical-path denylist (`.env*`, private keys/keystores, config/data files matching
+  secret/credential patterns, plus optional `.srcscopeaiignore`), builds and redacts the
+  context locally (unconditional PEM keys, common API token prefixes, JWTs, and
+  credentialed URLs; name-gated high-entropy tokens; git history excluded), and shows the
+  exact context manifest (files, counts, redactions, host, and model) for approval
+  (`Always`, `This session`, or `Cancel`). Persistent approvals are stored fail-closed
+  with `0600` permissions in `$XDG_STATE_HOME/srcscope/ai_consent.json`.
+- **AI transport, credentials & prompt-injection fencing.** API keys resolve in order
+  `GEMINI_API_KEY` > `[ai].api_key_cmd` (tokenized directly via `shlex`, never a shell,
+  5 s timeout, 4 KiB stdout cap, stderr discarded) > `[ai].api_key` (written atomically at
+  `0600` via targeted key patching; env-sourced keys are never written to disk unless you
+  explicitly enter a key in the masked Settings field, whose draft buffer is zeroized on
+  drop). Keys are sent strictly in the `x-goog-api-key` header (never in URL queries),
+  HTTP redirects are disabled (`max_redirects(0)`), non-loopback `base_url` values require
+  `https://` unless `allow_insecure_http = true`, embedded credentials/queries/fragments
+  in `base_url` are rejected, model IDs are strictly validated, and SSE lines / model
+  lists are capped at 4 MiB (error bodies at 64 KiB). Source snippets are fenced inside
+  per-request 128-bit CSPRNG-nonced `<untrusted_code_{nonce}>` tags, `thought: true` parts
+  are not rendered into the transcript, and all rendered Markdown passes through the same
+  ANSI/control/BiDi sanitizer before reaching the terminal.
 
 ## Reporting a vulnerability
 

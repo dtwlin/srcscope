@@ -8,7 +8,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::{App, AppEvent, Focus, HitTarget, Level, Overlay};
 use crate::index::arena;
 use crate::nav::buffer::SourceBuffer;
-use crate::tui::theme::{THEME_NAMES, Theme};
 use crate::tui::view::Cursor;
 
 #[derive(Clone, Debug)]
@@ -17,7 +16,7 @@ pub struct PickItem {
     pub detail: String,
     pub path: Option<PathBuf>,
     pub pos: Option<(usize, usize)>,
-    pub theme: Option<&'static str>,
+    pub theme: Option<String>,
     pub matches: Vec<usize>,
 }
 
@@ -40,7 +39,7 @@ pub struct Picker {
     pub req: u64,
     pub busy: bool,
     pub preview_scroll: isize,
-    pub original_theme: Option<&'static str>,
+    pub original_theme: Option<String>,
 }
 
 /// The file shown in the picker's preview pane.
@@ -149,22 +148,26 @@ impl App {
                 ("Outline".to_string(), items)
             }
             PickerKind::Themes => {
-                let items = THEME_NAMES
-                    .iter()
-                    .map(|t| PickItem {
-                        label: t.to_string(),
-                        detail: String::new(),
-                        path: None,
-                        pos: None,
-                        theme: Some(t),
-                        matches: Vec::new(),
+                let items = self
+                    .available_themes()
+                    .into_iter()
+                    .map(|t| {
+                        let detail = if t == self.theme.name { "active".into() } else { String::new() };
+                        PickItem {
+                            label: t.clone(),
+                            detail,
+                            path: None,
+                            pos: None,
+                            theme: Some(t),
+                            matches: Vec::new(),
+                        }
                     })
                     .collect();
-                ("Theme (Enter keeps it for this session)".to_string(), items)
+                ("Theme".to_string(), items)
             }
             PickerKind::Definitions => return,
         };
-        let original_theme = (kind == PickerKind::Themes).then_some(self.theme.name);
+        let original_theme = (kind == PickerKind::Themes).then(|| self.theme.name.clone());
         self.overlay = Some(Overlay::Picker(Picker {
             kind,
             title,
@@ -301,9 +304,12 @@ impl App {
     }
 
     pub(super) fn picker_preview_theme(&mut self) {
-        let Some(Overlay::Picker(p)) = &self.overlay else { return };
-        if let Some(name) = p.items.get(p.sel).and_then(|i| i.theme) {
-            let (theme, _) = Theme::named(name, self.color_mode);
+        let name = match &self.overlay {
+            Some(Overlay::Picker(p)) => p.items.get(p.sel).and_then(|i| i.theme.clone()),
+            _ => None,
+        };
+        if let Some(name) = name {
+            let (theme, _) = self.resolve_theme(&name);
             self.theme = theme;
             self.theme_gen += 1;
         }
@@ -317,12 +323,13 @@ impl App {
         let n = p.items.len();
         match key.code {
             KeyCode::Esc | KeyCode::Char('c') if key.code == KeyCode::Esc || ctrl => {
-                if let Some(t) = p.original_theme {
-                    let (theme, _) = Theme::named(t, self.color_mode);
+                let orig = p.original_theme.clone();
+                self.overlay = None;
+                if let Some(t) = orig {
+                    let (theme, _) = self.resolve_theme(&t);
                     self.theme = theme;
                     self.theme_gen += 1;
                 }
-                self.overlay = None;
                 if let Some(c) = self.fuzzy_cancel.take() {
                     c.store(true, Ordering::Relaxed);
                 }
@@ -372,13 +379,13 @@ impl App {
         let Some(Overlay::Picker(p)) = self.overlay.take() else { return };
         let Some(item) = p.items.get(p.sel).cloned() else {
             if let Some(orig) = p.original_theme {
-                self.theme = Theme::named(orig, self.color_mode).0;
+                self.theme = self.resolve_theme(&orig).0;
                 self.theme_gen += 1;
             }
             return;
         };
         if let Some(t) = item.theme {
-            self.set_theme(t);
+            self.set_theme(&t);
             return;
         }
         if let Some(path) = item.path {

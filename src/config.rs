@@ -1,13 +1,27 @@
 //! User configuration (`$XDG_CONFIG_HOME/srcscope/config.toml`) and XDG paths.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, Read};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Deserializer};
+use zeroize::Zeroize;
 
 use crate::model::{MacroRule, default_macro_rules};
-use crate::util::cpu_count;
+use crate::util::{cpu_count, write_private_atomic};
+
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+pub const DEFAULT_CONTEXT_BUDGET_CHARS: usize = 28_000;
+pub const MIN_CONTEXT_BUDGET_CHARS: usize = 4_000;
+pub const MAX_CONTEXT_BUDGET_CHARS: usize = 120_000;
+pub const DEFAULT_AI_TEMPERATURE: f32 = 0.2;
+const API_KEY_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const API_KEY_CMD_MAX_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +31,7 @@ pub struct Config {
     pub index: IndexConfig,
     pub performance: PerformanceConfig,
     pub lsp: LspConfig,
+    pub ai: AiConfig,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -40,6 +55,8 @@ pub struct UiConfig {
     /// Mouse support (wheel, click, drag-select). While on, the terminal's own
     /// click-drag selection needs a modifier (usually Shift). Toggle at runtime: `:mouse`.
     pub mouse: bool,
+    /// Per-token/slot color overrides (e.g. `keyword = "#ff79c6 bold"`, `bg = "#101018"`).
+    pub theme_overrides: HashMap<String, String>,
 }
 
 impl Default for UiConfig {
@@ -51,6 +68,7 @@ impl Default for UiConfig {
             tab_width: 4,
             sticky_headers: true,
             mouse: true,
+            theme_overrides: HashMap::new(),
         }
     }
 }
@@ -144,6 +162,406 @@ pub struct LspServerOverride {
     pub initialization_options: Option<toml::Value>,
 }
 
+/// Where the active Gemini API key comes from, in precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiKeySource {
+    Env,
+    Command,
+    Config,
+    Missing,
+}
+
+impl ApiKeySource {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApiKeySource::Env => "env GEMINI_API_KEY",
+            ApiKeySource::Command => "api_key_cmd",
+            ApiKeySource::Config => "config.toml",
+            ApiKeySource::Missing => "not set",
+        }
+    }
+}
+
+/// Gemini API settings (read only from user-global `config.toml` or `--config`).
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AiConfig {
+    /// Gemini API key saved in user config (`0o600`). Prefer `GEMINI_API_KEY` or `api_key_cmd`.
+    #[serde(default, deserialize_with = "deserialize_opt_secret")]
+    pub api_key: Option<SecretString>,
+    /// Direct `argv` command (tokenized via `shlex::split`, never a shell) that prints the
+    /// API key to stdout. Runs off the UI thread with a 5s timeout.
+    pub api_key_cmd: Option<String>,
+    /// Selected Gemini model ID (no hardcoded default; pick via `Space m` / `:model`).
+    pub model: Option<String>,
+    /// Base URL for the Gemini REST API (default `https://generativelanguage.googleapis.com`).
+    pub base_url: Option<String>,
+    /// Allow plain `http://` for non-loopback `base_url` (e.g. trusted internal proxy).
+    pub allow_insecure_http: bool,
+    /// Character budget for Turn-1 code context (default 28_000, clamped 4_000..=120_000).
+    pub context_budget_chars: usize,
+    /// Sampling temperature (default 0.2, clamped 0.0..=2.0).
+    pub temperature: f32,
+    /// Optional cap on `generationConfig.maxOutputTokens`.
+    pub max_output_tokens: Option<u32>,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        AiConfig {
+            api_key: None,
+            api_key_cmd: None,
+            model: None,
+            base_url: None,
+            allow_insecure_http: false,
+            context_budget_chars: DEFAULT_CONTEXT_BUDGET_CHARS,
+            temperature: DEFAULT_AI_TEMPERATURE,
+            max_output_tokens: None,
+        }
+    }
+}
+
+impl Clone for AiConfig {
+    fn clone(&self) -> Self {
+        AiConfig {
+            api_key: self.api_key.as_ref().map(|s| SecretString::from(s.expose_secret().to_owned())),
+            api_key_cmd: self.api_key_cmd.clone(),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            allow_insecure_http: self.allow_insecure_http,
+            context_budget_chars: self.context_budget_chars,
+            temperature: self.temperature,
+            max_output_tokens: self.max_output_tokens,
+        }
+    }
+}
+
+impl fmt::Debug for AiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AiConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_cmd", &self.api_key_cmd)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("context_budget_chars", &self.context_budget_chars)
+            .field("temperature", &self.temperature)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .finish()
+    }
+}
+
+fn deserialize_opt_secret<'de, D>(de: D) -> Result<Option<SecretString>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(de)?;
+    Ok(opt.and_then(|mut s| {
+        let trimmed = s.trim().to_owned();
+        s.zeroize();
+        if trimmed.is_empty() { None } else { Some(SecretString::from(trimmed)) }
+    }))
+}
+
+impl AiConfig {
+    pub fn clamped_context_budget(&self) -> usize {
+        self.context_budget_chars.clamp(MIN_CONTEXT_BUDGET_CHARS, MAX_CONTEXT_BUDGET_CHARS)
+    }
+
+    pub fn clamped_temperature(&self) -> f32 {
+        if self.temperature.is_finite() { self.temperature.clamp(0.0, 2.0) } else { DEFAULT_AI_TEMPERATURE }
+    }
+
+    pub fn effective_base_url(&self) -> Result<String, String> {
+        let raw = self.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_GEMINI_BASE_URL);
+        validate_base_url(raw, self.allow_insecure_http)
+    }
+
+    pub fn has_saved_key(&self) -> bool {
+        self.api_key.as_ref().is_some_and(|s| !s.expose_secret().trim().is_empty())
+    }
+
+    pub fn has_key_cmd(&self) -> bool {
+        self.api_key_cmd.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn key_source(&self) -> ApiKeySource {
+        let env = std::env::var("GEMINI_API_KEY").ok();
+        let src = self.key_source_with_env(env.as_deref());
+        if let Some(mut s) = env {
+            s.zeroize();
+        }
+        src
+    }
+
+    pub fn key_source_with_env(&self, env_key: Option<&str>) -> ApiKeySource {
+        if env_key.is_some_and(|s| !s.trim().is_empty()) {
+            ApiKeySource::Env
+        } else if self.has_key_cmd() {
+            ApiKeySource::Command
+        } else if self.has_saved_key() {
+            ApiKeySource::Config
+        } else {
+            ApiKeySource::Missing
+        }
+    }
+
+    /// Masked tail of the saved key (`••••a1b2`), never exposing the full secret.
+    pub fn saved_key_hint(&self) -> Option<String> {
+        let s = self.api_key.as_ref()?.expose_secret().trim();
+        if s.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = s.chars().collect();
+        if chars.len() <= 4 {
+            Some("••••".into())
+        } else {
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            Some(format!("••••{tail}"))
+        }
+    }
+
+    /// Resolves the active Gemini API key (`GEMINI_API_KEY` > `api_key_cmd` > `config.toml`).
+    /// Call off the UI thread because `api_key_cmd` may spawn a subprocess (5s timeout).
+    pub fn resolve_api_key(&self) -> Result<Option<(SecretString, ApiKeySource)>, String> {
+        let env = std::env::var("GEMINI_API_KEY").ok();
+        let res = self.resolve_api_key_with_env(env.as_deref());
+        if let Some(mut s) = env {
+            s.zeroize();
+        }
+        res
+    }
+
+    pub fn resolve_api_key_with_env(
+        &self,
+        env_key: Option<&str>,
+    ) -> Result<Option<(SecretString, ApiKeySource)>, String> {
+        if let Some(v) = env_key.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Some((SecretString::from(v.to_owned()), ApiKeySource::Env)));
+        }
+        if let Some(cmd) = self.api_key_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let key = run_api_key_cmd(cmd)?;
+            return Ok(Some((key, ApiKeySource::Command)));
+        }
+        if let Some(saved) = &self.api_key {
+            let v = saved.expose_secret().trim();
+            if !v.is_empty() {
+                return Ok(Some((SecretString::from(v.to_owned()), ApiKeySource::Config)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolves the active model ID (`--ai-model` > `SRCSCOPE_AI_MODEL` > `config.toml`).
+    pub fn resolve_model(&self, cli_model: Option<&str>) -> Result<Option<String>, String> {
+        let env = std::env::var("SRCSCOPE_AI_MODEL").ok();
+        self.resolve_model_with_env(cli_model, env.as_deref())
+    }
+
+    pub fn resolve_model_with_env(
+        &self,
+        cli_model: Option<&str>,
+        env_model: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let chosen = cli_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_model.map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        match chosen {
+            Some(raw) => normalize_model_id(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Validates and normalizes a Gemini model ID, stripping an optional `models/` prefix.
+/// Enforces `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` and rejects `..` to prevent URL path
+/// traversal or query injection.
+pub fn normalize_model_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("models/").unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err("model ID cannot be empty".into());
+    }
+    if stripped.len() > 128 {
+        return Err("model ID is too long (max 128 chars)".into());
+    }
+    let bytes = stripped.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!("invalid model ID '{stripped}': must start with a letter or digit"));
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) || stripped.contains("..") {
+        return Err(format!("invalid model ID '{stripped}': allowed characters are A-Z, a-z, 0-9, '.', '_', '-'"));
+    }
+    Ok(stripped.to_string())
+}
+
+/// Validates a Gemini API base URL, rejecting non-HTTP(S) schemes, embedded credentials,
+/// query strings (e.g. `?key=`), fragments, and non-loopback plain HTTP unless permitted.
+pub fn validate_base_url(raw: &str, allow_insecure_http: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("base_url cannot be empty".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid base_url: {e}"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" => {
+            let host = parsed.host_str().ok_or_else(|| "base_url is missing a host".to_string())?;
+            if !allow_insecure_http && !is_loopback_host(host) {
+                return Err("non-loopback base_url must use https:// (or set allow_insecure_http = true)".into());
+            }
+        }
+        other => return Err(format!("unsupported base_url scheme '{other}' (expected https:// or http://)")),
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("base_url must not contain embedded credentials".into());
+    }
+    if parsed.query().is_some() {
+        return Err("base_url must not contain a query string (use x-goog-api-key header, never ?key=)".into());
+    }
+    if parsed.fragment().is_some() {
+        return Err("base_url must not contain a URL fragment".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("base_url is missing a host".into());
+    }
+    Ok(trimmed.trim_end_matches('/').to_string())
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Executes `api_key_cmd` directly (no shell), capped at 4 KiB stdout and 5s wall-clock time,
+/// killing and reaping the child on timeout. Stderr is discarded and stdout is never logged.
+pub fn run_api_key_cmd(cmd_line: &str) -> Result<SecretString, String> {
+    let tokens = shlex::split(cmd_line).ok_or_else(|| "api_key_cmd has unmatched quotes".to_string())?;
+    let (prog, args) = tokens.split_first().ok_or_else(|| "api_key_cmd is empty".to_string())?;
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("api_key_cmd '{prog}' failed to start: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| "api_key_cmd stdout unavailable".to_string())?;
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut limited = (&mut stdout).take(API_KEY_CMD_MAX_BYTES as u64 + 1);
+        limited.read_to_end(&mut buf)?;
+        Ok(buf)
+    });
+    let deadline = Instant::now() + API_KEY_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err("api_key_cmd timed out after 5s".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("api_key_cmd wait error: {e}"));
+            }
+        }
+    };
+    let mut raw = reader
+        .join()
+        .map_err(|_| "api_key_cmd reader thread panicked".to_string())?
+        .map_err(|e| format!("api_key_cmd read error: {e}"))?;
+    if raw.len() > API_KEY_CMD_MAX_BYTES {
+        raw.zeroize();
+        return Err("api_key_cmd output exceeded 4 KiB limit".into());
+    }
+    if !status.success() {
+        raw.zeroize();
+        return Err(format!("api_key_cmd exited with status {}", status.code().unwrap_or(-1)));
+    }
+    let mut text = String::from_utf8(raw).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        bytes.zeroize();
+        "api_key_cmd output was not valid UTF-8".to_string()
+    })?;
+    let trimmed = text.lines().next().unwrap_or("").trim().to_owned();
+    text.zeroize();
+    if trimmed.is_empty() {
+        return Err("api_key_cmd produced an empty key".into());
+    }
+    Ok(SecretString::from(trimmed))
+}
+
+/// Active config file path (`--config PATH` if set, else `$XDG_CONFIG_HOME/srcscope/config.toml`).
+pub fn active_config_path(path_override: Option<&Path>) -> Option<PathBuf> {
+    match path_override {
+        Some(p) => Some(p.to_path_buf()),
+        None => config_dir().map(|d| d.join("config.toml")),
+    }
+}
+
+/// Directory containing custom `<name>.toml` themes (sibling of `--config PATH` when set,
+/// else `$XDG_CONFIG_HOME/srcscope/themes`).
+pub fn themes_dir(path_override: Option<&Path>) -> Option<PathBuf> {
+    match path_override {
+        Some(p) => p.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| d.join("themes")),
+        None => config_dir().map(|d| d.join("themes")),
+    }
+}
+
+/// Patches only the requested `(section, key, value)` entries in `path` and writes atomically
+/// with mode `0o600`. Existing unrelated sections and keys (such as `[ai].api_key` when saving
+/// `[ai].model`) are preserved untouched. Fails rather than overwriting a syntactically invalid file.
+pub fn patch_toml_file(path: &Path, edits: &[(&str, &str, Option<toml::Value>)]) -> io::Result<()> {
+    let mut table = match std::fs::read_to_string(path) {
+        Ok(mut text) => {
+            let parsed = text.parse::<toml::Table>().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            text.zeroize();
+            parsed?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => toml::Table::new(),
+        Err(e) => return Err(e),
+    };
+    for (section, key, val) in edits {
+        match val {
+            Some(v) => {
+                let entry =
+                    table.entry((*section).to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                let toml::Value::Table(sec) = entry else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("config key '{section}' is not a table"),
+                    ));
+                };
+                sec.insert((*key).to_string(), v.clone());
+            }
+            None => {
+                if let Some(toml::Value::Table(sec)) = table.get_mut(*section) {
+                    sec.remove(*key);
+                    if sec.is_empty() {
+                        table.remove(*section);
+                    }
+                }
+            }
+        }
+    }
+    let mut serialized = toml::to_string_pretty(&table).map_err(io::Error::other)?;
+    let res = write_private_atomic(path, serialized.as_bytes());
+    serialized.zeroize();
+    res
+}
+
 /// Loads the config file. A missing file yields defaults. Problems never discard the whole
 /// file: a TOML syntax error falls back to defaults, while an unknown section or key, or an
 /// invalid value, is skipped and every other setting is kept. Returns the configuration and
@@ -192,6 +610,21 @@ pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
         }
         let mut kept = toml::Table::new();
         for (key, value) in entries {
+            if section == "ui"
+                && key == "theme_overrides"
+                && let toml::Value::Table(overrides) = value
+            {
+                let mut kept_ov = toml::Table::new();
+                for (ok, ov) in overrides {
+                    if let toml::Value::String(s) = ov {
+                        kept_ov.insert(ok, toml::Value::String(s));
+                    } else {
+                        warnings.push(format!("config.toml: [ui.theme_overrides] {ok}: expected string; ignored"));
+                    }
+                }
+                kept.insert(key, toml::Value::Table(kept_ov));
+                continue;
+            }
             if section == "lsp"
                 && key == "servers"
                 && let toml::Value::Table(servers) = value
@@ -233,7 +666,26 @@ pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
         clean.insert(section, toml::Value::Table(kept));
     }
     match Config::deserialize(clean) {
-        Ok(cfg) => (cfg, warnings),
+        Ok(mut cfg) => {
+            if let Some(m) = cfg.ai.model.clone() {
+                match normalize_model_id(&m) {
+                    Ok(norm) => cfg.ai.model = Some(norm),
+                    Err(e) => {
+                        warnings.push(format!("config.toml: [ai] model: {e}; ignored"));
+                        cfg.ai.model = None;
+                    }
+                }
+            }
+            if let Some(u) = cfg.ai.base_url.clone() {
+                if u.trim().is_empty() {
+                    cfg.ai.base_url = None;
+                } else if let Err(e) = validate_base_url(&u, cfg.ai.allow_insecure_http) {
+                    warnings.push(format!("config.toml: [ai] base_url: {e}; ignored"));
+                    cfg.ai.base_url = None;
+                }
+            }
+            (cfg, warnings)
+        }
         Err(e) => {
             warnings.push(format!("config.toml ignored: {}", first_line(&e)));
             (Config::default(), warnings)

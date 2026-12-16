@@ -26,6 +26,11 @@ impl App {
             Some(Overlay::Help { .. }) => return self.help_key(key),
             Some(Overlay::LspStatus { .. }) => return self.lsp_status_key(key),
             Some(Overlay::ConfirmExport(_)) => return self.confirm_export_key(key),
+            Some(Overlay::ModelPicker(_)) => return self.model_picker_key(key),
+            Some(Overlay::ConfirmAiSend(_)) => return self.confirm_ai_key(key),
+            Some(Overlay::Settings(_)) => return self.settings_key(key),
+            Some(Overlay::GraphCanvas(_)) => return self.graph_canvas_key(key),
+            Some(Overlay::ContextMenu(_)) => return self.context_menu_key(key),
             Some(Overlay::Hover(h)) if h.focused => return self.hover_key(key),
             Some(Overlay::Hover(_)) => {
                 let is_k = key.code == KeyCode::Char('K') && self.keys.is_idle();
@@ -45,6 +50,7 @@ impl App {
             let handled = match self.focus {
                 Focus::Drawer if self.layout.drawer => self.drawer_key(key),
                 Focus::Sidebar if self.layout.sidebar => self.sidebar_key(key),
+                Focus::Ai if self.layout.ai => self.ai_panel_key(key),
                 _ => false,
             };
             if handled {
@@ -63,7 +69,7 @@ impl App {
         }
     }
 
-    fn do_action(&mut self, action: Action, count: Option<usize>) {
+    pub(super) fn do_action(&mut self, action: Action, count: Option<usize>) {
         let n = count.unwrap_or(1);
         match action {
             Action::Move(m) => {
@@ -90,6 +96,8 @@ impl App {
             Action::CallGraph => self.open_call_graph(None),
             Action::UmlSymbol => self.open_uml_symbol(),
             Action::UmlFile => self.open_uml_file(),
+            Action::GraphCanvas => self.open_graph_canvas(),
+            Action::OpenSettings => self.open_settings(),
             Action::ToggleBlame => self.toggle_blame(),
             Action::ShowCommit => self.show_commit_for_cursor(),
             Action::TrustWorkspace => self.cmd_trust(""),
@@ -125,7 +133,7 @@ impl App {
             Action::PrevHit => self.step_hit(-1),
             Action::SearchPrompt(fwd) => {
                 self.cancel_cursor_lsp_requests();
-                self.prompt = Some(Prompt { kind: PromptKind::Search(fwd), text: String::new() });
+                self.prompt = Some(Prompt::new(PromptKind::Search(fwd)));
             }
             Action::SearchNext => self.search_step(true, n),
             Action::SearchPrev => self.search_step(false, n),
@@ -146,9 +154,14 @@ impl App {
                 self.cancel_cursor_lsp_requests();
                 self.open_picker(PickerKind::Themes);
             }
+            Action::AiExplain => self.ai_explain(),
+            Action::AiExplainFile => self.ai_explain_file(),
+            Action::AiAsk => self.ai_open_question_input(),
+            Action::AiModelPicker => self.open_model_picker(false),
+            Action::AiTogglePanel => self.toggle_ai_panel(),
             Action::GrepPrompt => {
                 self.cancel_cursor_lsp_requests();
-                self.prompt = Some(Prompt { kind: PromptKind::Grep, text: String::new() });
+                self.prompt = Some(Prompt::new(PromptKind::Grep));
             }
             Action::Visual(linewise) => {
                 self.code.visual = match self.code.visual {
@@ -167,6 +180,8 @@ impl App {
                 self.layout.zoom = !self.layout.zoom;
             }
             Action::Resize(c) => match c {
+                '<' if self.focus == Focus::Ai => self.layout.ai_width = self.layout.ai_width.saturating_sub(4).max(36),
+                '>' if self.focus == Focus::Ai => self.layout.ai_width = (self.layout.ai_width + 4).min(100),
                 '<' => self.layout.sidebar_width = self.layout.sidebar_width.saturating_sub(4).max(16),
                 '>' => self.layout.sidebar_width = (self.layout.sidebar_width + 4).min(80),
                 '+' => self.layout.drawer_height = (self.layout.drawer_height + 2).min(60),
@@ -187,7 +202,7 @@ impl App {
             Action::Edit => self.request_editor(),
             Action::Command => {
                 self.cancel_cursor_lsp_requests();
-                self.prompt = Some(Prompt { kind: PromptKind::Command, text: String::new() });
+                self.prompt = Some(Prompt::new(PromptKind::Command));
             }
             Action::Help => {
                 self.cancel_cursor_lsp_requests();
@@ -202,6 +217,8 @@ impl App {
                 } else if self.layout.preview {
                     self.layout.preview = false;
                     self.cancel_lsp_preview();
+                } else if self.layout.ai {
+                    self.close_ai_panel();
                 } else {
                     self.toast(Level::Info, "read-only viewer: press :q or ZQ to quit".into());
                 }
@@ -213,6 +230,9 @@ impl App {
                     if let Some(s) = &mut self.search {
                         s.show = false;
                     }
+                } else if self.ai.busy {
+                    self.ai_cancel();
+                    self.toast(Level::Info, "AI request cancelled".into());
                 } else {
                     self.focus = Focus::Code;
                 }
@@ -221,9 +241,6 @@ impl App {
                 self.cancel_jobs();
                 self.code.visual = None;
                 self.focus = Focus::Code;
-            }
-            Action::Later(what, m) => {
-                self.toast(Level::Info, format!("{what} arrives in milestone {m}; not in this build"))
             }
         }
         self.preview_touch();
@@ -253,6 +270,7 @@ impl App {
         self.blame.enabled = false;
         self.blame.clear_cache();
         self.cancel_lsp_requests();
+        self.ai_cancel();
     }
 
     // ----- motions ---------------------------------------------------------------------
@@ -416,6 +434,8 @@ impl App {
     // ----- panes -------------------------------------------------------------------------
 
     fn toggle_sidebar(&mut self, tab: SideTab) {
+        // Explicit user toggle supersedes any prior auto-collapse done when opening AI.
+        self.layout.sidebar_before_ai = None;
         if self.layout.sidebar && self.layout.side_tab == tab {
             self.layout.sidebar = false;
             if self.focus == Focus::Sidebar {
@@ -443,22 +463,31 @@ impl App {
                 self.layout.drawer = true;
                 self.focus = Focus::Drawer;
             }
-            _ => self.toast(Level::Info, "AI panel arrives in milestone 4; not in this build".into()),
+            4 => self.open_ai_panel(true),
+            _ => {}
         }
     }
 
     fn focus_dir(&mut self, d: char) {
         let next = match (d, self.focus) {
             ('h', Focus::Code) if self.layout.sidebar => Focus::Sidebar,
+            ('l', Focus::Code) if self.layout.ai => Focus::Ai,
+            ('h', Focus::Ai) => Focus::Code,
+            ('k', Focus::Ai) if self.last_width < super::ai::AI_SIDE_MIN_TOTAL_WIDTH => Focus::Code,
+            ('j', Focus::Code) if self.layout.ai && self.last_width < super::ai::AI_SIDE_MIN_TOTAL_WIDTH => Focus::Ai,
             ('l', Focus::Sidebar) => Focus::Code,
             ('j', Focus::Code) if self.layout.drawer => Focus::Drawer,
             ('k', Focus::Drawer) => Focus::Code,
             ('h', Focus::Drawer) if self.layout.sidebar => Focus::Sidebar,
+            ('l', Focus::Drawer) if self.layout.ai => Focus::Ai,
             ('l', Focus::Drawer) => Focus::Code,
             (_, f) => f,
         };
         if next != Focus::Code && self.focus == Focus::Code {
             self.cancel_cursor_lsp_requests();
+        }
+        if next != Focus::Ai {
+            self.ai.input_focused = false;
         }
         self.focus = next;
     }
@@ -472,10 +501,16 @@ impl App {
         if self.layout.drawer {
             order.push(Focus::Drawer);
         }
+        if self.layout.ai {
+            order.push(Focus::Ai);
+        }
         let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = order[(i + 1) % order.len()];
         if next != Focus::Code && self.focus == Focus::Code {
             self.cancel_cursor_lsp_requests();
+        }
+        if next != Focus::Ai {
+            self.ai.input_focused = false;
         }
         self.focus = next;
     }

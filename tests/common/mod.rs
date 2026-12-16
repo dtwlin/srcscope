@@ -54,9 +54,11 @@ pub fn fixture(open: &str) -> Fixture {
     let opts = AppOptions {
         target,
         cfg: Config::default(),
+        config_path: None,
         config_error: None,
         editor: Some("true".into()),
         theme: Some("tokyonight".into()),
+        ai_model: None,
         reindex: false,
         width: 160,
         data_dir: Some(data.path().to_path_buf()),
@@ -147,6 +149,11 @@ impl Fixture {
     pub fn click(&mut self, x: u16, y: u16) {
         self.mouse(MouseEventKind::Down(MouseButton::Left), x, y, KeyModifiers::NONE);
         self.mouse(MouseEventKind::Up(MouseButton::Left), x, y, KeyModifiers::NONE);
+    }
+
+    pub fn right_click(&mut self, x: u16, y: u16) {
+        self.mouse(MouseEventKind::Down(MouseButton::Right), x, y, KeyModifiers::NONE);
+        self.mouse(MouseEventKind::Up(MouseButton::Right), x, y, KeyModifiers::NONE);
     }
 
     pub fn wheel(&mut self, down: bool, x: u16, y: u16) {

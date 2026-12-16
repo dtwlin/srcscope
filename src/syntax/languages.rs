@@ -49,6 +49,32 @@ pub fn from_extension(ext: &str) -> Option<LanguageId> {
     })
 }
 
+/// Maps a Markdown fenced code block info string (e.g. `rust`, `c++`, `py`, `aarch64`) to a
+/// supported [`LanguageId`], falling back to [`LanguageId::PlainText`].
+pub fn from_fence_tag(info: &str) -> LanguageId {
+    let tag = info.split(|c: char| c.is_whitespace() || c == ',' || c == '{').next().unwrap_or("").trim();
+    if tag.is_empty() {
+        return LanguageId::PlainText;
+    }
+    let lower = tag.to_ascii_lowercase();
+    if let Some(lang) = from_extension(&lower) {
+        return lang;
+    }
+    match lower.as_str() {
+        "rust" => LanguageId::Rust,
+        "cpp" | "c++" | "cxx" => LanguageId::Cpp,
+        "golang" => LanguageId::Go,
+        "python" | "python3" | "py3" => LanguageId::Python,
+        "typescript" => LanguageId::TypeScript,
+        "javascript" | "node" | "jsx" => LanguageId::JavaScript,
+        "shell" | "console" | "sh" => LanguageId::Bash,
+        "assembly" | "nasm" | "gas" | "x86" | "x86asm" | "x86_64" | "arm" | "armasm" | "aarch64" | "riscv" => {
+            LanguageId::Assembly
+        }
+        _ => LanguageId::PlainText,
+    }
+}
+
 fn from_shebang(head: &[u8]) -> Option<LanguageId> {
     let first = head.split(|&b| b == b'\n').next()?;
     let line = std::str::from_utf8(first).ok()?.trim();
