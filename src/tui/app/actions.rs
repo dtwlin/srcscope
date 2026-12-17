@@ -63,6 +63,7 @@ impl App {
             Resolved::Action(a, count) => {
                 if self.focus != Focus::Code && is_code_action(&a) {
                     self.focus = Focus::Code;
+                    self.ai.input_focused = false;
                 }
                 self.do_action(a, count);
             }
@@ -456,12 +457,17 @@ impl App {
                 self.cancel_cursor_lsp_requests();
                 self.layout.sidebar = true;
                 self.focus = Focus::Sidebar;
+                self.ai.input_focused = false;
             }
-            2 => self.focus = Focus::Code,
+            2 => {
+                self.focus = Focus::Code;
+                self.ai.input_focused = false;
+            }
             3 => {
                 self.cancel_cursor_lsp_requests();
                 self.layout.drawer = true;
                 self.focus = Focus::Drawer;
+                self.ai.input_focused = false;
             }
             4 => self.open_ai_panel(true),
             _ => {}
@@ -524,7 +530,7 @@ impl App {
             .unwrap_or(usize::MAX);
         let Some(Overlay::Help { scroll }) = &mut self.overlay else { return };
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let down = |s: usize, n: usize| (s + n).min(max);
+        let down = |s: usize, n: usize| s.saturating_add(n).min(max);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::F(1) => self.overlay = None,
             KeyCode::Char('j') | KeyCode::Down => *scroll = down(*scroll, 1),
@@ -549,9 +555,9 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
-            KeyCode::Char('j') | KeyCode::Down => h.scroll = (h.scroll + 1).min(max),
+            KeyCode::Char('j') | KeyCode::Down => h.scroll = h.scroll.saturating_add(1).min(max),
             KeyCode::Char('k') | KeyCode::Up => h.scroll = h.scroll.saturating_sub(1),
-            KeyCode::Char('d') if ctrl => h.scroll = (h.scroll + 8).min(max),
+            KeyCode::Char('d') if ctrl => h.scroll = h.scroll.saturating_add(8).min(max),
             KeyCode::Char('u') if ctrl => h.scroll = h.scroll.saturating_sub(8),
             _ => {}
         }

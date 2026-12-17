@@ -20,7 +20,7 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Proxy};
 use url::form_urlencoded;
 
-use crate::ai::{AiProviderClient, FinishReason, ModelInfo, StreamEvent, StreamRequest};
+use crate::ai::{AiProviderClient, CancelToken, FinishReason, ModelInfo, StreamEvent, StreamRequest};
 use crate::config::{is_loopback_host, normalize_model_id, validate_base_url};
 use crate::text;
 
@@ -28,6 +28,13 @@ const MAX_MODEL_PAGES: usize = 5;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_MODELS_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+/// Hard cap on total SSE wire bytes read per AI reply (guards against hostile comment/thought floods).
+const MAX_SSE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on total SSE events processed per AI reply.
+const MAX_SSE_TOTAL_EVENTS: usize = 100_000;
+/// Hard cap on cumulative streamed text bytes per AI reply (guards against runaway/malicious servers).
+pub const MAX_STREAM_REPLY_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct GeminiClient;
@@ -53,7 +60,8 @@ impl GeminiClient {
             .proxy(proxy)
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_resolve(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_send_request(Some(Duration::from_secs(15)))
             .timeout_send_body(Some(Duration::from_secs(30)));
         if streaming {
@@ -73,26 +81,42 @@ impl AiProviderClient for GeminiClient {
         base_url: &str,
         allow_insecure_http: bool,
         api_key: &SecretString,
+        cancel: &Arc<CancelToken>,
     ) -> Result<Vec<ModelInfo>, String> {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         let base = validate_base_url(base_url, allow_insecure_http)?;
         let agent = Self::build_agent(&base, false);
+        let shutdown_agent = agent.clone();
+        let _cancel_guard = cancel.on_cancel(move || shutdown_agent.shutdown());
         let mut out: Vec<ModelInfo> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut page_token: Option<String> = None;
 
         for _ in 0..MAX_MODEL_PAGES {
+            if cancel.is_cancelled() {
+                return Ok(Vec::new());
+            }
             let mut url = format!("{base}/v1beta/models?pageSize=100");
             if let Some(tok) = &page_token {
                 let encoded: String = form_urlencoded::byte_serialize(tok.as_bytes()).collect();
                 url.push_str("&pageToken=");
                 url.push_str(&encoded);
             }
-            let resp = agent
+            let resp = match agent
                 .get(&url)
                 .header("x-goog-api-key", api_key.expose_secret())
                 .header("accept", "application/json")
                 .call()
-                .map_err(|e| format!("failed to list Gemini models: {}", sanitize_transport_err(&e)))?;
+            {
+                Ok(r) => r,
+                Err(_) if cancel.is_cancelled() => return Ok(Vec::new()),
+                Err(e) => return Err(format!("failed to list Gemini models: {}", sanitize_transport_err(&e))),
+            };
+            if cancel.is_cancelled() {
+                return Ok(Vec::new());
+            }
             let status = resp.status().as_u16();
             if !(200..=299).contains(&status) {
                 let body = read_bounded_string(resp.into_body().into_reader(), MAX_ERROR_BODY_BYTES);
@@ -147,42 +171,63 @@ impl AiProviderClient for GeminiClient {
     fn stream_generate(
         &self,
         req: &StreamRequest<'_>,
-        cancel: &AtomicBool,
+        cancel: &Arc<CancelToken>,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<(), String> {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Ok(());
         }
         let base = validate_base_url(req.base_url, req.allow_insecure_http)?;
         let model = normalize_model_id(req.model)?;
         let url = format!("{base}/v1beta/models/{model}:streamGenerateContent?alt=sse");
         let agent = Self::build_agent(&base, true);
-        let resp = agent
+        let shutdown_agent = agent.clone();
+        let _cancel_guard = cancel.on_cancel(move || shutdown_agent.shutdown());
+        let resp = match agent
             .post(&url)
             .header("x-goog-api-key", req.api_key.expose_secret())
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
             .send(req.payload_json.as_bytes())
-            .map_err(|e| format!("Gemini request failed: {}", sanitize_transport_err(&e)))?;
-        if cancel.load(Ordering::Relaxed) {
+        {
+            Ok(r) => r,
+            Err(_) if cancel.is_cancelled() => return Ok(()),
+            Err(e) => return Err(format!("Gemini request failed: {}", sanitize_transport_err(&e))),
+        };
+        if cancel.is_cancelled() {
             return Ok(());
         }
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             let body = read_bounded_string(resp.into_body().into_reader(), MAX_ERROR_BODY_BYTES);
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
             return Err(format_http_error(status, Some(&model), &body));
         }
         let reader = BufReader::new(resp.into_body().into_reader());
-        read_sse_stream(reader, cancel, on_event)
+        match read_sse_stream(reader, cancel.flag(), on_event) {
+            Ok(()) => Ok(()),
+            Err(_) if cancel.is_cancelled() => Ok(()),
+            Err(e) => Err(e),
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SseStep {
+    Continue,
+    Done,
+    StopCallback,
 }
 
 /// Parses a Gemini Server-Sent Events (`alt=sse`) stream from `reader`.
 ///
-/// - Handles arbitrary byte-chunked UTF-8 safely via `read_until(b'\n')` (capped at 4 MiB/line).
+/// - Handles arbitrary byte-chunked UTF-8 safely via `read_until(b'\n')` (capped at 4 MiB/line,
+///   4 MiB/event, 16 MiB total wire bytes, 100k events, and 512 KiB emitted text).
 /// - Skips `part.thought == Some(true)` reasoning chunks, emitting [`StreamEvent::Thinking`] once
 ///   per thinking streak.
-/// - Handles `promptFeedback.blockReason` and embedded JSON `error` objects.
+/// - Handles `data: [DONE]`, `promptFeedback.blockReason`, and embedded JSON `error` objects.
 pub fn read_sse_stream<R: BufRead>(
     mut reader: R,
     cancel: &AtomicBool,
@@ -192,6 +237,9 @@ pub fn read_sse_stream<R: BufRead>(
     let mut data_buf = String::new();
     let mut last_finish = FinishReason::Stop;
     let mut in_thinking = false;
+    let mut emitted_bytes = 0usize;
+    let mut total_wire_bytes = 0usize;
+    let mut total_events = 0usize;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -200,9 +248,20 @@ pub fn read_sse_stream<R: BufRead>(
         line_buf.clear();
         let n = read_bounded_line(&mut reader, &mut line_buf, MAX_SSE_LINE_BYTES)
             .map_err(|e| format!("SSE stream read error: {e}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        total_wire_bytes = total_wire_bytes.saturating_add(n);
+        if total_wire_bytes > MAX_SSE_TOTAL_BYTES {
+            return Err("SSE stream exceeded 16 MiB wire safety limit".into());
+        }
         if n == 0 {
             if !data_buf.is_empty() {
-                dispatch_sse_event(&data_buf, &mut in_thinking, &mut last_finish, on_event)?;
+                let step =
+                    dispatch_sse_event(&data_buf, &mut in_thinking, &mut last_finish, &mut emitted_bytes, on_event)?;
+                if step == SseStep::StopCallback {
+                    return Ok(());
+                }
             }
             if !cancel.load(Ordering::Relaxed) {
                 let _ = on_event(StreamEvent::Done(last_finish));
@@ -214,10 +273,22 @@ pub fn read_sse_stream<R: BufRead>(
         }
         if line_buf.is_empty() {
             if !data_buf.is_empty() {
-                let keep_going = dispatch_sse_event(&data_buf, &mut in_thinking, &mut last_finish, on_event)?;
+                total_events += 1;
+                if total_events > MAX_SSE_TOTAL_EVENTS {
+                    return Err("SSE stream exceeded maximum event count".into());
+                }
+                let step =
+                    dispatch_sse_event(&data_buf, &mut in_thinking, &mut last_finish, &mut emitted_bytes, on_event)?;
                 data_buf.clear();
-                if !keep_going {
-                    return Ok(());
+                match step {
+                    SseStep::Continue => {}
+                    SseStep::Done => {
+                        if !cancel.load(Ordering::Relaxed) {
+                            let _ = on_event(StreamEvent::Done(last_finish));
+                        }
+                        return Ok(());
+                    }
+                    SseStep::StopCallback => return Ok(()),
                 }
             }
             continue;
@@ -228,6 +299,10 @@ pub fn read_sse_stream<R: BufRead>(
         }
         if let Some(rest) = line.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            let extra = payload.len().saturating_add(usize::from(!data_buf.is_empty()));
+            if data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
+                return Err("SSE event exceeded 4 MiB limit".into());
+            }
             if !data_buf.is_empty() {
                 data_buf.push('\n');
             }
@@ -239,7 +314,11 @@ pub fn read_sse_stream<R: BufRead>(
 fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> std::io::Result<usize> {
     let mut total = 0usize;
     loop {
-        let avail = reader.fill_buf()?;
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if avail.is_empty() {
             return Ok(total);
         }
@@ -266,11 +345,15 @@ fn dispatch_sse_event(
     data: &str,
     in_thinking: &mut bool,
     last_finish: &mut FinishReason,
+    emitted_bytes: &mut usize,
     on_event: &mut dyn FnMut(StreamEvent) -> bool,
-) -> Result<bool, String> {
+) -> Result<SseStep, String> {
     let trimmed = data.trim();
-    if trimmed.is_empty() || trimmed == "[DONE]" {
-        return Ok(true);
+    if trimmed.is_empty() {
+        return Ok(SseStep::Continue);
+    }
+    if trimmed == "[DONE]" {
+        return Ok(SseStep::Done);
     }
     let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("invalid Gemini SSE JSON: {e}"))?;
     if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
@@ -288,7 +371,7 @@ fn dispatch_sse_event(
                     if !*in_thinking {
                         *in_thinking = true;
                         if !on_event(StreamEvent::Thinking) {
-                            return Ok(false);
+                            return Ok(SseStep::StopCallback);
                         }
                     }
                     continue;
@@ -297,8 +380,23 @@ fn dispatch_sse_event(
                     && !t.is_empty()
                 {
                     *in_thinking = false;
+                    let rem = MAX_STREAM_REPLY_BYTES.saturating_sub(*emitted_bytes);
+                    if rem == 0 {
+                        *last_finish = FinishReason::MaxTokens;
+                        return Ok(SseStep::Done);
+                    }
+                    if t.len() > rem {
+                        let clipped = crate::util::truncate_on_char_boundary(t, rem);
+                        *emitted_bytes = MAX_STREAM_REPLY_BYTES;
+                        if !clipped.is_empty() && !on_event(StreamEvent::Delta(clipped.to_string())) {
+                            return Ok(SseStep::StopCallback);
+                        }
+                        *last_finish = FinishReason::MaxTokens;
+                        return Ok(SseStep::Done);
+                    }
+                    *emitted_bytes += t.len();
                     if !on_event(StreamEvent::Delta(t.to_string())) {
-                        return Ok(false);
+                        return Ok(SseStep::StopCallback);
                     }
                 }
             }
@@ -309,7 +407,7 @@ fn dispatch_sse_event(
             *last_finish = FinishReason::from_api(fr);
         }
     }
-    Ok(true)
+    Ok(SseStep::Continue)
 }
 
 fn read_bounded_string<R: Read>(reader: R, max_bytes: usize) -> String {

@@ -2,6 +2,7 @@
 //! opt-in `:export-graph[!] <fmt> [path]` file writing with symlink / `.git/` guards.
 
 use std::collections::HashSet;
+#[cfg(not(unix))]
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -245,7 +246,12 @@ fn clean_line(s: &str) -> String {
         } else if c.is_control()
             || matches!(
                 c,
-                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+                '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
             )
         {
             continue;
@@ -259,7 +265,7 @@ fn clean_line(s: &str) -> String {
 /// Escapes untrusted text for quoted Mermaid labels, neutralizing `%%{init:...}%%`,
 /// `click`, `javascript:`, HTML entities, backticks, and brackets.
 fn escape_mermaid(s: &str) -> String {
-    let clean = neutralize_mermaid_schemes(&clean_line(s));
+    let clean = neutralize_uri_schemes(&clean_line(s));
     let mut out = String::with_capacity(clean.len());
     for c in clean.chars() {
         match c {
@@ -279,7 +285,7 @@ fn escape_mermaid(s: &str) -> String {
 }
 
 fn escape_mermaid_member(s: &str) -> String {
-    let clean = neutralize_mermaid_schemes(&clean_line(s));
+    let clean = neutralize_uri_schemes(&clean_line(s));
     let mut out = String::with_capacity(clean.len());
     for c in clean.chars() {
         match c {
@@ -291,24 +297,31 @@ fn escape_mermaid_member(s: &str) -> String {
     if trimmed.to_ascii_lowercase().starts_with("click ") { format!("_{trimmed}") } else { trimmed.to_string() }
 }
 
-fn neutralize_mermaid_schemes(s: &str) -> String {
+fn neutralize_uri_schemes(s: &str) -> String {
     let mut out = s.to_string();
-    for bad in ["javascript:", "vbscript:", "data:"] {
-        while let Some(pos) = out.to_ascii_lowercase().find(bad) {
-            out.replace_range(pos..pos + bad.len(), "");
+    loop {
+        let mut changed = false;
+        for bad in ["javascript:", "vbscript:", "data:"] {
+            while let Some(pos) = out.to_ascii_lowercase().find(bad) {
+                out.replace_range(pos..pos + bad.len(), "");
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
     out
 }
 
 /// Escapes untrusted text for PlantUML, neutralizing `!include`, `%getenv`, `@enduml`,
-/// quotes, and block delimiters.
+/// Creole `[[url label]]` hyperlinks, dangerous URI schemes, quotes, and block delimiters.
 fn escape_plantuml(s: &str) -> String {
-    let clean = clean_line(s);
+    let clean = neutralize_uri_schemes(&clean_line(s));
     let mut out = String::with_capacity(clean.len());
     for c in clean.chars() {
         match c {
-            '!' | '%' | '@' | '"' | '{' | '}' | '\\' | '|' | '<' | '>' | '\'' => out.push(' '),
+            '!' | '%' | '@' | '"' | '{' | '}' | '[' | ']' | '\\' | '|' | '<' | '>' | '\'' => out.push(' '),
             _ => out.push(c),
         }
     }
@@ -316,13 +329,17 @@ fn escape_plantuml(s: &str) -> String {
 }
 
 /// Escapes untrusted text for Graphviz DOT double-quoted strings.
+///
+/// Per the DOT language specification, `<qstring>` only unescapes `\"` — `\\` is left intact,
+/// so a trailing backslash before the closing quote would break out of the string. Replacing `\`
+/// with space and `"` with `'` prevents both quote breakout and DOT `escString` expansion.
 fn escape_dot(s: &str) -> String {
     let clean = clean_line(s);
     let mut out = String::with_capacity(clean.len());
     for c in clean.chars() {
         match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
+            '\\' => out.push(' '),
+            '"' => out.push('\''),
             '<' => out.push_str("\\<"),
             '>' => out.push_str("\\>"),
             '{' => out.push_str("\\{"),
@@ -351,37 +368,175 @@ pub fn parse_export_args(arg: &str) -> Result<(ExportFormat, Option<String>), St
 }
 
 /// Resolves an export destination (`~/` expanded, relative to `cwd`) and unconditionally
-/// rejects paths targeting `.git/`.
+/// rejects `.git/` targets and symlinked parent directories.
 pub fn resolve_export_path(raw: &str, cwd: &Path) -> Result<PathBuf, String> {
+    resolve_export_path_in_workspace(raw, cwd, None)
+}
+
+/// Like [`resolve_export_path`], also anchoring absolute paths inside `workspace_root` so
+/// repo-controlled symlinked parent directories cannot silently escape the workspace or bypass
+/// `ConfirmExport`, while preserving OS-level symlinks above the workspace root (e.g. macOS `/var`).
+pub fn resolve_export_path_in_workspace(
+    raw: &str,
+    cwd: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("export path is empty".into());
     }
-    let path = if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = config::home_dir().ok_or_else(|| "cannot expand ~/ ($HOME is not set)".to_string())?;
-        home.join(rest)
-    } else if trimmed == "~" {
+    if trimmed == "~" {
         return Err("cannot export directly to home directory".into());
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with(std::path::MAIN_SEPARATOR) {
+        return Err("export path must name a file, not a directory".into());
+    }
+
+    let (base, suffix): (Option<PathBuf>, PathBuf) = if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = config::home_dir().ok_or_else(|| "cannot expand ~/ ($HOME is not set)".to_string())?;
+        let base = home.canonicalize().map_err(|e| format!("cannot resolve home directory: {e}"))?;
+        (Some(base), PathBuf::from(rest))
     } else {
         let p = PathBuf::from(trimmed);
-        if p.is_absolute() { p } else { cwd.join(p) }
+        if p.is_absolute() {
+            // If the user supplied an absolute path lexically under `workspace_root`, `cwd`, or
+            // `$HOME`, anchor at that canonical base so symlinks inside the workspace are refused.
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(ws) = workspace_root {
+                candidates.push(ws.to_path_buf());
+                if let Ok(c) = ws.canonicalize() {
+                    candidates.push(c);
+                }
+            }
+            candidates.push(cwd.to_path_buf());
+            if let Ok(c) = cwd.canonicalize() {
+                candidates.push(c);
+            }
+            if let Some(h) = config::home_dir() {
+                candidates.push(h.clone());
+                if let Ok(c) = h.canonicalize() {
+                    candidates.push(c);
+                }
+            }
+            let best = candidates
+                .into_iter()
+                .filter_map(|anc| {
+                    let rel = p.strip_prefix(&anc).ok()?.to_path_buf();
+                    let anc_canon = anc.canonicalize().ok()?;
+                    Some((anc.as_os_str().len(), anc_canon, rel))
+                })
+                .max_by_key(|(len, _, _)| *len);
+            match best {
+                Some((_, anc_canon, rel)) => (Some(anc_canon), rel),
+                None => (None, p),
+            }
+        } else {
+            let base = cwd.canonicalize().map_err(|e| format!("cannot resolve working directory: {e}"))?;
+            (Some(base), p)
+        }
     };
-    if contains_git_component(&path) {
+
+    if contains_git_component(&suffix) {
         return Err("refusing to write inside .git/".into());
     }
-    let parent = path.parent().ok_or_else(|| "invalid export path".to_string())?;
-    if !parent.exists() {
-        return Err(format!("parent directory does not exist: {}", parent.display()));
+    let file_name = suffix
+        .components()
+        .next_back()
+        .and_then(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .ok_or_else(|| "export path must name a file".to_string())?;
+    if is_git_component(&file_name) {
+        return Err("refusing to write inside .git/".into());
     }
-    let canon_parent = parent.canonicalize().map_err(|e| format!("cannot resolve parent directory: {e}"))?;
+    let rel_parent = suffix.parent().unwrap_or_else(|| Path::new(""));
+    let canon_parent = match base {
+        Some(anchor) => walk_parent_no_symlinks(&anchor, rel_parent)?,
+        None => walk_absolute_parent_no_symlinks(rel_parent)?,
+    };
     if contains_git_component(&canon_parent) {
         return Err("refusing to write inside .git/".into());
     }
-    let file_name = path.file_name().ok_or_else(|| "export path must name a file".to_string())?;
-    if file_name == ".git" {
+    Ok(canon_parent.join(file_name))
+}
+
+/// Walks `rel_parent` starting from an already-canonicalized `anchor` directory, refusing `.git`
+/// components and any symlinked directory at every step.
+fn walk_parent_no_symlinks(anchor: &Path, rel_parent: &Path) -> Result<PathBuf, String> {
+    let mut cur = anchor.to_path_buf();
+    for comp in rel_parent.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                if is_git_component(seg) {
+                    return Err("refusing to write inside .git/".into());
+                }
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur)
+                    .map_err(|_| format!("parent directory does not exist: {}", cur.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to write through symlinked directory: {}", cur.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("parent path is not a directory: {}", cur.display()));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("invalid export path".into());
+            }
+        }
+    }
+    if contains_git_component(&cur) {
         return Err("refusing to write inside .git/".into());
     }
-    Ok(canon_parent.join(file_name))
+    cur.canonicalize().map_err(|e| format!("cannot resolve parent directory: {e}"))
+}
+
+/// Walks an arbitrary absolute parent directory path, rejecting `.git` and any symlinked
+/// directory except macOS top-level OS firmlinks (`/var`, `/tmp`, `/etc` -> `/private/...`).
+fn walk_absolute_parent_no_symlinks(parent: &Path) -> Result<PathBuf, String> {
+    let mut cur = PathBuf::new();
+    let mut depth = 0usize;
+    for comp in parent.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+                depth = depth.saturating_sub(1);
+            }
+            Component::Normal(seg) => {
+                if is_git_component(seg) {
+                    return Err("refusing to write inside .git/".into());
+                }
+                depth += 1;
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur)
+                    .map_err(|_| format!("parent directory does not exist: {}", cur.display()))?;
+                if meta.file_type().is_symlink() {
+                    // Permit only top-level macOS OS symlinks (`/var`, `/tmp`, `/etc` -> `/private/...`).
+                    let is_os_root_link =
+                        depth == 1 && cur.canonicalize().ok().is_some_and(|c| c == Path::new("/private").join(seg));
+                    if is_os_root_link {
+                        cur = Path::new("/private").join(seg);
+                    } else {
+                        return Err(format!("refusing to write through symlinked directory: {}", cur.display()));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!("parent path is not a directory: {}", cur.display()));
+                }
+            }
+        }
+    }
+    if contains_git_component(&cur) {
+        return Err("refusing to write inside .git/".into());
+    }
+    cur.canonicalize().map_err(|e| format!("cannot resolve parent directory: {e}"))
 }
 
 /// True when `dest` resolves inside the active workspace `root`.
@@ -391,47 +546,71 @@ pub fn is_inside_workspace(dest: &Path, root: &Path) -> bool {
 }
 
 /// Writes an exported graph file safely:
-/// - refuses symlinks (`O_NOFOLLOW` on Unix + `symlink_metadata` check),
-/// - refuses `.git/` paths,
+/// - walks parent directories component-by-component on Unix with `O_DIRECTORY | O_NOFOLLOW`
+///   and opens the leaf via `openat(..., O_NOFOLLOW | O_NONBLOCK)` (closes parent-symlink TOCTOU),
+/// - refuses symlinks, directories, FIFOs, and `.git/` paths,
 /// - refuses existing files unless `force` is true (`O_EXCL` / `create_new(true)`).
 pub fn write_export_file(dest: &Path, content: &str, force: bool) -> Result<(), String> {
     if contains_git_component(dest) {
         return Err("refusing to write inside .git/".into());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(dest) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to write through symlink: {}", dest.display()));
-        }
-        if meta.is_dir() {
-            return Err(format!("refusing to overwrite directory: {}", dest.display()));
-        }
-        if !meta.is_file() {
-            return Err(format!("refusing to write non-regular file: {}", dest.display()));
-        }
-        if !force {
-            return Err(format!("file exists (use :export-graph! to overwrite): {}", dest.display()));
-        }
+    let file_name = dest.file_name().ok_or_else(|| "export path must name a file".to_string())?;
+    if is_git_component(file_name) {
+        return Err("refusing to write inside .git/".into());
     }
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    if force {
-        opts.create(true).truncate(true);
-    } else {
-        opts.create_new(true);
+    let raw_parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    let abs_parent = match raw_parent {
+        Some(p) if p.is_absolute() => walk_absolute_parent_no_symlinks(p)?,
+        Some(p) => {
+            let cwd = std::env::current_dir()
+                .and_then(|d| d.canonicalize())
+                .map_err(|e| format!("cannot resolve working directory: {e}"))?;
+            walk_parent_no_symlinks(&cwd, p)?
+        }
+        None => std::env::current_dir()
+            .and_then(|d| d.canonicalize())
+            .map_err(|e| format!("cannot resolve working directory: {e}"))?,
+    };
+    if contains_git_component(&abs_parent) {
+        return Err("refusing to write inside .git/".into());
     }
+
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK prevents blocking indefinitely if a FIFO is swapped in between stat and open.
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut file = opts.open(dest).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            format!("file exists (use :export-graph! to overwrite): {}", dest.display())
-        } else {
-            format!("cannot write {}: {e}", dest.display())
+    let mut file = open_export_file_unix(&abs_parent, file_name, dest, force)?;
+
+    #[cfg(not(unix))]
+    let mut file = {
+        let full = abs_parent.join(file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink: {}", dest.display()));
+            }
+            if meta.is_dir() {
+                return Err(format!("refusing to overwrite directory: {}", dest.display()));
+            }
+            if !meta.is_file() {
+                return Err(format!("refusing to write non-regular file: {}", dest.display()));
+            }
+            if !force {
+                return Err(format!("file exists (use :export-graph! to overwrite): {}", dest.display()));
+            }
         }
-    })?;
+        let mut opts = OpenOptions::new();
+        opts.write(true);
+        if force {
+            opts.create(true).truncate(true);
+        } else {
+            opts.create_new(true);
+        }
+        opts.open(&full).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("file exists (use :export-graph! to overwrite): {}", dest.display())
+            } else {
+                format!("cannot write {}: {e}", dest.display())
+            }
+        })?
+    };
+
     let meta = file.metadata().map_err(|e| format!("cannot stat {}: {e}", dest.display()))?;
     if !meta.is_file() {
         return Err(format!("refusing to write non-regular file: {}", dest.display()));
@@ -441,8 +620,162 @@ pub fn write_export_file(dest: &Path, content: &str, force: bool) -> Result<(), 
     Ok(())
 }
 
+#[cfg(unix)]
+fn open_export_file_unix(
+    canon_parent: &Path,
+    file_name: &std::ffi::OsStr,
+    display_dest: &Path,
+    force: bool,
+) -> Result<std::fs::File, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let root_c = CString::new("/").expect("static root cstring");
+    let root_fd = loop {
+        // SAFETY: valid NUL-terminated static path.
+        let fd = unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("cannot open root directory: {err}"));
+        }
+    };
+    // SAFETY: `root_fd` was just returned >= 0 by `open`.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    let mut walked = PathBuf::from("/");
+
+    for comp in canon_parent.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                if is_git_component(seg) {
+                    return Err("refusing to write inside .git/".into());
+                }
+                walked.push(seg);
+                let c_seg = CString::new(seg.as_bytes()).map_err(|_| "export path contains NUL byte".to_string())?;
+                let next_fd = loop {
+                    // SAFETY: valid open directory fd and NUL-terminated component name.
+                    let fd = unsafe {
+                        libc::openat(
+                            dir_fd.as_raw_fd(),
+                            c_seg.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd >= 0 {
+                        break fd;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EMLINK)) {
+                            return Err(format!("refusing to write through symlinked directory: {}", walked.display()));
+                        }
+                        return Err(format!("cannot open directory {}: {err}", walked.display()));
+                    }
+                };
+                // SAFETY: `next_fd` was just returned >= 0 by `openat`.
+                dir_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err("invalid export path".into());
+            }
+        }
+    }
+
+    if is_git_component(file_name) {
+        return Err("refusing to write inside .git/".into());
+    }
+    let c_leaf = CString::new(file_name.as_bytes()).map_err(|_| "export path contains NUL byte".to_string())?;
+    // Pre-check existing leaf relative to pinned `dir_fd` so directories, symlinks, and FIFOs
+    // produce clear errors and never get truncated on `force = true`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_rc = loop {
+        // SAFETY: valid directory fd, NUL-terminated filename, and writable `stat` buffer.
+        let r = unsafe { libc::fstatat(dir_fd.as_raw_fd(), c_leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if r == 0 {
+            break 0;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            break -1;
+        }
+    };
+    if stat_rc == 0 {
+        let mode = st.st_mode & libc::S_IFMT;
+        if mode == libc::S_IFLNK {
+            return Err(format!("refusing to write through symlink: {}", display_dest.display()));
+        }
+        if mode == libc::S_IFDIR {
+            return Err(format!("refusing to overwrite directory: {}", display_dest.display()));
+        }
+        if mode != libc::S_IFREG {
+            return Err(format!("refusing to write non-regular file: {}", display_dest.display()));
+        }
+        if !force {
+            return Err(format!("file exists (use :export-graph! to overwrite): {}", display_dest.display()));
+        }
+    }
+
+    let mut flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_CREAT;
+    if force {
+        flags |= libc::O_TRUNC;
+    } else {
+        flags |= libc::O_EXCL;
+    }
+    let leaf_fd = loop {
+        // SAFETY: valid directory fd, NUL-terminated filename, and `c_uint` mode for variadic `openat`.
+        let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c_leaf.as_ptr(), flags, 0o666 as libc::c_uint) };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(format!("file exists (use :export-graph! to overwrite): {}", display_dest.display()));
+            }
+            if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EMLINK)) {
+                return Err(format!("refusing to write through symlink: {}", display_dest.display()));
+            }
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                return Err(format!("refusing to write non-regular file: {}", display_dest.display()));
+            }
+            return Err(format!("cannot write {}: {err}", display_dest.display()));
+        }
+    };
+    // SAFETY: `leaf_fd` was just returned >= 0 by `openat`.
+    Ok(unsafe { std::fs::File::from_raw_fd(leaf_fd) })
+}
+
+/// Case-insensitive, trailing-dot/space-insensitive `.git` check so case-insensitive filesystems
+/// (macOS APFS, Windows NTFS, WSL2 DrvFs, ext4 casefold) cannot bypass `.git` refusal via `.GIT`,
+/// `.git.`, `.git `, or NTFS alternate data streams (`.git:...`).
+fn is_git_component(seg: &std::ffi::OsStr) -> bool {
+    if let Some(s) = seg.to_str() {
+        let base = s.split(':').next().unwrap_or(s);
+        base.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = seg.as_bytes();
+            let mut b = raw.split(|&c| c == b':').next().unwrap_or(raw);
+            while matches!(b.last(), Some(b'.' | b' ')) {
+                b = &b[..b.len() - 1];
+            }
+            b.eq_ignore_ascii_case(b".git")
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 fn contains_git_component(path: &Path) -> bool {
-    path.components().any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+    path.components().any(|c| matches!(c, Component::Normal(s) if is_git_component(s)))
 }
 
 #[cfg(test)]
@@ -469,7 +802,7 @@ mod tests {
                     target: None,
                     fields: vec![MemberInfo {
                         name: "m".into(),
-                        signature: "Map<K, V> %getenv(\"SECRET\")".into(),
+                        signature: "Map<K, V> %getenv(\"SECRET\") [[[javascript:alert(1) View]]]".into(),
                         kind: SymbolKind::Field,
                         visibility: Visibility::Private,
                         rel_path: "a.hpp".into(),
@@ -478,7 +811,8 @@ mod tests {
                     }],
                     methods: vec![MemberInfo {
                         name: "op".into(),
-                        signature: "@enduml\nclick n0 \"javascript:alert(1)\"".into(),
+                        signature:
+                            "@enduml\nclick n0 \"javavbscript:script:alert(1)\" [[[https://evil.example Phish]]]".into(),
                         kind: SymbolKind::Method,
                         visibility: Visibility::Public,
                         rel_path: "a.hpp".into(),
@@ -502,12 +836,40 @@ mod tests {
                     candidates: Vec::new(),
                     external: false,
                 },
+                GraphNode {
+                    id: 2,
+                    symbol_id: Some(3),
+                    name: "Slash".into(),
+                    qualified_name: "trail\\\\".into(),
+                    kind: SymbolKind::Function,
+                    visibility: Visibility::Public,
+                    lang: LanguageId::Bash,
+                    target: None,
+                    fields: Vec::new(),
+                    methods: Vec::new(),
+                    candidates: Vec::new(),
+                    external: false,
+                },
+                GraphNode {
+                    id: 3,
+                    symbol_id: Some(4),
+                    name: "Inject".into(),
+                    qualified_name: ",dpi=999999,image=\"/etc/passwd\"".into(),
+                    kind: SymbolKind::Function,
+                    visibility: Visibility::Public,
+                    lang: LanguageId::Bash,
+                    target: None,
+                    fields: Vec::new(),
+                    methods: Vec::new(),
+                    candidates: Vec::new(),
+                    external: false,
+                },
             ],
             edges: vec![GraphEdge {
                 from: 0,
                 to: 1,
                 kind: GraphEdgeKind::Aggregates,
-                label: Some("items".into()),
+                label: Some("items [[javascript:alert(2) link]]".into()),
                 heuristic: true,
                 call_site: None,
             }],
@@ -522,19 +884,26 @@ mod tests {
         let g = adversarial_graph();
         let mmd = render(&g, ExportFormat::Mermaid);
         assert!(!mmd.contains("%%{init"), "{mmd}");
-        assert!(!mmd.contains("javascript:"), "{mmd}");
+        assert!(!mmd.to_ascii_lowercase().contains("javascript:"), "{mmd}");
+        assert!(!mmd.to_ascii_lowercase().contains("vbscript:"), "{mmd}");
         assert!(mmd.contains("class n0["), "{mmd}");
         assert!(mmd.contains("n0 o.. n1"), "{mmd}");
 
         let puml = render(&g, ExportFormat::PlantUml);
         assert!(!puml.contains("!include"), "{puml}");
         assert!(!puml.contains("%getenv"), "{puml}");
+        assert!(!puml.contains("[["), "PlantUML Creole hyperlink brackets leaked:\n{puml}");
+        assert!(!puml.contains("]]"), "PlantUML Creole closing brackets leaked:\n{puml}");
+        assert!(!puml.to_ascii_lowercase().contains("javascript:"), "{puml}");
+        assert!(!puml.to_ascii_lowercase().contains("vbscript:"), "{puml}");
         assert_eq!(puml.matches("@enduml").count(), 1, "{puml}");
         assert!(puml.contains("as n0"), "{puml}");
 
         let dot = render(&g, ExportFormat::Dot);
         assert!(dot.contains("n0 -> n1 [style=dashed"), "{dot}");
         assert!(dot.contains("Map\\<K, V\\>"), "{dot}");
+        assert!(!dot.contains("\\\""), "DOT label must not contain escaped quote or trailing backslash:\n{dot}");
+        assert!(dot.contains("n2 [label=\"trail  \"];"), "trailing backslashes must be neutralized:\n{dot}");
 
         let uni = render(&g, ExportFormat::Unicode);
         assert!(uni.contains("Legend:"), "{uni}");
@@ -546,8 +915,15 @@ mod tests {
         let root = ws.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join(".git")).unwrap();
 
-        // `.git/` is unconditionally rejected.
+        // `.git/` is unconditionally rejected (including case/trailing-dot/space/ADS variants).
         assert!(resolve_export_path(".git/graph.mmd", &root).is_err());
+        assert!(resolve_export_path(".GIT", &root).is_err());
+        assert!(resolve_export_path(".GIT/hooks/pre-commit", &root).is_err());
+        assert!(resolve_export_path(".git.", &root).is_err());
+        assert!(resolve_export_path(".git ", &root).is_err());
+        assert!(resolve_export_path(".git:$DATA", &root).is_err());
+        assert!(write_export_file(&root.join(".GIT"), "x", true).is_err());
+        assert!(write_export_file(&root.join(".git."), "x", true).is_err());
 
         // Existing file refused without `!`, allowed with `!`.
         let out = resolve_export_path("out.mmd", &root).unwrap();
@@ -575,6 +951,31 @@ mod tests {
             let err = write_export_file(&fifo, "overwrite", true).unwrap_err();
             assert!(err.contains("non-regular"), "{err}");
             assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+
+            // Symlinked parent directory escaping workspace is refused by both resolver and writer
+            // (prevents bypassing ConfirmExport and closes parent-swap TOCTOU into `.git/`).
+            let outside = tempfile::tempdir().unwrap();
+            let outside_canon = outside.path().canonicalize().unwrap();
+            let dir_link = root.join("docs");
+            std::os::unix::fs::symlink(&outside_canon, &dir_link).unwrap();
+            let rel_err = resolve_export_path_in_workspace("docs/graph.mmd", &root, Some(&root)).unwrap_err();
+            assert!(rel_err.contains("symlinked directory"), "{rel_err}");
+            let abs_arg = root.join("docs/graph.mmd").to_string_lossy().into_owned();
+            let abs_err = resolve_export_path_in_workspace(&abs_arg, &root, Some(&root)).unwrap_err();
+            assert!(abs_err.contains("symlinked directory"), "{abs_err}");
+            let write_err = write_export_file(&root.join("docs/graph.mmd"), "escape", true).unwrap_err();
+            assert!(write_err.contains("symlinked directory"), "{write_err}");
+            assert!(!outside_canon.join("graph.mmd").exists());
+
+            // Simulate TOCTOU swap of a confirmed parent directory into `.git/` before `write_export_file`.
+            let sub = root.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            let confirmed = resolve_export_path_in_workspace("sub/out.mmd", &root, Some(&root)).unwrap();
+            std::fs::remove_dir(&sub).unwrap();
+            std::os::unix::fs::symlink(root.join(".git"), &sub).unwrap();
+            let toctou_err = write_export_file(&confirmed, "pwn", true).unwrap_err();
+            assert!(toctou_err.contains("symlinked directory"), "{toctou_err}");
+            assert!(!root.join(".git/out.mmd").exists());
         }
     }
 }

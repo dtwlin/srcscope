@@ -186,6 +186,7 @@ impl App {
             r.abort.store(true, Ordering::Relaxed);
         }
         self.ai_cancel();
+        self.ai_cancel_models();
         if let Some(mut svc) = self.index.take() {
             svc.shutdown();
         }

@@ -9,60 +9,127 @@
 
 use std::path::{Component, Path};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::Regex;
+
+/// Maximum size of a workspace `.srcscopeaiignore` file (256 KiB).
+const MAX_AIIGNORE_BYTES: u64 = 256 * 1024;
 
 /// Config/data extensions subject to `*secret*` and `*credential*` filename blocking.
 const SENSITIVE_DATA_EXTS: [&str; 10] =
     ["json", "yaml", "yml", "toml", "ini", "cfg", "conf", "txt", "env", "properties"];
 
 /// Exact filenames always blocked regardless of directory.
-const BLOCKED_EXACT: [&str; 6] = [".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa"];
+const BLOCKED_EXACT: [&str; 9] = [
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    "credentials",
+    "kubeconfig",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+];
 
 /// Extensions always blocked (private keys, keystores, certificates with bundled keys).
 const BLOCKED_EXTS: [&str; 6] = ["pem", "key", "p12", "pfx", "jks", "kdbx"];
 
 /// Workspace-scoped denylist combining built-in sensitive-file rules and `.srcscopeaiignore`.
+///
+/// If a `.srcscopeaiignore` exists in the workspace root but cannot be read safely (e.g., it is
+/// a symlink, FIFO, exceeds 256 KiB, is unreadable, or contains invalid patterns), the denylist
+/// **fails closed**: [`Denylist::is_blocked`] returns `true` for every path and
+/// [`Denylist::load_error`] explains why.
 pub struct Denylist {
+    root: std::path::PathBuf,
     root_canon: std::path::PathBuf,
     ignore: Option<Gitignore>,
+    load_error: Option<String>,
 }
 
 impl Denylist {
     pub fn for_workspace(root: &Path) -> Denylist {
-        let root_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root_buf = root.to_path_buf();
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root_buf.clone());
         let ignore_path = root_canon.join(".srcscopeaiignore");
-        let ignore = if ignore_path.is_file() {
-            let mut b = GitignoreBuilder::new(&root_canon);
-            let _ = b.add(&ignore_path);
-            b.build().ok()
-        } else {
-            None
+        let (ignore, load_error) = match std::fs::symlink_metadata(&ignore_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(e) => (None, Some(format!("cannot inspect .srcscopeaiignore: {e}"))),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                (None, Some(".srcscopeaiignore must be a regular file (symlinks and special files are refused)".into()))
+            }
+            Ok(_) => match crate::nav::buffer::read_regular_text(&ignore_path, MAX_AIIGNORE_BYTES) {
+                Err(e) => (None, Some(format!("cannot read .srcscopeaiignore: {e}"))),
+                Ok(None) => {
+                    (None, Some(".srcscopeaiignore exceeds the 256 KiB safety limit or contains binary data".into()))
+                }
+                Ok(Some((bytes, _))) => match String::from_utf8(bytes) {
+                    Err(_) => (None, Some(".srcscopeaiignore is not valid UTF-8".into())),
+                    Ok(content) => {
+                        // Use `.` as matcher root so verified workspace-relative paths match
+                        // directly without prefix stripping or out-of-root panics.
+                        let mut b = GitignoreBuilder::new(".");
+                        let mut line_err: Option<String> = None;
+                        for (idx, raw_line) in content.lines().enumerate() {
+                            let line = if idx == 0 { raw_line.trim_start_matches('\u{feff}') } else { raw_line };
+                            if let Err(e) = b.add_line(None, line) {
+                                line_err = Some(format!("invalid pattern on line {}: {e}", idx + 1));
+                                break;
+                            }
+                        }
+                        if let Some(err) = line_err {
+                            (None, Some(err))
+                        } else {
+                            match b.build() {
+                                Ok(ig) => (Some(ig), None),
+                                Err(e) => (None, Some(format!("cannot compile .srcscopeaiignore: {e}"))),
+                            }
+                        }
+                    }
+                },
+            },
         };
-        Denylist { root_canon, ignore }
+        Denylist { root: root_buf, root_canon, ignore, load_error }
+    }
+
+    /// Returns a human-readable reason when `.srcscopeaiignore` failed to load (fail-closed mode).
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     /// Returns `true` if `path` (checked after canonicalization when possible) must never be
     /// sent to the AI API as a target or linked definition.
     pub fn is_blocked(&self, path: &Path) -> bool {
+        if self.load_error.is_some() {
+            return true;
+        }
         let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if is_builtin_blocked(&canon) || is_builtin_blocked(path) {
             return true;
         }
         if let Some(ig) = &self.ignore {
-            // Check canonical path when inside workspace; also check original path for symlink names.
+            // Check only verified workspace-relative paths with gitignore(5) top-down directory
+            // semantics (never pass out-of-root absolute paths to `matched_path_or_any_parents`,
+            // which panics on rooted paths and lets leaf negations bypass excluded parent dirs).
             if let Ok(rel) = canon.strip_prefix(&self.root_canon)
-                && ig.matched_path_or_any_parents(rel, false).is_ignore()
+                && is_ignored_top_down(ig, rel)
             {
                 return true;
             }
             if let Ok(rel) = path.strip_prefix(&self.root_canon)
-                && ig.matched_path_or_any_parents(rel, false).is_ignore()
+                && is_ignored_top_down(ig, rel)
             {
                 return true;
             }
-            if ig.matched_path_or_any_parents(&canon, false).is_ignore() {
+            if let Ok(rel) = path.strip_prefix(&self.root)
+                && is_ignored_top_down(ig, rel)
+            {
+                return true;
+            }
+            if path.is_relative() && is_ignored_top_down(ig, path) {
                 return true;
             }
         }
@@ -70,14 +137,41 @@ impl Denylist {
     }
 }
 
+/// Evaluates `ig` against workspace-relative file path `rel` using standard `gitignore(5)`
+/// top-down semantics: once any ancestor directory is ignored, descendant files remain ignored
+/// regardless of leaf negation patterns (e.g. `!*.rs` cannot re-include `private/auth.rs` when
+/// `private/` is excluded).
+fn is_ignored_top_down(ig: &Gitignore, rel: &Path) -> bool {
+    let mut comps = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => comps.push(s),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    if comps.is_empty() {
+        return false;
+    }
+    let mut acc = std::path::PathBuf::new();
+    for &dir in &comps[..comps.len() - 1] {
+        acc.push(dir);
+        if ig.matched(&acc, true).is_ignore() {
+            return true;
+        }
+    }
+    acc.push(comps[comps.len() - 1]);
+    ig.matched(&acc, false).is_ignore()
+}
+
 fn is_builtin_blocked(path: &Path) -> bool {
-    let Some(name_os) = path.file_name().and_then(|n| n.to_str()) else {
+    let Some(name_os) = path.file_name() else {
         return false;
     };
-    let name = name_os.to_ascii_lowercase();
+    // Use lossy UTF-8 conversion so Unix filenames containing non-UTF-8 bytes never fail open.
+    let name = name_os.to_string_lossy().to_ascii_lowercase();
     if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") {
-        // Allow explicit `.env.example` / `.env.sample` / `.env.template`? Wait — spec says
-        // hard-block `.env*` unconditionally, so never carve out exceptions that might leak.
+        // Hard-block `.env*` unconditionally; never carve out exceptions that might leak.
         return true;
     }
     if BLOCKED_EXACT.contains(&name.as_str())
@@ -87,7 +181,18 @@ fn is_builtin_blocked(path: &Path) -> bool {
     {
         return true;
     }
-    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    // Block extensionless cloud/cluster config files under `.aws/` or `.kube/`.
+    if name == "config"
+        && path.components().any(|comp| {
+            matches!(comp, Component::Normal(c) if {
+                let s = c.to_string_lossy().to_ascii_lowercase();
+                s == ".aws" || s == ".kube"
+            })
+        })
+    {
+        return true;
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if BLOCKED_EXTS.contains(&ext.as_str()) {
         return true;
     }
@@ -102,8 +207,7 @@ fn is_builtin_blocked(path: &Path) -> bool {
         }
         for comp in path.components() {
             if let Component::Normal(c) = comp
-                && let Some(s) = c.to_str()
-                && sensitive_word(s)
+                && sensitive_word(&c.to_string_lossy())
             {
                 return true;
             }
@@ -121,6 +225,11 @@ pub struct RedactResult {
 
 struct Rules {
     pem: Regex,
+    pem_unterminated: Regex,
+    pem_begin: Regex,
+    pem_end: Regex,
+    pem_header_line: Regex,
+    pem_body_line: Regex,
     aws_key: Regex,
     github: Regex,
     google_key: Regex,
@@ -138,6 +247,20 @@ fn rules() -> &'static Rules {
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         )
         .expect("pem regex"),
+        pem_unterminated: Regex::new(
+            r#"(?m)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*(?:(?:\n[ \t]*(?:L\d+:[ \t]*)?(?:(?://[/!]*|#+|/\*\*?|\*+|;+|--+)[ \t]*)?["'`]?(?:Proc-Type|DEK-Info):[^\n]*)+(?:\n[ \t]*(?:L\d+:[ \t]*)?(?:(?://[/!]*|#+|/\*\*?|\*+|;+|--+)[ \t]*)?\r?(?:\n[ \t]*(?:L\d+:[ \t]*)?(?:(?://[/!]*|#+|/\*\*?|\*+|;+|--+)[ \t]*)?["'`]?(?:[A-Za-z0-9+/=\\]{16,}[^\n]*|…\[truncated\][^\n]*))+)?)?(?:\n[ \t]*(?:L\d+:[ \t]*)?(?:(?://[/!]*|#+|/\*\*?|\*+|;+|--+)[ \t]*)?["'`]?(?:[A-Za-z0-9+/=\\]{16,}[^\n]*|…\[truncated\][^\n]*))*"#,
+        )
+        .expect("pem unterminated regex"),
+        pem_begin: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").expect("pem begin regex"),
+        pem_end: Regex::new(r"-----END [A-Z0-9 ]*PRIVATE KEY-----").expect("pem end regex"),
+        pem_header_line: Regex::new(
+            r#"^[ \t]*(?:(?://[/!]*|#+|/\*\*?|\*+|;+|--+)[ \t]*)?["'`]?(?:Proc-Type|DEK-Info):"#,
+        )
+        .expect("pem header regex"),
+        pem_body_line: Regex::new(
+            r#"^[ \t]*(?:(?://[/!]*|#+|/\*\*?|\*+|;+|--+)[ \t]*)?["'`]?[A-Za-z0-9+/=\\]{16,}"#,
+        )
+        .expect("pem body regex"),
         aws_key: Regex::new(r"\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b").expect("aws regex"),
         github: Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{30,})\b")
             .expect("github regex"),
@@ -148,13 +271,104 @@ fn rules() -> &'static Rules {
             .expect("jwt regex"),
         cred_url: Regex::new(r"\b([a-zA-Z][a-zA-Z0-9+.-]{1,15}://)([^/\s:@]{1,128}:[^/\s@]{1,256})@")
             .expect("cred url regex"),
-        // Matches `sensitive_name = "value"`, `sensitive_name: "value"`,
-        // `sensitive_name: Type = "value"`, or `"api_key": "value"`.
+        // Matches `sensitive_name = "value"`, `sensitive_name := "value"` (Go), `sensitive_name: "value"`,
+        // `sensitive_name == "value"`, `sensitive_name: Type = "value"`, or `"api_key": "value"`.
         sensitive_assign: Regex::new(
-            r#"(?i)([A-Za-z0-9_.-]*(?:secret|token|passwd|password|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|client[_-]?secret|bearer|credential|cred|auth|key)[A-Za-z0-9_.-]*["']?(?:\s*[:=]\s*|\s*:\s*[A-Za-z0-9_<>:&'*?\[\] |.-]{1,40}\s*=\s*))(["'`])([^"'`\r\n]{16,256})(["'`])"#,
+            r#"(?i)([A-Za-z0-9_.-]*(?:secret|token|passwd|password|pwd|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|client[_-]?secret|bearer|credential|cred|auth|key)[A-Za-z0-9_.-]*["']?(?:\s*(?::=|!==|!=|===|==|=|:)\s*|\s*:\s*[A-Za-z0-9_<>:&'*?\[\] |.-]{1,40}\s*=\s*))(["'`])([^"'`\r\n]{16,256})(["'`])"#,
         )
         .expect("sensitive assign regex"),
     })
+}
+
+/// Returns inclusive 0-based line ranges `(start, end)` covered by any PEM private key block in
+/// `text` (including unterminated blocks), so partial-file selections or budget-truncated snippets
+/// never leak middle base64 lines of a PEM key. Fast-paths to empty when no PEM marker is present
+/// and streams lines in O(1) extra memory (no `Vec<&str>` allocation over multi-million-line files).
+pub fn pem_block_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let never = AtomicBool::new(false);
+    pem_block_line_ranges_cancellable(text, &never)
+}
+
+/// Like [`pem_block_line_ranges`], aborting promptly when `cancel` is raised.
+pub fn pem_block_line_ranges_cancellable(text: &str, cancel: &AtomicBool) -> Vec<(usize, usize)> {
+    if !text.contains("PRIVATE KEY-----") {
+        return Vec::new();
+    }
+    const MAX_PEM_SEARCH_LINES: usize = 200;
+    let r = rules();
+    let mut ranges = Vec::new();
+    // (start, last_body, contiguous, saw_rfc1421_header)
+    let mut active: Option<(usize, usize, bool, bool)> = None;
+
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx & 4095 == 0 && cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some((start, last_body, contiguous, saw_hdr)) = active {
+            // A fresh `BEGIN PRIVATE KEY` marker always terminates any prior unclosed header
+            // (e.g. a doc comment mentioning `BEGIN PRIVATE KEY` earlier in the file) so a real
+            // PEM key below it is never swallowed.
+            if r.pem_begin.is_match(line) {
+                ranges.push((start, last_body));
+                if r.pem_end.is_match(line) {
+                    ranges.push((idx, idx));
+                    active = None;
+                } else {
+                    active = Some((idx, idx, true, false));
+                }
+                continue;
+            }
+            if r.pem_end.is_match(line) {
+                ranges.push((start, idx));
+                active = None;
+                continue;
+            }
+            if contiguous && r.pem_header_line.is_match(line) {
+                active = Some((start, idx, true, true));
+                continue;
+            }
+            // RFC 1421 encrypted PEM keys have a blank line (optionally comment-prefixed) between
+            // `DEK-Info:` and the base64 body.
+            if contiguous && saw_hdr && is_pem_blank_separator(line) {
+                active = Some((start, idx, true, false));
+                continue;
+            }
+            if contiguous && r.pem_body_line.is_match(line) {
+                active = Some((start, idx, true, false));
+                continue;
+            }
+            if idx.saturating_sub(start) >= MAX_PEM_SEARCH_LINES {
+                ranges.push((start, last_body));
+                active = None;
+            } else {
+                active = Some((start, last_body, false, false));
+                continue;
+            }
+        }
+        if r.pem_begin.is_match(line) {
+            if r.pem_end.is_match(line) {
+                ranges.push((idx, idx));
+            } else {
+                active = Some((idx, idx, true, false));
+            }
+        }
+    }
+    if let Some((start, last_body, _, _)) = active {
+        ranges.push((start, last_body));
+    }
+    ranges
+}
+
+fn is_pem_blank_separator(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    (t.starts_with("//") && t[2..].bytes().all(|b| b == b'/' || b == b'!'))
+        || t.bytes().all(|b| b == b'#')
+        || t.bytes().all(|b| b == b'*')
+        || t.bytes().all(|b| b == b';')
+        || (t.len() >= 2 && t.bytes().all(|b| b == b'-'))
 }
 
 /// Scans `input` and replaces detected secrets with `[REDACTED:<kind>]` placeholders.
@@ -164,8 +378,9 @@ pub fn redact_text(input: &str) -> RedactResult {
     let mut text = input.to_string();
     let mut count = 0usize;
 
-    let unconditional: [(&Regex, &str); 7] = [
+    let unconditional: [(&Regex, &str); 8] = [
         (&r.pem, "[REDACTED:PRIVATE_KEY]"),
+        (&r.pem_unterminated, "[REDACTED:PRIVATE_KEY]"),
         (&r.aws_key, "[REDACTED:AWS_KEY]"),
         (&r.github, "[REDACTED:GITHUB_TOKEN]"),
         (&r.google_key, "[REDACTED:API_KEY]"),
@@ -203,7 +418,7 @@ pub fn redact_text(input: &str) -> RedactResult {
         let mut local = 0usize;
         let next = r.sensitive_assign.replace_all(&text, |caps: &regex::Captures<'_>| {
             let val = &caps[3];
-            if val.starts_with("[REDACTED:") || is_benign_placeholder(val) || !is_high_entropy(val) {
+            if val.contains("[REDACTED:") || is_benign_placeholder(val) || !is_high_entropy(val) {
                 return caps[0].to_string();
             }
             local += 1;

@@ -158,12 +158,22 @@ pub fn highlight_tree(
     first: usize,
     last: usize,
 ) -> Vec<Vec<HlSpan>> {
+    highlight_tree_until(lang, tree, buf, first, last, Instant::now() + HIGHLIGHT_BUDGET)
+}
+
+pub(crate) fn highlight_tree_until(
+    lang: LanguageId,
+    tree: &Tree,
+    buf: &SourceBuffer,
+    first: usize,
+    last: usize,
+    deadline: Instant,
+) -> Vec<Vec<HlSpan>> {
     let last = last.min(buf.line_count());
     let mut out = vec![Vec::new(); last.saturating_sub(first)];
     let Some(cq) = query_for(lang) else { return out };
     let text = buf.text.as_bytes();
     let line_len = |i: usize| buf.line_end(i) - buf.line_start(i);
-    let deadline = Instant::now() + HIGHLIGHT_BUDGET;
     let mut i = first;
     while i < last {
         if Instant::now() >= deadline {
@@ -236,7 +246,7 @@ pub fn highlight_tree(
         }
         for line in run_start..i {
             let (ls, le) = (buf.line_start(line), buf.line_end(line));
-            out[line - first] = runs(&best[ls - lo..le - lo]);
+            out[line - first] = runs(&best[ls - lo..le - lo], buf.line(line));
         }
     }
     out
@@ -270,7 +280,7 @@ fn is_control_keyword(word: &[u8]) -> bool {
     word.len() <= 8 && WORDS.contains(&word)
 }
 
-fn runs(slots: &[(u32, u8, Option<HighlightKind>)]) -> Vec<HlSpan> {
+fn runs(slots: &[(u32, u8, Option<HighlightKind>)], line: &str) -> Vec<HlSpan> {
     let mut spans: Vec<HlSpan> = Vec::new();
     let mut b = 0;
     while b < slots.len() {
@@ -280,9 +290,21 @@ fn runs(slots: &[(u32, u8, Option<HighlightKind>)]) -> Vec<HlSpan> {
             b += 1;
         }
         if let Some(kind) = kind {
-            spans.push(HlSpan { start: start as u32, end: b as u32, kind });
+            // Snap offsets to valid UTF-8 char boundaries so parse-only workarounds (such as Bash
+            // non-ASCII byte substitution) can never emit mid-character offsets.
+            let s = crate::text::clamp_to_boundary(line, start);
+            let e = crate::text::clamp_to_boundary(line, b);
+            if e > s {
+                if let Some(prev) = spans.last_mut()
+                    && prev.end as usize > s
+                {
+                    prev.end = s as u32;
+                }
+                spans.push(HlSpan { start: s as u32, end: e as u32, kind });
+            }
         }
     }
+    spans.retain(|sp| sp.end > sp.start);
     spans
 }
 
@@ -316,7 +338,7 @@ pub fn highlight_asm(
             asm::highlight_line(line, dialect, st)
                 .0
                 .into_iter()
-                .filter(|&(s, e, _)| s < e && e <= line.len())
+                .filter(|&(s, e, _)| s < e && e <= line.len() && line.is_char_boundary(s) && line.is_char_boundary(e))
                 .map(|(s, e, kind)| HlSpan { start: s as u32, end: e as u32, kind })
                 .collect()
         })
@@ -326,10 +348,16 @@ pub fn highlight_asm(
 /// Highlights a standalone in-memory code snippet (e.g. a Markdown fenced block in the AI pane).
 /// Bounded to 32 KiB, 256 lines, and a 40ms parse deadline so streaming never stalls the UI thread.
 pub fn highlight_snippet(lang: LanguageId, src: &str) -> Vec<Vec<HlSpan>> {
+    highlight_snippet_until(lang, src, Instant::now() + Duration::from_millis(40))
+}
+
+/// Like [`highlight_snippet`], sharing a cumulative `deadline` across both tree-sitter parsing and
+/// query highlighting so rendering many code blocks on the UI thread stays strictly time-bounded.
+pub fn highlight_snippet_until(lang: LanguageId, src: &str, deadline: Instant) -> Vec<Vec<HlSpan>> {
     const MAX_SNIPPET_BYTES: usize = 32 * 1024;
     const MAX_SNIPPET_LINES: usize = 256;
     const SNIPPET_BUDGET: Duration = Duration::from_millis(40);
-    if lang == LanguageId::PlainText || src.is_empty() || src.len() > MAX_SNIPPET_BYTES {
+    if lang == LanguageId::PlainText || src.is_empty() || src.len() > MAX_SNIPPET_BYTES || Instant::now() >= deadline {
         return Vec::new();
     }
     let buf = SourceBuffer::from_bytes(
@@ -346,10 +374,14 @@ pub fn highlight_snippet(lang: LanguageId, src: &str) -> Vec<Vec<HlSpan>> {
         let states = asm_line_states(&buf, dialect);
         return highlight_asm(&buf, dialect, &states, 0, buf.line_count());
     }
-    let Some(tree) = languages::parse_deadline(lang, buf.text.as_bytes(), Instant::now() + SNIPPET_BUDGET, None) else {
+    let parse_deadline = (Instant::now() + SNIPPET_BUDGET).min(deadline);
+    let Some(tree) = languages::parse_deadline(lang, buf.text.as_bytes(), parse_deadline, None) else {
         return Vec::new();
     };
-    highlight_tree(lang, &tree, &buf, 0, buf.line_count())
+    if Instant::now() >= deadline {
+        return Vec::new();
+    }
+    highlight_tree_until(lang, &tree, &buf, 0, buf.line_count(), deadline)
 }
 
 /// Header lines of the scopes enclosing `top` that are scrolled out of view

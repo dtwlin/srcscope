@@ -350,7 +350,8 @@ pub struct LspLocation {
     pub end_lsp_col: u32,
 }
 
-/// Parses `Location | Location[] | LocationLink[] | null`.
+/// Parses `Location | Location[] | LocationLink[] | null`, silently skipping unparseable items
+/// (suitable for interactive navigation UIs).
 pub fn parse_locations(val: &Value) -> Vec<LspLocation> {
     let mut out = Vec::new();
     let mut seen: HashSet<(PathBuf, u32, u32)> = HashSet::new();
@@ -375,6 +376,36 @@ pub fn parse_locations(val: &Value) -> Vec<LspLocation> {
         _ => {}
     }
     out
+}
+
+/// Fail-closed variant of [`parse_locations`] for security-sensitive callers (e.g. AI context
+/// denylist/confinement gates). Returns `Some(vec![])` only on `null` or `[]`, and returns `None`
+/// on unexpected JSON types, arrays exceeding `MAX_LOCATIONS`, or any item that cannot be parsed
+/// as a local `file://` location with valid bounds.
+pub fn parse_locations_strict(val: &Value) -> Option<Vec<LspLocation>> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(PathBuf, u32, u32)> = HashSet::new();
+    match val {
+        Value::Null => Some(out),
+        Value::Object(_) => {
+            let loc = parse_single_location(val)?;
+            out.push(loc);
+            Some(out)
+        }
+        Value::Array(arr) => {
+            if arr.len() > MAX_LOCATIONS {
+                return None;
+            }
+            for item in arr {
+                let loc = parse_single_location(item)?;
+                if seen.insert((loc.path.clone(), loc.line, loc.lsp_col)) {
+                    out.push(loc);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn parse_single_location(item: &Value) -> Option<LspLocation> {
@@ -414,8 +445,16 @@ pub struct LspHover {
     pub doc: Vec<String>,
 }
 
-/// Parses `Hover | null` (`MarkupContent | MarkedString | MarkedString[]`).
+/// Parses `Hover | null` (`MarkupContent | MarkedString | MarkedString[]`), clipping lines to
+/// `MAX_HOVER_LINE_BYTES` (512 bytes) for TUI popups.
 pub fn parse_hover(val: &Value) -> Option<LspHover> {
+    parse_hover_with_line_limit(val, MAX_HOVER_LINE_BYTES)
+}
+
+/// Like [`parse_hover`], clipping each hover line to `max_line_bytes` (callers that run secret
+/// redaction before display/truncation pass a wider lookahead so secrets straddling 512 bytes are
+/// not split before redaction).
+pub fn parse_hover_with_line_limit(val: &Value, max_line_bytes: usize) -> Option<LspHover> {
     let contents = val.get("contents")?;
     if contents.is_null() {
         return None;
@@ -457,7 +496,7 @@ pub fn parse_hover(val: &Value) -> Option<LspHover> {
     for (is_code, block) in raw_blocks {
         let lines: Vec<String> = block
             .lines()
-            .map(|l| crate::util::truncate_on_char_boundary(l.trim_end(), MAX_HOVER_LINE_BYTES).to_string())
+            .map(|l| crate::util::truncate_on_char_boundary(l.trim_end(), max_line_bytes).to_string())
             .collect();
         if is_code && !used_sig {
             used_sig = true;

@@ -8,7 +8,7 @@
 //! or commit history to an external API.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use crate::ai::AiMode;
-use crate::ai::redact::{Denylist, redact_text};
+use crate::ai::redact::{Denylist, pem_block_line_ranges_cancellable, redact_text};
 use crate::config::{MAX_CONTEXT_BUDGET_CHARS, MIN_CONTEXT_BUDGET_CHARS};
 use crate::index::store::{IndexReader, StoredSymbol};
 use crate::intel::{self, JUMP_LEAD, Role};
 use crate::lsp::client::LspClient;
-use crate::lsp::proto::{byte_col_to_lsp, parse_hover, parse_locations, path_to_uri};
+use crate::lsp::proto::{
+    LspLocation, byte_col_to_lsp, parse_hover_with_line_limit, parse_locations_strict, path_to_uri,
+};
 use crate::model::{ExtractedImport, ExtractedSymbol, LanguageId, SymbolKind, Visibility};
 use crate::nav::buffer::{MAX_PARSE_BYTES, SourceBuffer};
 use crate::syntax::asm;
@@ -29,6 +31,8 @@ use crate::text;
 use crate::workspace::rel_path;
 
 const MAX_LINE_CHARS: usize = 512;
+/// Maximum raw prefix scanned by `redact_text` on a single oversized line (e.g. minified bundle).
+const MAX_REDACT_LOOKAHEAD: usize = 4096;
 const MAX_TARGET_LINES: usize = 160;
 const TARGET_HEAD_LINES: usize = 30;
 const TARGET_CURSOR_RADIUS: usize = 50;
@@ -126,25 +130,67 @@ pub enum ContextError {
     Cancelled,
 }
 
+/// True when `rel` is a non-empty relative path with no `..`, root, or drive prefix components.
+fn is_safe_rel_path(rel: &str) -> bool {
+    if rel.is_empty() {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+}
+
 struct FileLoader {
     root: PathBuf,
+    root_canon: PathBuf,
     active_rel: String,
     active_buf: Arc<SourceBuffer>,
     cache: HashMap<String, Option<Arc<SourceBuffer>>>,
+    pem_cache: HashMap<String, Arc<[(usize, usize)]>>,
 }
 
 impl FileLoader {
     fn new(root: PathBuf, active_rel: String, active_buf: Arc<SourceBuffer>) -> FileLoader {
-        FileLoader { root, active_rel, active_buf, cache: HashMap::new() }
+        let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+        FileLoader { root, root_canon, active_rel, active_buf, cache: HashMap::new(), pem_cache: HashMap::new() }
+    }
+
+    fn root_canon(&self) -> &Path {
+        &self.root_canon
+    }
+
+    fn pem_ranges(&mut self, rel: &str, buf: &SourceBuffer, cancel: &AtomicBool) -> Arc<[(usize, usize)]> {
+        if let Some(cached) = self.pem_cache.get(rel) {
+            return cached.clone();
+        }
+        let ranges: Arc<[(usize, usize)]> = pem_block_line_ranges_cancellable(&buf.text, cancel).into();
+        self.pem_cache.insert(rel.to_string(), ranges.clone());
+        ranges
+    }
+
+    /// True if `rel` escapes the workspace root (via `..`, absolute path, or symlink), cannot be
+    /// canonicalized safely (fail-closed), or matches the sensitive-file denylist.
+    fn is_rel_blocked(&self, rel: &str, denylist: &Denylist) -> bool {
+        if !is_safe_rel_path(rel) {
+            return true;
+        }
+        let full = self.root.join(rel);
+        let Ok(canon) = full.canonicalize() else {
+            return true;
+        };
+        if !canon.starts_with(&self.root_canon) {
+            return true;
+        }
+        denylist.is_blocked(&full) || denylist.is_blocked(&canon)
     }
 
     fn load(&mut self, rel: &str, denylist: &Denylist, manifest: &mut ContextManifest) -> Option<Arc<SourceBuffer>> {
         if rel == self.active_rel {
             return Some(self.active_buf.clone());
         }
-        let full = self.root.join(rel);
-        if denylist.is_blocked(&full) {
-            manifest.denylisted_skipped += 1;
+        if !is_safe_rel_path(rel) {
             return None;
         }
         if let Some(cached) = self.cache.get(rel) {
@@ -153,10 +199,24 @@ impl FileLoader {
         if self.cache.len() >= MAX_OPEN_FILES {
             return None;
         }
-        let loaded = std::fs::metadata(&full)
+        let full = self.root.join(rel);
+        let Ok(canon) = full.canonicalize() else {
+            self.cache.insert(rel.to_string(), None);
+            return None;
+        };
+        if !canon.starts_with(&self.root_canon) {
+            self.cache.insert(rel.to_string(), None);
+            return None;
+        }
+        if denylist.is_blocked(&full) || denylist.is_blocked(&canon) {
+            manifest.denylisted_skipped += 1;
+            self.cache.insert(rel.to_string(), None);
+            return None;
+        }
+        let loaded = std::fs::metadata(&canon)
             .ok()
             .filter(|m| m.is_file() && m.len() <= MAX_PARSE_BYTES as u64)
-            .and_then(|_| SourceBuffer::load(&full).ok())
+            .and_then(|_| SourceBuffer::load(&canon).ok())
             .map(Arc::new);
         self.cache.insert(rel.to_string(), loaded.clone());
         loaded
@@ -178,8 +238,100 @@ impl<'a> LspBudget<'a> {
         if rem < Duration::from_millis(20) { None } else { Some(rem.min(LSP_CALL_CAP)) }
     }
 
-    fn hover(&self, buf: &SourceBuffer, line: usize, byte_col: usize) -> Option<String> {
+    fn locations(
+        &self,
+        buf: &SourceBuffer,
+        line: usize,
+        byte_col: usize,
+        method: &str,
+    ) -> Result<Vec<LspLocation>, ()> {
+        let client = self.client.ok_or(())?;
+        let timeout = self.remaining().ok_or(())?;
+        let line_text = buf.line(line.min(buf.line_count().saturating_sub(1)));
+        let ch = byte_col_to_lsp(line_text, byte_col, client.position_encoding());
+        let params = json!({
+            "textDocument": { "uri": path_to_uri(&buf.path) },
+            "position": { "line": line as u32, "character": ch }
+        });
+        let val = client.request_blocking_cancellable(method, params, timeout, self.cancel).map_err(|_| ())?;
+        parse_locations_strict(&val).ok_or(())
+    }
+
+    /// Queries `textDocument/hover` strictly after verifying that every definition and (when
+    /// advertised) declaration and type-definition target of the hovered symbol resolves inside
+    /// `root_canon` and is not blocked by `denylist` (fail-closed). Scans multiline PEM blocks
+    /// across the full hover payload before line capping and redacts each line with full lookahead
+    /// *before* clipping to 800 bytes so secrets straddling 512 bytes or 4 KiB are never leaked.
+    #[allow(clippy::too_many_arguments)]
+    fn hover(
+        &self,
+        buf: &SourceBuffer,
+        line: usize,
+        byte_col: usize,
+        sym: &ResolvedSymbol,
+        root_canon: &Path,
+        active_rel: &str,
+        denylist: &Denylist,
+        manifest: &mut ContextManifest,
+    ) -> Option<(String, usize, Option<String>)> {
         let client = self.client?;
+        let caps = client.capabilities();
+        if !caps.hover || !caps.definition {
+            return None;
+        }
+        let check_locs = |locs: &[LspLocation], manifest: &mut ContextManifest| -> Option<Option<String>> {
+            let mut external_in_repo: Option<String> = None;
+            for loc in locs {
+                let Ok(canon) = loc.path.canonicalize() else {
+                    manifest.denylisted_skipped += 1;
+                    return None;
+                };
+                if !canon.starts_with(root_canon) || denylist.is_blocked(&loc.path) || denylist.is_blocked(&canon) {
+                    manifest.denylisted_skipped += 1;
+                    return None;
+                }
+                if external_in_repo.is_none() {
+                    let rel = rel_path(root_canon, &canon);
+                    if rel != active_rel && is_safe_rel_path(&rel) {
+                        external_in_repo = Some(format!("{rel}:{}", loc.line + 1));
+                    }
+                }
+            }
+            Some(external_in_repo)
+        };
+
+        let def_locs = self.locations(buf, line, byte_col, "textDocument/definition").ok()?;
+        let mut hover_loc = if def_locs.is_empty() {
+            // Some servers omit self-definition on a declaration name; only permit empty
+            // definitions when the cursor is strictly on `sym`'s own declaration identifier in
+            // the already-verified active buffer.
+            let line_text = buf.line(line.min(buf.line_count().saturating_sub(1)));
+            let on_self = line == sym.start_line
+                && text::ident_at(line_text, byte_col, buf.lang).is_some_and(|(s, e)| line_text[s..e] == sym.name);
+            if !on_self {
+                return None;
+            }
+            None
+        } else {
+            check_locs(&def_locs, manifest)?
+        };
+
+        if caps.declaration {
+            let decl_locs = self.locations(buf, line, byte_col, "textDocument/declaration").ok()?;
+            let decl_loc = check_locs(&decl_locs, manifest)?;
+            if hover_loc.is_none() {
+                hover_loc = decl_loc;
+            }
+        }
+
+        if caps.type_definition {
+            let type_locs = self.locations(buf, line, byte_col, "textDocument/typeDefinition").ok()?;
+            let type_loc = check_locs(&type_locs, manifest)?;
+            if hover_loc.is_none() {
+                hover_loc = type_loc;
+            }
+        }
+
         let timeout = self.remaining()?;
         let line_text = buf.line(line.min(buf.line_count().saturating_sub(1)));
         let ch = byte_col_to_lsp(line_text, byte_col, client.position_encoding());
@@ -188,27 +340,46 @@ impl<'a> LspBudget<'a> {
             "position": { "line": line as u32, "character": ch }
         });
         let val = client.request_blocking_cancellable("textDocument/hover", params, timeout, self.cancel).ok()?;
-        let hover = parse_hover(&val)?;
-        let mut lines = hover.sig;
-        for d in hover.doc.into_iter().take(6) {
-            lines.push(d);
+        // Parse with `MAX_REDACT_LOOKAHEAD + 1` so >4 KiB hover lines still trigger
+        // `redact_bounded_line`'s long-token backup instead of silently clipping secrets.
+        let hover = parse_hover_with_line_limit(&val, MAX_REDACT_LOOKAHEAD + 1)?;
+        // Scan multiline PEM blocks across ALL hover lines BEFORE applying the 6-line doc cap
+        // and BEFORE per-line redaction (which would otherwise replace only `-----BEGIN` and
+        // leave base64 body lines unredacted).
+        let all_raw: Vec<&str> = hover.sig.iter().chain(hover.doc.iter()).map(String::as_str).collect();
+        let full_joined = all_raw.join("\n");
+        let pem_ranges = pem_block_line_ranges_cancellable(&full_joined, self.cancel);
+        let keep = hover.sig.len() + hover.doc.len().min(6);
+        let mut red_cnt = 0usize;
+        let mut lines = Vec::with_capacity(keep);
+        let mut emitted_pem: Option<(usize, usize)> = None;
+        for (idx, raw_line) in all_raw.iter().take(keep).enumerate() {
+            if let Some(&range) = pem_ranges.iter().find(|&&(s, e)| idx >= s && idx <= e) {
+                if emitted_pem != Some(range) {
+                    lines.push("[REDACTED:PRIVATE_KEY]".to_string());
+                    red_cnt += 1;
+                    emitted_pem = Some(range);
+                }
+                continue;
+            }
+            emitted_pem = None;
+            let (safe_line, cnt) = redact_bounded_line(raw_line, MAX_LINE_CHARS);
+            red_cnt += cnt;
+            lines.push(safe_line);
         }
         let joined = lines.join("\n");
-        let trimmed = joined.trim();
-        if trimmed.is_empty() { None } else { Some(crate::util::truncate_on_char_boundary(trimmed, 800).to_string()) }
+        let multi = redact_text(&joined);
+        red_cnt += multi.count;
+        let trimmed = multi.text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let clipped = crate::util::truncate_on_char_boundary(trimmed, 800).to_string();
+        Some((clipped, red_cnt, hover_loc))
     }
 
     fn definition(&self, buf: &SourceBuffer, line: usize, byte_col: usize) -> Option<(PathBuf, usize)> {
-        let client = self.client?;
-        let timeout = self.remaining()?;
-        let line_text = buf.line(line.min(buf.line_count().saturating_sub(1)));
-        let ch = byte_col_to_lsp(line_text, byte_col, client.position_encoding());
-        let params = json!({
-            "textDocument": { "uri": path_to_uri(&buf.path) },
-            "position": { "line": line as u32, "character": ch }
-        });
-        let val = client.request_blocking_cancellable("textDocument/definition", params, timeout, self.cancel).ok()?;
-        let locs = parse_locations(&val);
+        let locs = self.locations(buf, line, byte_col, "textDocument/definition").ok()?;
         let first = locs.into_iter().next()?;
         Some((first.path, first.line as usize))
     }
@@ -227,14 +398,36 @@ pub fn build_context(input: &ContextInput, cancel: &AtomicBool) -> Result<BuiltC
     check_cancel()?;
 
     let denylist = Denylist::for_workspace(&input.root);
-    if denylist.is_blocked(&input.buf.path) {
+    if let Some(err) = denylist.load_error() {
+        return Err(ContextError::Denylisted(format!(
+            "Blocked: .srcscopeaiignore could not be loaded safely ({err}); failing closed."
+        )));
+    }
+    let mut loader = FileLoader::new(input.root.clone(), input.rel_path.clone(), input.buf.clone());
+    // Enforce strict workspace confinement on the primary target buffer as well (e.g. refuses
+    // symlinks inside the repo pointing to `~/.aws/credentials` or external files).
+    let Ok(target_canon) = input.buf.path.canonicalize() else {
+        return Err(ContextError::Denylisted(
+            "Blocked: target file could not be resolved safely inside the workspace.".into(),
+        ));
+    };
+    if !target_canon.starts_with(loader.root_canon()) {
+        return Err(ContextError::Denylisted(
+            "Blocked: target file resolves outside the active workspace root.".into(),
+        ));
+    }
+    if denylist.is_blocked(&input.buf.path)
+        || denylist.is_blocked(&target_canon)
+        || denylist.is_blocked(&input.root.join(&input.rel_path))
+    {
         return Err(ContextError::Denylisted(
             "Blocked by AI sensitive-file denylist (.env / private key / secret config / .srcscopeaiignore).".into(),
         ));
     }
 
     let budget = input.budget_chars.clamp(MIN_CONTEXT_BUDGET_CHARS, MAX_CONTEXT_BUDGET_CHARS);
-    let mut loader = FileLoader::new(input.root.clone(), input.rel_path.clone(), input.buf.clone());
+    let active_pem = loader.pem_ranges(&input.rel_path, &input.buf, cancel);
+    check_cancel()?;
     let lsp = LspBudget { client: input.lsp.as_deref(), deadline: Instant::now() + LSP_TOTAL_BUDGET, cancel };
     let mut manifest = ContextManifest::default();
     let repo_name = input.root.file_name().and_then(|n| n.to_str()).unwrap_or("workspace");
@@ -263,9 +456,10 @@ pub fn build_context(input: &ContextInput, cancel: &AtomicBool) -> Result<BuiltC
     };
 
     let (base_mode, mut raw) = match effective_target {
-        ContextTarget::File => {
-            (AiMode::ExplainFile, build_file_context(input, &ws_header, budget, &mut manifest, cancel)?)
-        }
+        ContextTarget::File => (
+            AiMode::ExplainFile,
+            build_file_context(input, &ws_header, budget, &denylist, &loader, &active_pem, &mut manifest, cancel)?,
+        ),
         ContextTarget::Selection { start_line, start_col, end_line, end_col, linewise } => (
             AiMode::ExplainSelection,
             build_selection_context(
@@ -274,6 +468,7 @@ pub fn build_context(input: &ContextInput, cancel: &AtomicBool) -> Result<BuiltC
                 budget,
                 &denylist,
                 &mut loader,
+                &active_pem,
                 &lsp,
                 &mut manifest,
                 (start_line, start_col, end_line, end_col, linewise),
@@ -286,6 +481,7 @@ pub fn build_context(input: &ContextInput, cancel: &AtomicBool) -> Result<BuiltC
             budget,
             &denylist,
             &mut loader,
+            &active_pem,
             &lsp,
             &mut manifest,
             line,
@@ -296,9 +492,17 @@ pub fn build_context(input: &ContextInput, cancel: &AtomicBool) -> Result<BuiltC
     };
     check_cancel()?;
 
+    // Redact any user-typed initial question too so pasted secrets are never transmitted.
+    let initial_question = initial_question.map(|q| {
+        let rq = redact_text(&q);
+        manifest.redacted_secrets += rq.count;
+        rq.text
+    });
+
+    // Defense-in-depth pass over the assembled context (catches any cross-line constructs).
     let redacted = redact_text(&raw);
     raw = redacted.text;
-    manifest.redacted_secrets = redacted.count;
+    manifest.redacted_secrets += redacted.count;
 
     // Append transparency footer (never leaking denylisted filenames).
     raw.push_str("\n[OMITTED_OR_REDACTED]\n");
@@ -372,10 +576,14 @@ fn find_enclosing(input: &ContextInput, line: usize) -> Option<ResolvedSymbol> {
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_file_context(
     input: &ContextInput,
     ws_header: &str,
     budget: usize,
+    denylist: &Denylist,
+    loader: &FileLoader,
+    active_pem: &[(usize, usize)],
     manifest: &mut ContextManifest,
     cancel: &AtomicBool,
 ) -> Result<String, ContextError> {
@@ -389,7 +597,7 @@ fn build_file_context(
     out.push_str(&format!("[FILE] {} ({total_lines} lines, lang={})\n", input.rel_path, input.buf.lang.name()));
 
     // Imports (<= 40).
-    let import_lines = collect_import_lines(input, 40);
+    let import_lines = collect_import_lines(input, 40, active_pem, &mut manifest.redacted_secrets);
     if !import_lines.is_empty() {
         out.push_str("\n[IMPORTS]\n");
         for l in &import_lines {
@@ -405,13 +613,18 @@ fn build_file_context(
         let mut outline = String::new();
         let mut shown = 0usize;
         for s in symbols.iter().take(150) {
-            let line = format!(
-                "- {} L{}-L{}: {}\n",
-                s.kind.label(),
-                s.start_line + 1,
-                s.end_line + 1,
-                crate::util::truncate_on_char_boundary(s.signature.trim(), 120)
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ContextError::Cancelled);
+            }
+            let safe_sig = format_local_outline_signature(
+                &input.buf,
+                s.start_line,
+                s.kind,
+                &s.signature,
+                active_pem,
+                &mut manifest.redacted_secrets,
             );
+            let line = format!("- {} L{}-L{}: {}\n", s.kind.label(), s.start_line + 1, s.end_line + 1, safe_sig);
             if outline.len() + line.len() > outline_budget && shown > 0 {
                 break;
             }
@@ -436,6 +649,10 @@ fn build_file_context(
         for s in symbols.iter().filter(|s| s.kind.is_type()).take(12) {
             if let Ok(rs) = reader.type_relations_from(&s.name, s.id, input.buf.lang, 8) {
                 for r in rs {
+                    if loader.is_rel_blocked(&r.rel_path, denylist) {
+                        manifest.denylisted_skipped += 1;
+                        continue;
+                    }
                     rels.push(format!("- {} {} {} (L{})", r.source_type, r.kind.label(), r.target_type, r.line + 1));
                 }
             }
@@ -454,7 +671,8 @@ fn build_file_context(
 
     // File body filling remaining budget with explicit omission marker.
     let body_budget = budget.saturating_sub(out.len()).max(1024);
-    let (body, shown_lines, truncated) = format_head_body(&input.buf, body_budget);
+    let (body, shown_lines, truncated) =
+        format_head_body(&input.buf, body_budget, active_pem, &mut manifest.redacted_secrets, cancel)?;
     out.push_str(&format!("\n[FILE_BODY ({shown_lines} of {total_lines} lines)]\n{body}"));
     if truncated {
         out.push_str(&format!(
@@ -482,6 +700,7 @@ fn build_selection_context(
     budget: usize,
     denylist: &Denylist,
     loader: &mut FileLoader,
+    active_pem: &[(usize, usize)],
     lsp: &LspBudget<'_>,
     manifest: &mut ContextManifest,
     sel: (usize, usize, usize, usize, bool),
@@ -517,16 +736,43 @@ fn build_selection_context(
     {
         out.push_str("\n[ENCLOSING_SIGNATURE]\n");
         let sig_end = (enc.start_line + 4).min(s_line.saturating_sub(1));
-        out.push_str(&format_lines_range(&input.buf, enc.start_line, sig_end, 1200).0);
+        out.push_str(
+            &format_lines_range(
+                &input.buf,
+                enc.start_line,
+                sig_end,
+                1200,
+                active_pem,
+                &mut manifest.redacted_secrets,
+                cancel,
+            )?
+            .0,
+        );
     }
     let before_start = s_line.saturating_sub(20);
     if before_start < s_line {
         out.push_str(&format!("\n[CONTEXT_BEFORE (L{}-L{})]\n", before_start + 1, s_line));
-        let (ctx, _) = format_lines_range(&input.buf, before_start, s_line - 1, 2000);
+        let (ctx, _) = format_lines_range(
+            &input.buf,
+            before_start,
+            s_line - 1,
+            2000,
+            active_pem,
+            &mut manifest.redacted_secrets,
+            cancel,
+        )?;
         out.push_str(&ctx);
     }
 
-    let (sel_text, truncated) = format_lines_range(&input.buf, s_line, e_line, target_budget);
+    let (sel_text, truncated) = format_lines_range(
+        &input.buf,
+        s_line,
+        e_line,
+        target_budget,
+        active_pem,
+        &mut manifest.redacted_secrets,
+        cancel,
+    )?;
     out.push_str(&format!("\n[TARGET_SELECTION @ {}:{}-{}]\n{sel_text}", input.rel_path, s_line + 1, e_line + 1));
     manifest.entries.push(ManifestEntry {
         label: "selection".into(),
@@ -538,7 +784,15 @@ fn build_selection_context(
     if e_line < last_idx {
         let after_end = (e_line + 10).min(last_idx);
         out.push_str(&format!("\n[CONTEXT_AFTER (L{}-L{})]\n", e_line + 2, after_end + 1));
-        let (ctx, _) = format_lines_range(&input.buf, e_line + 1, after_end, 1200);
+        let (ctx, _) = format_lines_range(
+            &input.buf,
+            e_line + 1,
+            after_end,
+            1200,
+            active_pem,
+            &mut manifest.redacted_secrets,
+            cancel,
+        )?;
         out.push_str(&ctx);
     }
 
@@ -596,7 +850,7 @@ fn build_selection_context(
         out.push_str(&linked_section);
     }
 
-    let imports = collect_import_lines(input, 20);
+    let imports = collect_import_lines(input, 20, active_pem, &mut manifest.redacted_secrets);
     if !imports.is_empty() {
         out.push_str("\n[IMPORTS]\n");
         for l in imports {
@@ -614,6 +868,7 @@ fn build_symbol_or_type_context(
     budget: usize,
     denylist: &Denylist,
     loader: &mut FileLoader,
+    active_pem: &[(usize, usize)],
     lsp: &LspBudget<'_>,
     manifest: &mut ContextManifest,
     line: usize,
@@ -650,14 +905,34 @@ fn build_symbol_or_type_context(
         out.push_str(&format!("[BREADCRUMB] {}\n", manifest.anchor));
         seen.insert((input.rel_path.clone(), sym.start_line));
 
-        if let Some(hover) = lsp.hover(&input.buf, cur_line, col) {
+        if let Some((hover, red_cnt, hover_loc)) =
+            lsp.hover(&input.buf, cur_line, col, &sym, loader.root_canon(), &input.rel_path, denylist, manifest)
+        {
+            manifest.redacted_secrets += red_cnt;
             out.push_str("\n[LSP_HOVER]\n");
             out.push_str(&hover);
             out.push('\n');
+            if let Some(loc) = hover_loc {
+                manifest.entries.push(ManifestEntry {
+                    label: "hover".into(),
+                    location: loc,
+                    provenance: "LSP",
+                    truncated: false,
+                });
+            }
         }
 
-        let (code, truncated) =
-            format_symbol_snippet(&input.buf, sym.start_line, sym.end_line, cur_line, MAX_TARGET_LINES, target_budget);
+        let (code, truncated) = format_symbol_snippet(
+            &input.buf,
+            sym.start_line,
+            sym.end_line,
+            cur_line,
+            MAX_TARGET_LINES,
+            target_budget,
+            active_pem,
+            &mut manifest.redacted_secrets,
+            cancel,
+        )?;
         out.push_str(&format!("\n[TARGET_CODE]\n{code}"));
         manifest.entries.push(ManifestEntry {
             label: "target".into(),
@@ -676,6 +951,10 @@ fn build_symbol_or_type_context(
                 let mut target_types: Vec<String> = Vec::new();
                 if let Ok(from) = reader.type_relations_from(&sym.name, sym.id, input.buf.lang, 16) {
                     for r in from {
+                        if loader.is_rel_blocked(&r.rel_path, denylist) {
+                            manifest.denylisted_skipped += 1;
+                            continue;
+                        }
                         rel_lines.push(format!(
                             "- {} {} ({}:L{})",
                             r.kind.label(),
@@ -688,6 +967,10 @@ fn build_symbol_or_type_context(
                 }
                 if let Ok(to) = reader.type_relations_to(&sym.name, input.buf.lang, 16) {
                     for r in to {
+                        if loader.is_rel_blocked(&r.rel_path, denylist) {
+                            manifest.denylisted_skipped += 1;
+                            continue;
+                        }
                         rel_lines.push(format!(
                             "- {} {} {} ({}:L{})",
                             r.source_type,
@@ -710,16 +993,36 @@ fn build_symbol_or_type_context(
 
                 // Cross-file methods/fields summary.
                 if let Ok(members) = reader.type_members(&sym.name, sym.id, input.buf.lang, 48) {
-                    let methods: Vec<_> = members.into_iter().filter(|m| m.kind.is_callable()).take(20).collect();
+                    let mut methods = Vec::new();
+                    for m in members {
+                        if !m.kind.is_callable() {
+                            continue;
+                        }
+                        if loader.is_rel_blocked(&m.rel_path, denylist) {
+                            manifest.denylisted_skipped += 1;
+                            continue;
+                        }
+                        methods.push(m);
+                        if methods.len() >= 20 {
+                            break;
+                        }
+                    }
                     if !methods.is_empty() {
                         out.push_str(&format!("\n[TYPE_METHODS ({} shown)]\n", methods.len()));
                         for m in methods {
-                            out.push_str(&format!(
-                                "- {}:L{}: {}\n",
-                                m.rel_path,
-                                m.start_line + 1,
-                                crate::util::truncate_on_char_boundary(m.signature.trim(), 120)
-                            ));
+                            let safe_sig = if m.rel_path == input.rel_path {
+                                format_local_outline_signature(
+                                    &input.buf,
+                                    m.start_line as usize,
+                                    m.kind,
+                                    &m.signature,
+                                    active_pem,
+                                    &mut manifest.redacted_secrets,
+                                )
+                            } else {
+                                format_cross_file_signature(&m.signature, &mut manifest.redacted_secrets)
+                            };
+                            out.push_str(&format!("- {}:L{}: {safe_sig}\n", m.rel_path, m.start_line + 1));
                         }
                     }
                 }
@@ -828,7 +1131,8 @@ fn build_symbol_or_type_context(
                         truncated: trunc,
                     });
                 }
-                let consts = collect_local_asm_constants(&input.buf, &code, 8);
+                let consts =
+                    collect_local_asm_constants(&input.buf, &code, 8, active_pem, &mut manifest.redacted_secrets);
                 if !consts.is_empty() && enc_used < enclosing_budget {
                     out.push_str("\n[LOCAL_ASM_CONSTANTS]\n");
                     for c in consts {
@@ -880,6 +1184,10 @@ fn build_symbol_or_type_context(
                 let mut seen_callers: HashSet<(String, u32)> = HashSet::new();
                 if let Ok(inc) = reader.incoming_calls(&sym.name, input.buf.lang, 16) {
                     for c in inc {
+                        if loader.is_rel_blocked(&c.rel_path, denylist) {
+                            manifest.denylisted_skipped += 1;
+                            continue;
+                        }
                         if seen_callers.insert((c.rel_path.clone(), c.line)) {
                             let who = c.caller.as_ref().map(|s| s.qualified_name.as_str()).unwrap_or("<top-level>");
                             callers.push(format!("- caller: {}:{} in {who}", c.rel_path, c.line + 1));
@@ -916,7 +1224,15 @@ fn build_symbol_or_type_context(
             w_end + 1,
             cur_line + 1
         ));
-        let (code, truncated) = format_lines_range(&input.buf, w_start, w_end, target_budget);
+        let (code, truncated) = format_lines_range(
+            &input.buf,
+            w_start,
+            w_end,
+            target_budget,
+            active_pem,
+            &mut manifest.redacted_secrets,
+            cancel,
+        )?;
         out.push_str(&format!("\n[TARGET_CODE]\n{code}"));
         manifest.entries.push(ManifestEntry {
             label: "window".into(),
@@ -926,7 +1242,7 @@ fn build_symbol_or_type_context(
         });
     }
 
-    let imports = collect_import_lines(input, 25);
+    let imports = collect_import_lines(input, 25, active_pem, &mut manifest.redacted_secrets);
     if !imports.is_empty() {
         out.push_str("\n[IMPORTS]\n");
         for l in imports {
@@ -1055,12 +1371,15 @@ fn append_prioritized_callees(
         let cap = rem.min(2000);
         // Try exact LSP definition when ready and budget permits.
         let mut resolved = None;
-        if let Some((path, def_line)) = lsp.definition(&input.buf, c.line as usize, c.col as usize) {
-            let rel = rel_path(&input.root, &path);
-            if !rel.starts_with("..")
-                && !Path::new(&rel).is_absolute()
+        if let Some((path, def_line)) = lsp.definition(&input.buf, c.line as usize, c.col as usize)
+            && !denylist.is_blocked(&path)
+            && let Ok(canon) = path.canonicalize()
+            && canon.starts_with(loader.root_canon())
+        {
+            let rel = rel_path(loader.root_canon(), &canon);
+            if is_safe_rel_path(&rel)
                 && !seen.contains(&(rel.clone(), def_line))
-                && !intel::is_c_header(&path)
+                && !intel::is_c_header(&canon)
                 && let Some(tbuf) = loader.load(&rel, denylist, manifest)
             {
                 let end = input
@@ -1069,10 +1388,22 @@ fn append_prioritized_callees(
                     .and_then(|r| r.enclosing_symbol(&rel, def_line as u32).ok().flatten())
                     .map(|s| s.end_line as usize)
                     .unwrap_or_else(|| (def_line + 25).min(tbuf.line_count().saturating_sub(1)));
-                let (snip, trunc) = format_symbol_snippet(&tbuf, def_line, end, def_line, MAX_CALLEE_LINES, cap);
-                seen.insert((rel.clone(), def_line));
-                let loc = format!("{rel}:{}-{}", def_line + 1, end + 1);
-                resolved = Some((snip, "exact", loc, trunc));
+                let pem = loader.pem_ranges(&rel, &tbuf, lsp.cancel);
+                if let Ok((snip, trunc)) = format_symbol_snippet(
+                    &tbuf,
+                    def_line,
+                    end,
+                    def_line,
+                    MAX_CALLEE_LINES,
+                    cap,
+                    &pem,
+                    &mut manifest.redacted_secrets,
+                    lsp.cancel,
+                ) {
+                    seen.insert((rel.clone(), def_line));
+                    let loc = format!("{rel}:{}-{}", def_line + 1, end + 1);
+                    resolved = Some((snip, "exact", loc, trunc));
+                }
             }
         }
         if resolved.is_none() {
@@ -1214,6 +1545,10 @@ fn resolve_and_snippet(
             if !seen_ids.insert(s.id) {
                 continue;
             }
+            if loader.is_rel_blocked(&s.rel_path, denylist) {
+                manifest.denylisted_skipped += 1;
+                continue;
+            }
             if want_declaration && !s.is_declaration {
                 continue;
             }
@@ -1278,14 +1613,33 @@ fn resolve_and_snippet(
         return None;
     }
     let tbuf = loader.load(&best.rel_path, denylist, manifest)?;
-    let (snip, trunc) = format_symbol_snippet(&tbuf, start, end, start, max_lines, max_chars);
+    let never = AtomicBool::new(false);
+    let pem = loader.pem_ranges(&best.rel_path, &tbuf, &never);
+    let (snip, trunc) = format_symbol_snippet(
+        &tbuf,
+        start,
+        end,
+        start,
+        max_lines,
+        max_chars,
+        &pem,
+        &mut manifest.redacted_secrets,
+        &never,
+    )
+    .ok()?;
     let loc = format!("{}:{}-{}", best.rel_path, start + 1, end + 1);
     Some((snip, "heuristic", loc, trunc))
 }
 
-fn collect_import_lines(input: &ContextInput, limit: usize) -> Vec<String> {
+fn collect_import_lines(
+    input: &ContextInput,
+    limit: usize,
+    pem_ranges: &[(usize, usize)],
+    redacted_count: &mut usize,
+) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
+    let mut last_pem = None;
     let raw_lines: Vec<u32> = if let Some(reader) = &input.reader
         && let Ok(imps) = reader.imports(&input.rel_path)
         && !imps.is_empty()
@@ -1298,7 +1652,7 @@ fn collect_import_lines(input: &ContextInput, limit: usize) -> Vec<String> {
         if !seen.insert(l) || (l as usize) >= input.buf.line_count() {
             continue;
         }
-        lines.push(format_single_line(&input.buf, l as usize));
+        lines.push(format_single_line(&input.buf, l as usize, pem_ranges, &mut last_pem, redacted_count));
         if lines.len() >= limit {
             break;
         }
@@ -1330,8 +1684,15 @@ fn collect_file_symbols(input: &ContextInput) -> Vec<ResolvedSymbol> {
         .collect()
 }
 
-fn collect_local_asm_constants(buf: &SourceBuffer, target_code: &str, limit: usize) -> Vec<String> {
+fn collect_local_asm_constants(
+    buf: &SourceBuffer,
+    target_code: &str,
+    limit: usize,
+    pem_ranges: &[(usize, usize)],
+    redacted_count: &mut usize,
+) -> Vec<String> {
     let mut out = Vec::new();
+    let mut last_pem = None;
     for i in 0..buf.line_count().min(4000) {
         let t = buf.line(i).trim();
         let name = if let Some(rest) = t.strip_prefix("#define").map(str::trim_start) {
@@ -1345,7 +1706,7 @@ fn collect_local_asm_constants(buf: &SourceBuffer, target_code: &str, limit: usi
             && n.len() >= 2
             && target_code.contains(n)
         {
-            out.push(format_single_line(buf, i));
+            out.push(format_single_line(buf, i, pem_ranges, &mut last_pem, redacted_count));
             if out.len() >= limit {
                 break;
             }
@@ -1397,48 +1758,229 @@ fn expand_leading_docs_and_attrs(buf: &SourceBuffer, start_line: usize) -> usize
     cur
 }
 
-fn format_single_line(buf: &SourceBuffer, idx: usize) -> String {
-    let raw = buf.line(idx).trim_end_matches('\r');
-    let clipped = if raw.len() > MAX_LINE_CHARS {
-        format!("{} …[truncated]", crate::util::truncate_on_char_boundary(raw, MAX_LINE_CHARS))
+/// Redacts `raw` BEFORE clipping to `max_out` bytes while bounding regex work to
+/// `MAX_REDACT_LOOKAHEAD` (4 KiB) even on 128 MiB minified lines.
+///
+/// Always redacts the full 4 KiB lookahead window when any token-closing delimiter (whitespace
+/// or quote) appears after `max_out`, so internal punctuation (`,`, `;`, `)`, `]`, `}`) inside
+/// quoted secrets or credentialed URL passwords never causes premature slicing. Only when a
+/// single unbroken >3.3 KiB blob straddles `max_out` without whitespace or quotes does it back
+/// up to the last whitespace before `max_out` so no partial prefix leaks.
+fn redact_bounded_line(raw: &str, max_out: usize) -> (String, usize) {
+    if raw.len() <= MAX_REDACT_LOOKAHEAD {
+        let red = redact_text(raw);
+        let clipped = if red.text.len() > max_out {
+            format!("{} …[truncated]", crate::util::truncate_on_char_boundary(&red.text, max_out))
+        } else {
+            red.text
+        };
+        return (clipped, red.count);
+    }
+    let window = crate::util::truncate_on_char_boundary(raw, MAX_REDACT_LOOKAHEAD);
+    let bytes = window.as_bytes();
+    let scan_start = max_out.min(bytes.len());
+    let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let has_boundary_after = bytes[scan_start..].iter().any(|&b| is_ws(b) || matches!(b, b'"' | b'\'' | b'`'));
+    if has_boundary_after {
+        let red = redact_text(window);
+        let clipped = if red.text.len() > max_out {
+            format!("{} …[truncated]", crate::util::truncate_on_char_boundary(&red.text, max_out))
+        } else {
+            format!("{} …[truncated]", red.text)
+        };
+        return (clipped, red.count);
+    }
+    // Unbroken >3.3 KiB token straddles `max_out` with no whitespace or closing quote in the
+    // 4 KiB window: back up to the last whitespace before `max_out` so no partial prefix leaks.
+    let token_start = bytes[..scan_start].iter().rposition(|&b| is_ws(b)).map(|p| p + 1).unwrap_or(0);
+    let prefix = crate::util::truncate_on_char_boundary(window, token_start);
+    let red = redact_text(prefix);
+    let clipped = crate::util::truncate_on_char_boundary(&red.text, max_out);
+    (format!("{clipped} …[long token truncated]"), red.count)
+}
+
+/// Strips any `= <initializer>` RHS from a declaration line for outline display of
+/// `Constant` / `Variable` / `Field` symbols so literal secrets never appear in `[FILE_OUTLINE]`.
+fn strip_initializer_rhs(line: &str) -> &str {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'=' {
+            let prev = i.checked_sub(1).map(|p| b[p]);
+            let next = b.get(i + 1).copied();
+            if !matches!(prev, Some(b'=' | b'!' | b'<' | b'>')) && !matches!(next, Some(b'=' | b'>')) {
+                return line[..i].trim_end();
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Scrubs string literals (`>= 12` chars) and any unclosed trailing quote from a cross-file
+/// SQLite `signature` (which indexing pre-truncates to 240 bytes) so truncated default-argument
+/// JWTs, tokens, or credentialed URLs can never leak in `[TYPE_METHODS]`.
+fn scrub_stored_signature(sig: &str) -> String {
+    let mut out = String::with_capacity(sig.len());
+    let mut chars = sig.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        if matches!(c, '"' | '\'' | '`') {
+            let quote = c;
+            let content_start = start + c.len_utf8();
+            let mut closed_at = None;
+            let mut escaped = false;
+            for (idx, ch) in chars.by_ref() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' && quote != '`' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == quote {
+                    closed_at = Some(idx);
+                    break;
+                }
+            }
+            match closed_at {
+                Some(end) if end - content_start < 12 => {
+                    out.push_str(&sig[start..end + quote.len_utf8()]);
+                }
+                _ => {
+                    out.push(quote);
+                    out.push('…');
+                    out.push(quote);
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Formats a symbol signature for `[FILE_OUTLINE]` or same-file `[TYPE_METHODS]` directly from
+/// the full un-truncated source line (never trusting pre-truncated 240-byte SQLite signatures).
+fn format_local_outline_signature(
+    buf: &SourceBuffer,
+    start_line: usize,
+    kind: SymbolKind,
+    fallback_sig: &str,
+    pem_ranges: &[(usize, usize)],
+    redacted_count: &mut usize,
+) -> String {
+    if pem_ranges.iter().any(|&(s, e)| start_line >= s && start_line <= e) {
+        *redacted_count += 1;
+        return "[REDACTED:PRIVATE_KEY]".into();
+    }
+    if start_line >= buf.line_count() {
+        // Stale index row pointing past the live buffer: `fallback_sig` was pre-truncated at
+        // 240 bytes during indexing, so always scrub string literals before emitting.
+        let candidate = if matches!(kind, SymbolKind::Constant | SymbolKind::Variable | SymbolKind::Field) {
+            strip_initializer_rhs(fallback_sig.trim())
+        } else {
+            fallback_sig.trim()
+        };
+        return format_cross_file_signature(candidate, redacted_count);
+    }
+    let raw = buf.line(start_line).trim_end_matches('\r').trim();
+    let candidate = if matches!(kind, SymbolKind::Constant | SymbolKind::Variable | SymbolKind::Field) {
+        strip_initializer_rhs(raw)
     } else {
-        raw.to_string()
+        raw
     };
+    let (safe, cnt) = redact_bounded_line(candidate, 120);
+    *redacted_count += cnt;
+    text::sanitize_inline(&safe)
+}
+
+/// Formats a cross-file SQLite method signature for `[TYPE_METHODS]`, redacting and scrubbing
+/// potentially pre-truncated string literals before clipping to 120 bytes.
+fn format_cross_file_signature(sig: &str, redacted_count: &mut usize) -> String {
+    let red = redact_text(sig.trim());
+    *redacted_count += red.count;
+    let scrubbed = scrub_stored_signature(&red.text);
+    let clipped = crate::util::truncate_on_char_boundary(&scrubbed, 120);
+    text::sanitize_inline(clipped)
+}
+
+fn format_single_line(
+    buf: &SourceBuffer,
+    idx: usize,
+    pem_ranges: &[(usize, usize)],
+    last_pem: &mut Option<usize>,
+    redacted_count: &mut usize,
+) -> String {
+    if let Some(r_idx) = pem_ranges.iter().position(|&(s, e)| idx >= s && idx <= e) {
+        if *last_pem != Some(r_idx) {
+            *redacted_count += 1;
+            *last_pem = Some(r_idx);
+        }
+        return format!("L{}: [REDACTED:PRIVATE_KEY]", idx + 1);
+    }
+    *last_pem = None;
+    let raw = buf.line(idx).trim_end_matches('\r');
+    let (clipped, cnt) = redact_bounded_line(raw, MAX_LINE_CHARS);
+    *redacted_count += cnt;
     let clean = text::sanitize_inline(&clipped);
     format!("L{}: {clean}", idx + 1)
 }
 
-fn format_lines_range(buf: &SourceBuffer, start: usize, end: usize, max_chars: usize) -> (String, bool) {
+fn format_lines_range(
+    buf: &SourceBuffer,
+    start: usize,
+    end: usize,
+    max_chars: usize,
+    pem_ranges: &[(usize, usize)],
+    redacted_count: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<(String, bool), ContextError> {
     let last = buf.line_count().saturating_sub(1);
     let s = start.min(last);
     let e = end.min(last).max(s);
+    let mut last_pem = None;
     let mut out = String::new();
     for i in s..=e {
-        let line = format!("{}\n", format_single_line(buf, i));
+        if (i - s) & 63 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(ContextError::Cancelled);
+        }
+        let line = format!("{}\n", format_single_line(buf, i, pem_ranges, &mut last_pem, redacted_count));
         if out.len() + line.len() > max_chars && !out.is_empty() {
             out.push_str(&format!("[... lines {}–{} omitted for budget ...]\n", i + 1, e + 1));
-            return (out, true);
+            return Ok((out, true));
         }
         out.push_str(&line);
     }
-    (out, false)
+    Ok((out, false))
 }
 
-fn format_head_body(buf: &SourceBuffer, max_chars: usize) -> (String, usize, bool) {
+fn format_head_body(
+    buf: &SourceBuffer,
+    max_chars: usize,
+    pem_ranges: &[(usize, usize)],
+    redacted_count: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<(String, usize, bool), ContextError> {
     let total = buf.line_count();
+    let mut last_pem = None;
     let mut out = String::new();
     let mut shown = 0usize;
     for i in 0..total {
-        let line = format!("{}\n", format_single_line(buf, i));
+        if i & 63 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(ContextError::Cancelled);
+        }
+        let line = format!("{}\n", format_single_line(buf, i, pem_ranges, &mut last_pem, redacted_count));
         if out.len() + line.len() > max_chars && shown > 0 {
-            return (out, shown, true);
+            return Ok((out, shown, true));
         }
         out.push_str(&line);
         shown += 1;
     }
-    (out, shown, false)
+    Ok((out, shown, false))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_symbol_snippet(
     buf: &SourceBuffer,
     sym_start: usize,
@@ -1446,25 +1988,32 @@ fn format_symbol_snippet(
     cursor_line: usize,
     max_lines: usize,
     max_chars: usize,
-) -> (String, bool) {
+    pem_ranges: &[(usize, usize)],
+    redacted_count: &mut usize,
+    cancel: &AtomicBool,
+) -> Result<(String, bool), ContextError> {
     let last = buf.line_count().saturating_sub(1);
     let s = expand_leading_docs_and_attrs(buf, sym_start.min(last));
     let e = sym_end.min(last).max(s);
     let len = e - s + 1;
     if len <= max_lines {
-        return format_lines_range(buf, s, e, max_chars);
+        return format_lines_range(buf, s, e, max_chars, pem_ranges, redacted_count, cancel);
     }
     // Giant symbol: include signature/head + cursor window + explicit omission markers.
+    let mut last_pem = None;
     let head_end = (s + TARGET_HEAD_LINES - 1).min(e);
     let win_start = cursor_line.saturating_sub(TARGET_CURSOR_RADIUS).max(head_end + 1).min(e);
     let win_end = cursor_line.saturating_add(TARGET_CURSOR_RADIUS).min(e).max(win_start);
     let mut out = String::new();
     let mut truncated = true;
     for i in s..=head_end {
-        let line = format!("{}\n", format_single_line(buf, i));
+        if (i - s) & 63 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(ContextError::Cancelled);
+        }
+        let line = format!("{}\n", format_single_line(buf, i, pem_ranges, &mut last_pem, redacted_count));
         if out.len() + line.len() > max_chars && !out.is_empty() {
             out.push_str(&format!("[... lines {}–{} omitted for budget ...]\n", i + 1, e + 1));
-            return (out, true);
+            return Ok((out, true));
         }
         out.push_str(&line);
     }
@@ -1473,10 +2022,13 @@ fn format_symbol_snippet(
     }
     if win_start <= e && win_start > head_end {
         for i in win_start..=win_end {
-            let line = format!("{}\n", format_single_line(buf, i));
+            if (i - win_start) & 63 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(ContextError::Cancelled);
+            }
+            let line = format!("{}\n", format_single_line(buf, i, pem_ranges, &mut last_pem, redacted_count));
             if out.len() + line.len() > max_chars && !out.is_empty() {
                 out.push_str(&format!("[... lines {}–{} omitted for budget ...]\n", i + 1, e + 1));
-                return (out, true);
+                return Ok((out, true));
             }
             out.push_str(&line);
         }
@@ -1488,5 +2040,5 @@ fn format_symbol_snippet(
     } else if head_end < e {
         out.push_str(&format!("[... lines {}–{} omitted ...]\n", head_end + 2, e + 1));
     }
-    (out, truncated)
+    Ok((out, truncated))
 }

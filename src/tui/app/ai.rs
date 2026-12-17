@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use secrecy::{ExposeSecret, SecretString};
@@ -12,18 +12,45 @@ use zeroize::Zeroize;
 use super::mouse::{HitTarget, Region};
 use super::{App, AppEvent, Focus, Level, Overlay};
 use crate::ai::cache::{AiCache, CacheKey};
-use crate::ai::client::GeminiClient;
+use crate::ai::client::{GeminiClient, MAX_STREAM_REPLY_BYTES};
 use crate::ai::consent::ConsentStore;
 use crate::ai::context::{BuiltContext, ContextError, ContextInput, ContextManifest, ContextTarget, build_context};
 use crate::ai::prompts::{FOLLOWUP_HISTORY_BUDGET_CHARS, build_gemini_payload, generate_nonce, trim_followup_turns};
-use crate::ai::{AiMode, AiProviderClient, ChatTurn, ModelInfo, StreamEvent, StreamRequest, TurnRole};
-use crate::config::{ApiKeySource, normalize_model_id, patch_toml_file};
+use crate::ai::redact::redact_text;
+use crate::ai::{AiMode, AiProviderClient, CancelToken, ChatTurn, ModelInfo, StreamEvent, StreamRequest, TurnRole};
+use crate::config::{ApiKeySource, DEFAULT_GEMINI_BASE_URL, normalize_model_id, patch_toml_file};
 use crate::text;
 use crate::tui::markdown::MarkdownCache;
 use crate::tui::view;
 
 const MAX_QUESTION_BYTES: usize = 2048;
 const MAX_FILTER_BYTES: usize = 256;
+/// Hard ceiling on live OS worker threads spawned by AI requests (key/HTTP/models).
+const MAX_INFLIGHT_AI_THREADS: usize = 6;
+
+/// RAII concurrency slot capping in-flight OS worker threads for AI operations.
+struct ThreadSlot(Arc<AtomicUsize>);
+
+impl ThreadSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>, limit: usize) -> Option<ThreadSlot> {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Some(ThreadSlot(counter.clone())),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 /// Terminal width threshold below which opening `AiPanel` auto-collapses the sidebar.
 pub const AI_COLLAPSE_SIDEBAR_WIDTH: u16 = 130;
 /// Minimum total width to place `AiPanel` to the right of `Code` (`50 + 36`); below this,
@@ -50,7 +77,7 @@ impl TextInput {
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
+        self.text.zeroize();
         self.cursor = 0;
     }
 
@@ -297,6 +324,7 @@ pub struct AiState {
     pub models_cache: Option<Vec<ModelInfo>>,
     pub models_busy: bool,
     pub models_req: u64,
+    pub models_cancel: Option<Arc<CancelToken>>,
     pub models_error: Option<String>,
     pub thread: Option<AiThread>,
     pub pending_user_turn: Option<String>,
@@ -308,7 +336,8 @@ pub struct AiState {
     pub busy: bool,
     pub busy_label: &'static str,
     pub req_id: u64,
-    pub cancel: Option<Arc<AtomicBool>>,
+    pub cancel: Option<Arc<CancelToken>>,
+    pub inflight_threads: Arc<AtomicUsize>,
     pub scroll: usize,
     pub stick_bottom: bool,
     /// Bottom-docked inline `Space q` input box inside `AiPanel`.
@@ -343,6 +372,7 @@ impl AiState {
             models_cache: None,
             models_busy: false,
             models_req: 0,
+            models_cancel: None,
             models_error: None,
             thread: None,
             pending_user_turn: None,
@@ -355,6 +385,7 @@ impl AiState {
             busy_label: "",
             req_id: 0,
             cancel: None,
+            inflight_threads: Arc::new(AtomicUsize::new(0)),
             scroll: 0,
             stick_bottom: true,
             input: TextInput::default(),
@@ -491,7 +522,7 @@ impl App {
 
     pub fn ai_cancel(&mut self) {
         if let Some(c) = self.ai.cancel.take() {
-            c.store(true, Ordering::Relaxed);
+            c.cancel();
         }
         self.ai.req_id = self.ai.req_id.wrapping_add(1);
         self.ai.busy = false;
@@ -502,6 +533,14 @@ impl App {
         self.ai.pending_user_turn = None;
         self.ai.streaming_text.clear();
         self.dirty = true;
+    }
+
+    pub fn ai_cancel_models(&mut self) {
+        if let Some(c) = self.ai.models_cancel.take() {
+            c.cancel();
+        }
+        self.ai.models_busy = false;
+        self.ai.models_req = self.ai.models_req.wrapping_add(1);
     }
 
     pub(super) fn ai_copy_latest_reply(&mut self) {
@@ -558,8 +597,8 @@ impl App {
     }
 
     fn start_ai_intent(&mut self, intent: PendingAiIntent) {
-        self.open_ai_panel(true);
-        // 1. Check API key + model configured; if missing, open setup and auto-resume.
+        // 1. Check API key + model configured BEFORE opening `AiPanel`, so cancelling setup
+        // (`Esc` in Settings or ModelPicker) does not leave an empty AI pane open.
         if self.cfg.ai.key_source() == ApiKeySource::Missing {
             self.ai.pending_resume = Some(intent);
             self.toast(Level::Info, "Configure a Gemini API key (or set GEMINI_API_KEY) to continue".into());
@@ -572,6 +611,7 @@ impl App {
             self.open_model_picker(false);
             return;
         };
+        self.open_ai_panel(true);
         let base_url = match self.cfg.ai.effective_base_url() {
             Ok(u) => u,
             Err(e) => {
@@ -586,12 +626,22 @@ impl App {
             && let Some(thread) = self.ai.thread.clone()
         {
             self.ai_cancel();
-            let trimmed_hist = trim_followup_turns(&thread.turns, Some(q), FOLLOWUP_HISTORY_BUDGET_CHARS);
+            let rq = redact_text(q);
+            if rq.count > 0 {
+                self.toast(Level::Warn, format!("Redacted {} potential secret(s) from follow-up question", rq.count));
+            }
+            let safe_q = rq.text;
+            let trimmed_hist = trim_followup_turns(&thread.turns, Some(&safe_q), FOLLOWUP_HISTORY_BUDGET_CHARS);
             let mut key_turns = trimmed_hist;
-            key_turns.push(ChatTurn { role: TurnRole::User, text: q.clone() });
+            key_turns.push(ChatTurn { role: TurnRole::User, text: safe_q.clone() });
+            let temperature = self.cfg.ai.clamped_temperature();
+            let max_output_tokens = self.cfg.ai.max_output_tokens;
             let cache_key = CacheKey::build(
+                &base_url,
                 &model,
                 thread.context.mode,
+                temperature,
+                max_output_tokens,
                 &thread.context.canonical_text,
                 thread.context.initial_question.as_deref(),
                 &key_turns,
@@ -599,12 +649,12 @@ impl App {
             let prep = PreparedRequest {
                 context: thread.context,
                 history: thread.turns,
-                pending_user: Some(q.clone()),
+                pending_user: Some(safe_q),
                 model,
                 base_url,
                 allow_insecure_http: self.cfg.ai.allow_insecure_http,
-                temperature: self.cfg.ai.clamped_temperature(),
-                max_output_tokens: self.cfg.ai.max_output_tokens,
+                temperature,
+                max_output_tokens,
                 cache_key,
                 bypass_cache: false,
                 is_followup: true,
@@ -650,7 +700,7 @@ impl App {
 
         self.ai_cancel();
         let req_id = self.next_req();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
         self.ai.req_id = req_id;
         self.ai.cancel = Some(cancel.clone());
         self.ai.busy = true;
@@ -681,7 +731,7 @@ impl App {
         };
         let tx = self.tx.clone();
         self.pool.spawn(move || {
-            let result = build_context(&input, &cancel);
+            let result = build_context(&input, cancel.flag());
             let _ = tx.send(AppEvent::AiContextBuilt { req: req_id, result });
         });
     }
@@ -714,9 +764,14 @@ impl App {
         if let Some(q) = &pending_user {
             key_turns.push(ChatTurn { role: TurnRole::User, text: q.clone() });
         }
+        let temperature = self.cfg.ai.clamped_temperature();
+        let max_output_tokens = self.cfg.ai.max_output_tokens;
         let cache_key = CacheKey::build(
+            &base_url,
             &model,
             thread.context.mode,
+            temperature,
+            max_output_tokens,
             &thread.context.canonical_text,
             thread.context.initial_question.as_deref(),
             &key_turns,
@@ -730,8 +785,8 @@ impl App {
             model,
             base_url,
             allow_insecure_http: self.cfg.ai.allow_insecure_http,
-            temperature: self.cfg.ai.clamped_temperature(),
-            max_output_tokens: self.cfg.ai.max_output_tokens,
+            temperature,
+            max_output_tokens,
             cache_key,
             bypass_cache: true,
             is_followup,
@@ -757,7 +812,11 @@ impl App {
             }
         };
         let Some(model) = self.ai.active_model.clone() else {
-            self.open_model_picker(false);
+            if self.overlay.is_none() {
+                self.open_model_picker(false);
+            } else {
+                self.toast(Level::Info, "Select a Gemini model to continue".into());
+            }
             return;
         };
         let base_url = match self.cfg.ai.effective_base_url() {
@@ -768,8 +827,18 @@ impl App {
                 return;
             }
         };
-        let cache_key =
-            CacheKey::build(&model, built.mode, &built.canonical_text, built.initial_question.as_deref(), &[]);
+        let temperature = self.cfg.ai.clamped_temperature();
+        let max_output_tokens = self.cfg.ai.max_output_tokens;
+        let cache_key = CacheKey::build(
+            &base_url,
+            &model,
+            built.mode,
+            temperature,
+            max_output_tokens,
+            &built.canonical_text,
+            built.initial_question.as_deref(),
+            &[],
+        );
         let prep = PreparedRequest {
             context: built,
             history: Vec::new(),
@@ -777,8 +846,8 @@ impl App {
             model,
             base_url,
             allow_insecure_http: self.cfg.ai.allow_insecure_http,
-            temperature: self.cfg.ai.clamped_temperature(),
-            max_output_tokens: self.cfg.ai.max_output_tokens,
+            temperature,
+            max_output_tokens,
             cache_key,
             bypass_cache: false,
             is_followup: false,
@@ -788,9 +857,21 @@ impl App {
     }
 
     fn proceed_after_context(&mut self, prep: PreparedRequest) {
-        // 4. Informed consent BEFORE cache/network so first remote send in a repo always
-        // shows the real Context Manifest (files, line ranges, size, redactions).
-        if !self.ai.consent.status(&self.root).is_allowed() {
+        // 4. Informed consent BEFORE cache/network so first remote send in a repo (or to a new
+        // destination host/origin) always shows the real Context Manifest.
+        if !self.ai.consent.status_for(&self.root, &prep.base_url).is_allowed() {
+            if self.overlay.is_some() {
+                // Never overwrite an active modal (e.g., Settings or Theme Picker) from an
+                // asynchronous worker completion; pause cleanly and let the user retry.
+                self.ai.pending_stream = None;
+                self.ai.pending_user_turn = None;
+                self.toast(
+                    Level::Info,
+                    "AI consent needed — close the current dialog and retry to review context".into(),
+                );
+                self.dirty = true;
+                return;
+            }
             let host = url::Url::parse(&prep.base_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string))
@@ -842,23 +923,40 @@ impl App {
         }
 
         // 6. Resolve API key off the UI thread (in case `api_key_cmd` runs a subprocess).
+        let Some(slot) = ThreadSlot::try_acquire(&self.ai.inflight_threads, MAX_INFLIGHT_AI_THREADS) else {
+            self.ai.pending_stream = None;
+            self.ai.pending_user_turn = None;
+            let msg = "Too many AI requests still shutting down — please wait a moment and retry.".to_string();
+            self.ai.streaming_error = Some(msg.clone());
+            self.toast(Level::Warn, msg);
+            self.dirty = true;
+            return;
+        };
         let req_id = self.next_req();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
         self.ai.req_id = req_id;
-        self.ai.cancel = Some(cancel.clone());
+        self.ai.cancel = Some(cancel);
         self.ai.busy = true;
         self.ai.busy_label = "Resolving key…";
         self.ai.pending_stream = Some(prep);
 
         let cfg = self.cfg.ai.clone();
         let tx = self.tx.clone();
-        std::thread::Builder::new()
-            .name("srcscope-ai-key".into())
-            .spawn(move || {
-                let res = cfg.resolve_api_key();
-                let _ = tx.send(AppEvent::AiKeyResolved { req: req_id, result: res });
-            })
-            .expect("spawn ai key thread");
+        if let Err(e) = std::thread::Builder::new().name("srcscope-ai-key".into()).spawn(move || {
+            let _slot = slot;
+            let res = cfg.resolve_api_key_cancellable(Some(cancel_worker.flag()));
+            let _ = tx.send(AppEvent::AiKeyResolved { req: req_id, result: res });
+        }) {
+            self.ai.busy = false;
+            self.ai.busy_label = "";
+            self.ai.cancel = None;
+            self.ai.pending_stream = None;
+            self.ai.pending_user_turn = None;
+            let msg = format!("Failed to start AI key worker: {e}");
+            self.ai.streaming_error = Some(msg.clone());
+            self.toast(Level::Error, msg);
+        }
         self.dirty = true;
     }
 
@@ -874,6 +972,17 @@ impl App {
             self.ai.busy = false;
             return;
         };
+        // Re-verify destination-bound repo consent right before hitting the network in case the
+        // user revoked it or changed `base_url` while `api_key_cmd` was executing.
+        if !self.ai.consent.status_for(&self.root, &prep.base_url).is_allowed() {
+            self.ai.busy = false;
+            self.ai.busy_label = "";
+            self.ai.cancel = None;
+            self.ai.pending_stream = None;
+            self.ai.pending_user_turn = None;
+            self.dirty = true;
+            return;
+        }
         let api_key = match result {
             Ok(Some((k, _))) => k,
             Ok(None) => {
@@ -923,30 +1032,49 @@ impl App {
             prep.max_output_tokens,
             &nonce,
         );
+        let Some(slot) = ThreadSlot::try_acquire(&self.ai.inflight_threads, MAX_INFLIGHT_AI_THREADS) else {
+            self.ai.busy = false;
+            self.ai.busy_label = "";
+            self.ai.cancel = None;
+            self.ai.pending_stream = None;
+            self.ai.pending_user_turn = None;
+            let msg = "Too many AI streams still shutting down — please wait a moment and retry.".to_string();
+            self.ai.streaming_error = Some(msg.clone());
+            self.toast(Level::Warn, msg);
+            self.dirty = true;
+            return;
+        };
         self.ai.busy_label = "Contacting Gemini…";
-        let cancel = self.ai.cancel.clone().unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let cancel = self.ai.cancel.clone().unwrap_or_default();
         let provider = self.ai.provider.clone();
         let tx = self.tx.clone();
-        std::thread::Builder::new()
-            .name("srcscope-ai-http".into())
-            .spawn(move || {
-                let sreq = StreamRequest {
-                    base_url: &prep.base_url,
-                    allow_insecure_http: prep.allow_insecure_http,
-                    api_key: &api_key,
-                    model: &prep.model,
-                    payload_json: &payload,
-                };
-                let mut cb = |ev: StreamEvent| tx.send(AppEvent::AiStream { req, event: Ok(ev) }).is_ok();
-                if let Err(e) = provider.stream_generate(&sreq, &cancel, &mut cb) {
-                    // Scrub the raw API key defensively even though `client.rs` never logs headers.
-                    let key_str = api_key.expose_secret();
-                    let safe =
-                        if !key_str.is_empty() && e.contains(key_str) { e.replace(key_str, "[REDACTED]") } else { e };
-                    let _ = tx.send(AppEvent::AiStream { req, event: Err(safe) });
-                }
-            })
-            .expect("spawn ai http thread");
+        if let Err(e) = std::thread::Builder::new().name("srcscope-ai-http".into()).spawn(move || {
+            let _slot = slot;
+            let sreq = StreamRequest {
+                base_url: &prep.base_url,
+                allow_insecure_http: prep.allow_insecure_http,
+                api_key: &api_key,
+                model: &prep.model,
+                payload_json: &payload,
+            };
+            let mut cb = |ev: StreamEvent| tx.send(AppEvent::AiStream { req, event: Ok(ev) }).is_ok();
+            if let Err(e) = provider.stream_generate(&sreq, &cancel, &mut cb) {
+                // Scrub the raw API key defensively even though `client.rs` never logs headers.
+                let key_str = api_key.expose_secret();
+                let safe =
+                    if !key_str.is_empty() && e.contains(key_str) { e.replace(key_str, "[REDACTED]") } else { e };
+                let _ = tx.send(AppEvent::AiStream { req, event: Err(safe) });
+            }
+        }) {
+            self.ai.busy = false;
+            self.ai.busy_label = "";
+            self.ai.cancel = None;
+            self.ai.pending_stream = None;
+            self.ai.pending_user_turn = None;
+            let msg = format!("Failed to start AI HTTP worker: {e}");
+            self.ai.streaming_error = Some(msg.clone());
+            self.toast(Level::Error, msg);
+        }
         self.dirty = true;
     }
 
@@ -963,7 +1091,22 @@ impl App {
             Ok(StreamEvent::Delta(chunk)) => {
                 self.ai.streaming_thinking = false;
                 self.ai.busy_label = "Streaming…";
-                self.ai.streaming_text.push_str(&chunk);
+                let rem = MAX_STREAM_REPLY_BYTES.saturating_sub(self.ai.streaming_text.len());
+                if rem == 0 {
+                    if let Some(c) = &self.ai.cancel {
+                        c.cancel();
+                    }
+                    self.ai.streaming_warning = Some("Response truncated at 512 KiB safety limit.".into());
+                } else if chunk.len() > rem {
+                    let clipped = crate::util::truncate_on_char_boundary(&chunk, rem);
+                    self.ai.streaming_text.push_str(clipped);
+                    if let Some(c) = &self.ai.cancel {
+                        c.cancel();
+                    }
+                    self.ai.streaming_warning = Some("Response truncated at 512 KiB safety limit.".into());
+                } else {
+                    self.ai.streaming_text.push_str(&chunk);
+                }
             }
             Ok(StreamEvent::Done(reason)) => {
                 self.ai.busy = false;
@@ -972,7 +1115,10 @@ impl App {
                 self.ai.cancel = None;
                 let reply = std::mem::take(&mut self.ai.streaming_text);
                 let prep = self.ai.pending_stream.take();
-                self.ai.streaming_warning = reason.warning();
+                let was_truncated = self.ai.streaming_warning.is_some();
+                if let Some(w) = reason.warning() {
+                    self.ai.streaming_warning = Some(w);
+                }
                 if !reply.trim().is_empty() {
                     if let Some(thread) = &mut self.ai.thread {
                         if let Some(q) = self.ai.pending_user_turn.take() {
@@ -981,6 +1127,7 @@ impl App {
                         thread.turns.push(ChatTurn { role: TurnRole::Model, text: reply.clone() });
                     }
                     if reason.is_cacheable()
+                        && !was_truncated
                         && let Some(p) = prep
                     {
                         self.ai.cache.insert(p.cache_key, reply);
@@ -1025,92 +1172,110 @@ impl App {
                     self.ai.input_focused = false;
                     return true;
                 }
-                _ => return self.ai.input.handle_edit_key(key, MAX_QUESTION_BYTES),
+                _ => {
+                    let _ = self.ai.input.handle_edit_key(key, MAX_QUESTION_BYTES);
+                    return true;
+                }
             }
         }
-        let max_scroll = self
-            .last_frame(|t| match t {
-                HitTarget::AiBody { max_scroll } => Some(max_scroll),
-                _ => None,
-            })
-            .unwrap_or(usize::MAX);
+        let max_scroll = self.last_frame(|t| match t {
+            HitTarget::AiBody { max_scroll } => Some(max_scroll),
+            _ => None,
+        });
+        let limit = max_scroll.unwrap_or(usize::MAX);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let plain = !ctrl && !alt;
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.ai.scroll = (self.ai.scroll + 1).min(max_scroll);
-                if self.ai.scroll >= max_scroll {
+            KeyCode::Char('j') if plain => {
+                self.ai.scroll = self.ai.scroll.saturating_add(1).min(limit);
+                if max_scroll.is_some_and(|m| self.ai.scroll >= m) {
                     self.ai.stick_bottom = true;
                 }
                 true
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Down if !alt => {
+                self.ai.scroll = self.ai.scroll.saturating_add(1).min(limit);
+                if max_scroll.is_some_and(|m| self.ai.scroll >= m) {
+                    self.ai.stick_bottom = true;
+                }
+                true
+            }
+            KeyCode::Char('k') if plain => {
                 self.ai.scroll = self.ai.scroll.saturating_sub(1);
                 self.ai.stick_bottom = false;
                 true
             }
-            KeyCode::Char('d') if ctrl => {
-                self.ai.scroll = (self.ai.scroll + 10).min(max_scroll);
-                if self.ai.scroll >= max_scroll {
+            KeyCode::Up if !alt => {
+                self.ai.scroll = self.ai.scroll.saturating_sub(1);
+                self.ai.stick_bottom = false;
+                true
+            }
+            KeyCode::Char('d') if ctrl && !alt => {
+                self.ai.scroll = self.ai.scroll.saturating_add(10).min(limit);
+                if max_scroll.is_some_and(|m| self.ai.scroll >= m) {
                     self.ai.stick_bottom = true;
                 }
                 true
             }
-            KeyCode::Char('u') if ctrl => {
+            KeyCode::Char('u') if ctrl && !alt => {
                 self.ai.scroll = self.ai.scroll.saturating_sub(10);
                 self.ai.stick_bottom = false;
                 true
             }
-            KeyCode::PageDown => {
-                self.ai.scroll = (self.ai.scroll + 20).min(max_scroll);
-                if self.ai.scroll >= max_scroll {
+            KeyCode::PageDown if !alt => {
+                self.ai.scroll = self.ai.scroll.saturating_add(20).min(limit);
+                if max_scroll.is_some_and(|m| self.ai.scroll >= m) {
                     self.ai.stick_bottom = true;
                 }
                 true
             }
-            KeyCode::PageUp => {
+            KeyCode::PageUp if !alt => {
                 self.ai.scroll = self.ai.scroll.saturating_sub(20);
                 self.ai.stick_bottom = false;
                 true
             }
-            KeyCode::Char('G') => {
-                self.ai.scroll = max_scroll;
+            KeyCode::Char('G') if plain => {
+                if let Some(m) = max_scroll {
+                    self.ai.scroll = m;
+                }
                 self.ai.stick_bottom = true;
                 true
             }
-            KeyCode::Char('g') => {
+            KeyCode::Char('g') if plain => {
                 self.ai.scroll = 0;
                 self.ai.stick_bottom = false;
                 true
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if plain => {
                 self.ai_regenerate();
                 true
             }
-            KeyCode::Char('c') if !ctrl => {
+            KeyCode::Char('c') if plain => {
                 self.ai_clear_thread();
                 true
             }
-            KeyCode::Char('y') => {
+            KeyCode::Char('y') if plain => {
                 self.ai_copy_latest_reply();
                 true
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('m') if plain => {
                 self.open_model_picker(false);
                 true
             }
-            KeyCode::Char('S') => {
+            KeyCode::Char('S') if plain => {
                 self.open_settings();
                 true
             }
-            KeyCode::Char('i') | KeyCode::Char('a') => {
+            KeyCode::Char('i') | KeyCode::Char('a') if plain => {
                 self.ai.input_focused = true;
                 true
             }
-            KeyCode::Char('q') => {
+            KeyCode::Char('q') if plain => {
                 self.close_ai_panel();
                 true
             }
-            KeyCode::Esc => {
+            KeyCode::Esc if plain => {
                 if self.ai.busy {
                     self.ai_cancel();
                     self.toast(Level::Info, "AI request cancelled".into());
@@ -1154,15 +1319,21 @@ impl App {
 
     fn approve_ai_send(&mut self, always: bool) {
         self.overlay = None;
+        let prep = self.ai.pending_stream.take();
+        let base_url = prep
+            .as_ref()
+            .map(|p| p.base_url.clone())
+            .or_else(|| self.cfg.ai.effective_base_url().ok())
+            .unwrap_or_else(|| DEFAULT_GEMINI_BASE_URL.to_string());
         if always {
-            if let Err(e) = self.ai.consent.allow_always(&self.root, self.ai.consent_path.as_deref()) {
+            if let Err(e) = self.ai.consent.allow_always_for(&self.root, &base_url, self.ai.consent_path.as_deref()) {
                 self.toast(Level::Warn, format!("could not persist AI consent (allowing this session): {e}"));
-                self.ai.consent.allow_session();
+                self.ai.consent.allow_session_for(&base_url);
             }
         } else {
-            self.ai.consent.allow_session();
+            self.ai.consent.allow_session_for(&base_url);
         }
-        if let Some(prep) = self.ai.pending_stream.take() {
+        if let Some(prep) = prep {
             self.dispatch_prepared(prep);
         }
     }
@@ -1231,28 +1402,41 @@ impl App {
                 return;
             }
         };
+        if self.ai.models_busy {
+            return;
+        }
+        let Some(slot) = ThreadSlot::try_acquire(&self.ai.inflight_threads, MAX_INFLIGHT_AI_THREADS) else {
+            self.ai.models_error = Some("Too many AI requests in flight — please wait and retry.".into());
+            self.dirty = true;
+            return;
+        };
         let req_id = self.next_req();
+        let cancel = CancelToken::new();
+        let cancel_worker = cancel.clone();
         self.ai.models_req = req_id;
+        self.ai.models_cancel = Some(cancel);
         self.ai.models_busy = true;
         self.ai.models_error = None;
         let cfg = self.cfg.ai.clone();
         let allow_http = cfg.allow_insecure_http;
         let provider = self.ai.provider.clone();
         let tx = self.tx.clone();
-        std::thread::Builder::new()
-            .name("srcscope-ai-models".into())
-            .spawn(move || {
-                let res = match cfg.resolve_api_key() {
-                    Ok(Some((key, _))) => provider.list_models(&base_url, allow_http, &key).map_err(|e| {
-                        let k = key.expose_secret();
-                        if !k.is_empty() && e.contains(k) { e.replace(k, "[REDACTED]") } else { e }
-                    }),
-                    Ok(None) => Err("No Gemini API key configured (you can still type a custom model ID).".into()),
-                    Err(e) => Err(e),
-                };
-                let _ = tx.send(AppEvent::AiModelsLoaded { req: req_id, result: res });
-            })
-            .expect("spawn ai models thread");
+        if let Err(e) = std::thread::Builder::new().name("srcscope-ai-models".into()).spawn(move || {
+            let _slot = slot;
+            let res = match cfg.resolve_api_key_cancellable(Some(cancel_worker.flag())) {
+                Ok(Some((key, _))) => provider.list_models(&base_url, allow_http, &key, &cancel_worker).map_err(|e| {
+                    let k = key.expose_secret();
+                    if !k.is_empty() && e.contains(k) { e.replace(k, "[REDACTED]") } else { e }
+                }),
+                Ok(None) => Err("No Gemini API key configured (you can still type a custom model ID).".into()),
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(AppEvent::AiModelsLoaded { req: req_id, result: res });
+        }) {
+            self.ai.models_busy = false;
+            self.ai.models_cancel = None;
+            self.ai.models_error = Some(format!("Failed to start model-fetch worker: {e}"));
+        }
         self.dirty = true;
     }
 
@@ -1261,6 +1445,7 @@ impl App {
             return;
         }
         self.ai.models_busy = false;
+        self.ai.models_cancel = None;
         match result {
             Ok(models) => {
                 self.ai.models_cache = Some(models);
@@ -1397,6 +1582,9 @@ impl App {
 
     fn close_model_picker(&mut self, chosen: Option<String>) {
         let Some(Overlay::ModelPicker(mp)) = self.overlay.take() else { return };
+        if self.ai.models_busy {
+            self.ai_cancel_models();
+        }
         if mp.from_settings {
             if let Some(mut s) = mp.saved_settings {
                 if let Some(m) = chosen {

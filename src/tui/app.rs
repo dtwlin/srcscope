@@ -745,6 +745,9 @@ impl App {
             AppEvent::AiKeyResolved { req, result } => self.handle_ai_key_resolved(req, result),
             AppEvent::AiStream { req, event } => self.handle_ai_stream(req, event),
         }
+        if self.focus != Focus::Ai || !self.layout.ai {
+            self.ai.input_focused = false;
+        }
         self.sync_picker_preview();
         self.sync_blame_viewport();
     }
@@ -813,7 +816,12 @@ impl App {
             self.dirty = true;
             return;
         }
-        if self.layout.ai && self.focus == Focus::Ai && self.ai.input_focused {
+        if self.overlay.is_none()
+            && self.prompt.is_none()
+            && self.layout.ai
+            && self.focus == Focus::Ai
+            && self.ai.input_focused
+        {
             let joined = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
             self.ai.input.insert_str(&joined, 2048);
             self.dirty = true;

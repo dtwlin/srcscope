@@ -190,7 +190,14 @@ impl App {
             Some(Overlay::LspStatus { .. }) => return self.lsp_status_mouse(ev, hit),
             Some(Overlay::ConfirmExport(_)) => {
                 if down && hit.map(|r| r.target) != Some(HitTarget::ConfirmExport) {
-                    self.overlay = None;
+                    let prior = match self.overlay.take() {
+                        Some(Overlay::ConfirmExport(p)) => p.prior_canvas,
+                        other => {
+                            self.overlay = other;
+                            None
+                        }
+                    };
+                    self.overlay = prior.map(Overlay::GraphCanvas);
                     self.toast(Level::Info, "export cancelled".into());
                 }
                 return;
@@ -642,6 +649,7 @@ impl App {
             return;
         };
         let mut on_selection = false;
+        self.ai.input_focused = false;
         match r.target {
             HitTarget::CodeText { gutter } => {
                 self.focus = Focus::Code;

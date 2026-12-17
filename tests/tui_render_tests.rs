@@ -296,3 +296,46 @@ fn sticky_headers_preview_and_viewport_sizes_including_giant_and_minified_files(
         app.shutdown();
     }
 }
+
+#[test]
+fn custom_theme_override_with_multibyte_hash_color_does_not_panic() {
+    let mut overrides = std::collections::HashMap::new();
+    // 3-byte UTF-8 character after `#` used to panic slicing `&hex[0..1]` inside `parse_color`.
+    overrides.insert("keyword".into(), "#漢".into());
+    overrides.insert("bg".into(), "#日本語".into());
+    overrides.insert("string".into(), "fg:#漢 bg:#日本語".into());
+    let (theme, warn) = Theme::resolve("ansi", ColorMode::TrueColor, None, &overrides);
+    assert!(warn.is_some(), "invalid non-ASCII hex overrides must report warnings");
+    let _ = theme.base;
+}
+
+#[test]
+fn layout_and_picker_survive_extreme_dimensions_without_overflow() {
+    let mut f = common::fixture("src/main.c");
+    f.wait_parsed();
+    f.app.layout.ai = true;
+    f.app.layout.sidebar = true;
+    f.app.layout.drawer = true;
+
+    // `compute_layout` previously overflowed `u16` on `main.width * 45` (>= 1457) or `work.width * 2` (>= 32768).
+    for (w, h) in [(1, 1), (2, 2), (3, 3), (1500, 40), (40_000, 200), (u16::MAX, u16::MAX)] {
+        let panes = srcscope::tui::render::compute_layout(ratatui::layout::Rect::new(0, 0, w, h), &f.app);
+        assert!(panes.status.height <= h);
+    }
+
+    // Open Theme Picker and File Picker and draw at tiny widths (including `width <= 2` where `input.width == 0`).
+    f.keys(" T");
+    assert!(matches!(f.app.overlay, Some(Overlay::Picker(_))));
+    for (w, h) in [(1, 1), (2, 2), (3, 3), (4, 4), (10, 4)] {
+        let _ = f.render(w, h);
+    }
+    f.key(KeyCode::Esc);
+
+    f.keys(" f");
+    assert!(matches!(f.app.overlay, Some(Overlay::Picker(_))));
+    for (w, h) in [(1, 1), (2, 2), (3, 3), (10, 4)] {
+        let _ = f.render(w, h);
+    }
+    f.key(KeyCode::Esc);
+    f.app.shutdown();
+}

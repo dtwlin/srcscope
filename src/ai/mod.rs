@@ -19,9 +19,90 @@ pub mod context;
 pub mod prompts;
 pub mod redact;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use secrecy::SecretString;
+
+type CancelHook = (u64, Box<dyn FnOnce() + Send>);
+
+/// Cooperative + socket-interrupting cancellation token for AI workers.
+///
+/// Polling [`Self::is_cancelled`] or [`Self::flag`] works everywhere, while [`Self::on_cancel`]
+/// lets blocking I/O (such as `ureq::Agent::shutdown`) wake up immediately on cancellation
+/// without waiting out multi-minute socket timeouts or spawning extra watchdog threads.
+#[derive(Default)]
+pub struct CancelToken {
+    flag: AtomicBool,
+    next_id: AtomicU64,
+    hooks: Mutex<Vec<CancelHook>>,
+}
+
+/// RAII handle that unregisters a cancel hook when an operation finishes normally.
+pub struct CancelGuard {
+    token: Arc<CancelToken>,
+    id: u64,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.token.hooks.lock() {
+            guard.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Arc<CancelToken> {
+        Arc::new(CancelToken::default())
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    pub fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    /// Marks the token cancelled and invokes all registered interruption hooks immediately.
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        let callbacks: Vec<CancelHook> = match self.hooks.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for (_, cb) in callbacks {
+            cb();
+        }
+    }
+
+    /// Registers `f` to run immediately if cancelled (or right now if already cancelled).
+    /// Dropping the returned [`CancelGuard`] unregisters `f` so captured resources (such as an
+    /// `Agent` handle) are released promptly when the operation finishes normally.
+    pub fn on_cancel(self: &Arc<Self>, f: impl FnOnce() + Send + 'static) -> CancelGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut run_now = None;
+        match self.hooks.lock() {
+            Ok(mut guard) => {
+                if self.flag.load(Ordering::Acquire) {
+                    run_now = Some(f);
+                } else {
+                    guard.push((id, Box::new(f)));
+                }
+            }
+            Err(_) => {
+                if self.flag.load(Ordering::Acquire) {
+                    run_now = Some(f);
+                }
+            }
+        }
+        if let Some(cb) = run_now {
+            cb();
+        }
+        CancelGuard { token: self.clone(), id }
+    }
+}
 
 /// Current prompt template version; bump whenever `systemInstruction` or mode templates
 /// change so [`cache::AiCache`] keys stay distinct.
@@ -140,7 +221,11 @@ impl FinishReason {
             "MAX_TOKENS" => FinishReason::MaxTokens,
             "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" | "SPII" => FinishReason::Safety,
             "RECITATION" => FinishReason::Recitation,
-            other => FinishReason::Other(other.to_string()),
+            other => {
+                let clean = crate::text::sanitize_inline(other);
+                let clipped = crate::util::truncate_on_char_boundary(&clean, 64).to_string();
+                FinishReason::Other(clipped)
+            }
         }
     }
 
@@ -187,12 +272,13 @@ pub trait AiProviderClient: Send + Sync {
         base_url: &str,
         allow_insecure_http: bool,
         api_key: &SecretString,
+        cancel: &Arc<CancelToken>,
     ) -> Result<Vec<ModelInfo>, String>;
 
     fn stream_generate(
         &self,
         req: &StreamRequest<'_>,
-        cancel: &AtomicBool,
+        cancel: &Arc<CancelToken>,
         on_event: &mut dyn FnMut(StreamEvent) -> bool,
     ) -> Result<(), String>;
 }

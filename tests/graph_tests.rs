@@ -378,3 +378,86 @@ fn canvas_layout_and_adversarial_export_security() {
         assert!(write_export_file(&link, "x", true).is_err(), "O_NOFOLLOW must reject symlinks");
     }
 }
+
+#[test]
+fn graph_canvas_overlay_preserves_drawer_export_confirm_and_auto_center() {
+    let (_ws, _data, root, mut app, rx) = make_app(
+        &[(
+            "src/lib.rs",
+            "\
+fn alpha() {
+    beta();
+}
+fn beta() {
+    gamma();
+}
+fn gamma() {}
+",
+        )],
+        "src/lib.rs:1:4",
+    );
+    assert!(pump(&mut app, &rx, common::index_done, 20));
+    assert!(pump(&mut app, &rx, |a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+
+    // 1. Fresh `Space G` when no graph is loaded must NOT force the bottom drawer open or steal `self.focus`.
+    assert!(!app.layout.drawer);
+    assert_eq!(app.focus, Focus::Code);
+    send_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph));
+    assert!(!app.layout.drawer, "Space G must not force drawer open behind the overlay");
+    assert_eq!(app.focus, Focus::Code, "Space G must not clobber underlying pane focus");
+    assert!(pump(&mut app, &rx, |a| a.drawer.call_graph.graph.is_some() && !a.drawer.call_graph.busy, 15));
+
+    // 2. While `Overlay::GraphCanvas` is active AND a tall drawer is also open, drawing a frame must
+    //    NOT let the hidden drawer overwrite `canvas_view` or consume `canvas_auto_center` before the
+    //    full-screen overlay renders.
+    app.layout.drawer = true;
+    app.layout.drawer_height = 20;
+    app.drawer.call_graph.canvas_auto_center = true;
+    let _ = draw(&mut app, 140, 44);
+    assert!(
+        app.drawer.call_graph.canvas_view.1 >= 30,
+        "full-screen canvas must own canvas_view height, got {:?}",
+        app.drawer.call_graph.canvas_view
+    );
+    assert!(!app.drawer.call_graph.canvas_auto_center);
+
+    // 3. Exporting to a workspace path via `:export-graph` from `Space G` shows `ConfirmExport` and
+    //    restores `Overlay::GraphCanvas` on both cancel (Esc / outside click) and confirm (`y`).
+    let inside = root.join("exported.mmd");
+    send_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    assert!(app.prompt.is_some());
+    for c in inside.to_string_lossy().chars() {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::ConfirmExport(_))));
+    // Cancel via Esc -> must return to `Overlay::GraphCanvas`, NOT drop the canvas overlay.
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph));
+    assert!(!inside.exists());
+
+    // Trigger ConfirmExport again and cancel via outside mouse click -> must also restore `Overlay::GraphCanvas`.
+    send_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    for c in inside.to_string_lossy().chars() {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::ConfirmExport(_))));
+    let _ = draw(&mut app, 140, 44);
+    send_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph));
+
+    // Trigger ConfirmExport and confirm via `y` -> writes file and restores `Overlay::GraphCanvas`.
+    send_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+    for c in inside.to_string_lossy().chars() {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::ConfirmExport(_))));
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(inside.exists(), "confirmed export must write file");
+    assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph));
+    app.shutdown();
+}

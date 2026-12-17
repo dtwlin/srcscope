@@ -21,22 +21,25 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use secrecy::{ExposeSecret, SecretString};
 use srcscope::ai::cache::{AiCache, CacheKey};
-use srcscope::ai::client::GeminiClient;
+use srcscope::ai::client::{GeminiClient, MAX_STREAM_REPLY_BYTES, read_sse_stream};
 use srcscope::ai::consent::{ConsentStatus, ConsentStore};
 use srcscope::ai::context::{ContextError, ContextInput, ContextTarget, build_context};
 use srcscope::ai::prompts::{
     build_gemini_payload, format_turn1, generate_nonce, system_instruction, trim_followup_turns,
 };
 use srcscope::ai::redact::{Denylist, redact_text};
-use srcscope::ai::{AiMode, AiProviderClient, ChatTurn, FinishReason, StreamEvent, StreamRequest, TurnRole};
+use srcscope::ai::{
+    AiMode, AiProviderClient, CancelToken, ChatTurn, FinishReason, StreamEvent, StreamRequest, TurnRole,
+};
 use srcscope::config::{
     AiConfig, ApiKeySource, Config, normalize_model_id, parse_tolerant, patch_toml_file, run_api_key_cmd,
-    validate_base_url,
+    run_api_key_cmd_cancellable, validate_base_url,
 };
 use srcscope::index::store::Store;
 use srcscope::index::walker::{IndexService, IndexSettings};
 use srcscope::nav::buffer::SourceBuffer;
-use srcscope::tui::app::{App, AppEvent, AppOptions, Focus, HitTarget, Overlay};
+use srcscope::tui::app::ai::TextInput;
+use srcscope::tui::app::{App, AppEvent, AppOptions, Focus, HitTarget, Overlay, SettingsState};
 use srcscope::tui::markdown::MarkdownCache;
 use srcscope::tui::render::{self, compute_layout};
 use srcscope::tui::theme::{ColorMode, Theme};
@@ -308,17 +311,35 @@ fn dual_tag_nonce_prevents_breakout_and_turn1_stays_pinned() {
 
 #[test]
 fn cache_key_is_pre_nonce_and_model_scoped_with_lru() {
-    let k1 = CacheKey::build("gemini-2.5-flash", AiMode::ExplainSymbol, "L1: fn a() {}", None, &[]);
-    let k2 = CacheKey::build("gemini-2.5-flash", AiMode::ExplainSymbol, "L1: fn a() {}", None, &[]);
-    let k_other = CacheKey::build("gemini-2.5-pro", AiMode::ExplainSymbol, "L1: fn a() {}", None, &[]);
+    let base = "https://generativelanguage.googleapis.com";
+    let k1 = CacheKey::build(base, "gemini-2.5-flash", AiMode::ExplainSymbol, 0.2, None, "L1: fn a() {}", None, &[]);
+    let k2 = CacheKey::build(base, "gemini-2.5-flash", AiMode::ExplainSymbol, 0.2, None, "L1: fn a() {}", None, &[]);
+    let k_other = CacheKey::build(base, "gemini-2.5-pro", AiMode::ExplainSymbol, 0.2, None, "L1: fn a() {}", None, &[]);
+    let k_url = CacheKey::build(
+        "https://proxy.example.com",
+        "gemini-2.5-flash",
+        AiMode::ExplainSymbol,
+        0.2,
+        None,
+        "L1: fn a() {}",
+        None,
+        &[],
+    );
+    let k_temp =
+        CacheKey::build(base, "gemini-2.5-flash", AiMode::ExplainSymbol, 0.8, None, "L1: fn a() {}", None, &[]);
+    let k_tok =
+        CacheKey::build(base, "gemini-2.5-flash", AiMode::ExplainSymbol, 0.2, Some(256), "L1: fn a() {}", None, &[]);
     assert_eq!(k1, k2);
     assert_ne!(k1, k_other);
+    assert_ne!(k1, k_url);
+    assert_ne!(k1, k_temp);
+    assert_ne!(k1, k_tok);
 
     let mut cache = AiCache::new(2);
     cache.insert(k1.clone(), "r1".into());
     cache.insert(k_other.clone(), "r2".into());
     assert_eq!(cache.get(&k1), Some("r1")); // touch k1 so k_other is LRU
-    let k3 = CacheKey::build("gemini-2.5-flash", AiMode::ExplainFile, "L1: fn b() {}", None, &[]);
+    let k3 = CacheKey::build(base, "gemini-2.5-flash", AiMode::ExplainFile, 0.2, None, "L1: fn b() {}", None, &[]);
     cache.insert(k3.clone(), "r3".into());
     assert_eq!(cache.get(&k_other), None);
     assert_eq!(cache.get(&k1), Some("r1"));
@@ -363,7 +384,7 @@ fn gemini_client_streams_sse_skips_thoughts_and_verifies_header_auth() {
 
     let client = GeminiClient;
     let key = SecretString::from(test_token("AIza", "TestHeaderOnlyKey1234567890abcdefghi"));
-    let cancel = AtomicBool::new(false);
+    let cancel = CancelToken::new();
 
     // 1. Streaming SSE
     let mut events = Vec::new();
@@ -431,7 +452,8 @@ fn gemini_client_lists_paginated_generate_content_models() {
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
     let key = SecretString::from("test-key");
-    let models = GeminiClient.list_models(&base, false, &key).unwrap();
+    let cancel = CancelToken::new();
+    let models = GeminiClient.list_models(&base, false, &key, &cancel).unwrap();
     let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(ids, vec!["gemini-2.5-pro", "gemini-2.5-flash"]);
     let captured = handle.join().unwrap();
@@ -865,4 +887,2098 @@ fn tui_end_to_end_consent_stream_followup_model_picker_and_settings() {
     assert!(!app.mouse);
     assert!(std::fs::read_to_string(&cfg_path).unwrap().contains("mouse = false"));
     app.shutdown();
+}
+
+// ----- 7. Round 1 P0 regression suite --------------------------------------------------
+
+#[test]
+fn denylist_filters_cross_file_type_relations_members_and_callers() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, ".srcscopeaiignore", "secret_dir/**\n");
+    common::write(
+        &root,
+        "src/api.rs",
+        "\
+pub struct Vault {
+    pub id: u64,
+}
+
+pub fn call_target() -> u64 {
+    42
+}
+",
+    );
+    common::write(
+        &root,
+        "secret_dir/private_vault.rs",
+        "\
+use crate::api::{Vault, call_target};
+
+pub struct HiddenSubVault {
+    inner: Vault,
+}
+
+impl Vault {
+    pub fn secret_unlock(&self, master_pass: &str) -> bool {
+        let _ = master_pass;
+        call_target() > 0
+    }
+}
+
+pub fn secret_caller() -> u64 {
+    call_target()
+}
+",
+    );
+
+    let store = Store::open(&ws.path().join("idx"), 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut svc = IndexService::start(
+        IndexSettings {
+            root: root.clone(),
+            threads: 1,
+            max_file_size: 2 * 1024 * 1024,
+            excludes: Vec::new(),
+            macro_rules: Vec::new(),
+        },
+        store,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        if let Ok(srcscope::index::walker::IndexEvent::Done { .. }) = rx.recv_timeout(Duration::from_millis(20)) {
+            break;
+        }
+    }
+    let reader = svc.reader();
+    svc.shutdown();
+
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/api.rs")).unwrap());
+    let cancel = AtomicBool::new(false);
+
+    // ExplainType on `Vault` (line 0) must not leak `secret_dir/private_vault.rs`, `secret_unlock`, or `HiddenSubVault`.
+    let built_type = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/api.rs".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: None,
+            target: ContextTarget::Symbol { line: 0, col: 11 },
+            budget_chars: 28_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!built_type.canonical_text.contains("private_vault.rs"), "{}", built_type.canonical_text);
+    assert!(!built_type.canonical_text.contains("secret_unlock"), "{}", built_type.canonical_text);
+    assert!(!built_type.canonical_text.contains("HiddenSubVault"), "{}", built_type.canonical_text);
+    assert!(built_type.manifest.denylisted_skipped >= 1);
+
+    // ExplainSymbol on `call_target` (line 4) must not leak `secret_caller` or `private_vault.rs`.
+    let built_fn = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/api.rs".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: None,
+            target: ContextTarget::Symbol { line: 4, col: 7 },
+            budget_chars: 28_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!built_fn.canonical_text.contains("private_vault.rs"), "{}", built_fn.canonical_text);
+    assert!(!built_fn.canonical_text.contains("secret_caller"), "{}", built_fn.canonical_text);
+    assert!(built_fn.manifest.denylisted_skipped >= 1);
+
+    // ExplainFile on `src/api.rs` must not leak denylisted cross-file type relations either.
+    let built_file = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/api.rs".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader),
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 28_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!built_file.canonical_text.contains("private_vault.rs"), "{}", built_file.canonical_text);
+}
+
+#[cfg(unix)]
+#[test]
+fn context_blocks_symlink_escaping_workspace() {
+    let outside = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let out_file = outside.path().join("outside_secret.rs");
+    std::fs::write(&out_file, "pub fn escaped_helper() {\n    let s = \"OUTSIDE_SENTINEL_DATA\";\n}\n").unwrap();
+    common::write(&root, "src/caller.rs", "fn run() {\n    escaped_helper();\n}\n");
+    std::os::unix::fs::symlink(&out_file, root.join("src/link_out.rs")).unwrap();
+
+    let store = Store::open(&ws.path().join("idx"), 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut svc = IndexService::start(
+        IndexSettings {
+            root: root.clone(),
+            threads: 1,
+            max_file_size: 2 * 1024 * 1024,
+            excludes: Vec::new(),
+            macro_rules: Vec::new(),
+        },
+        store,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        if let Ok(srcscope::index::walker::IndexEvent::Done { .. }) = rx.recv_timeout(Duration::from_millis(20)) {
+            break;
+        }
+    }
+    let reader = svc.reader();
+    svc.shutdown();
+
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/caller.rs")).unwrap());
+    let built = build_context(
+        &ContextInput {
+            root,
+            rel_path: "src/caller.rs".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader),
+            lsp: None,
+            target: ContextTarget::Symbol { line: 0, col: 3 },
+            budget_chars: 28_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(
+        !built.canonical_text.contains("OUTSIDE_SENTINEL_DATA"),
+        "symlink escaping workspace must never be read into AI context: {}",
+        built.canonical_text
+    );
+}
+
+#[test]
+fn patch_toml_error_and_settings_debug_never_leak_api_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let secret = test_token("AIza", "BrokenTomlSecretValue1234567890abcd");
+    // Syntactically broken TOML right on the same line as the API key.
+    std::fs::write(&path, format!("[ai]\napi_key = \"{secret}\" = invalid\n")).unwrap();
+    let err = patch_toml_file(&path, &[("ui", "mouse", Some(toml::Value::Boolean(false)))]).unwrap_err();
+    let err_msg = err.to_string();
+    assert!(!err_msg.contains(&secret), "patch_toml_file error leaked api_key: {err_msg}");
+
+    let (_cfg, warns) = parse_tolerant(&format!("[ai]\napi_key = \"{secret}\" = invalid\n"));
+    for w in &warns {
+        assert!(!w.contains(&secret), "parse_tolerant warning leaked api_key: {w}");
+    }
+
+    let mut st = SettingsState::from_app(&Config::default(), true, Vec::new());
+    st.paste(&secret);
+    let dbg = format!("{st:?}");
+    assert!(!dbg.contains(&secret), "SettingsState Debug leaked api_key_draft: {dbg}");
+    assert!(dbg.contains("[REDACTED]"));
+
+    let mut inp = TextInput::from_string(secret);
+    inp.clear();
+    assert!(inp.text.is_empty());
+    assert_eq!(inp.cursor, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn api_key_cmd_kills_grandchild_process_group_on_cancel() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = cancel.clone();
+    let trigger = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        cancel_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+    let t0 = Instant::now();
+    // Grandchild `sleep 30` inherits stdout; killing only parent PID would hang `reader.join()` for 30s.
+    let res = run_api_key_cmd_cancellable("sh -c 'sleep 30 & echo partial'", Some(&cancel));
+    let elapsed = t0.elapsed();
+    trigger.join().unwrap();
+    assert!(res.is_err(), "cancelled api_key_cmd must fail");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "api_key_cmd must terminate grandchild process group quickly without hanging, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn sse_stream_enforces_event_size_and_total_reply_caps() {
+    let cancel = AtomicBool::new(false);
+    // 1. Multi-line `data:` event exceeding 4 MiB without blank line -> rejected instead of OOM.
+    let mut big_event = Vec::new();
+    let line = format!("data: {}\n", "A".repeat(1024 * 64));
+    for _ in 0..70 {
+        big_event.extend_from_slice(line.as_bytes());
+    }
+    let err = read_sse_stream(std::io::Cursor::new(big_event), &cancel, &mut |_| true).unwrap_err();
+    assert!(err.contains("4 MiB"), "unexpected error: {err}");
+
+    // 2. Cumulative emitted delta bytes exceeding MAX_STREAM_REPLY_BYTES -> capped cleanly.
+    let chunk = "x".repeat(64 * 1024);
+    let one_ev = format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{chunk}\"}}]}}}}]}}\n\n");
+    let mut stream_bytes = Vec::new();
+    for _ in 0..12 {
+        stream_bytes.extend_from_slice(one_ev.as_bytes());
+    }
+    let mut total_bytes = 0usize;
+    let mut finish = None;
+    read_sse_stream(std::io::Cursor::new(stream_bytes), &cancel, &mut |ev| {
+        match ev {
+            StreamEvent::Delta(s) => total_bytes += s.len(),
+            StreamEvent::Done(r) => finish = Some(r),
+            StreamEvent::Thinking => {}
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(total_bytes, MAX_STREAM_REPLY_BYTES);
+    assert_eq!(finish, Some(FinishReason::MaxTokens));
+
+    // 3. Streaming Markdown renders an unclosed code fence cleanly without highlighting until finished.
+    let theme = Theme::named("tokyonight", ColorMode::TrueColor).0;
+    let mut cache = MarkdownCache::default();
+    let partial = "```rust\nfn streaming_fn() {\n    let x = 1;\n";
+    let during = cache.render_with_mode(partial, 60, 1, &theme, true).to_vec();
+    let after = cache.render_with_mode(partial, 60, 1, &theme, false).to_vec();
+    assert!(!during.is_empty());
+    assert_eq!(during.len(), after.len());
+}
+
+#[test]
+fn redaction_runs_before_truncation_for_long_jwt_and_partial_pem() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let long_prefix = "a".repeat(495);
+    let jwt = format!(
+        "{}.{}.{}",
+        test_token("eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"),
+        test_token("eyJ", "zdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlRlc3QifQ"),
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    );
+    let pem_hdr = test_token("-----BEGIN RSA ", "PRIVATE KEY-----");
+    let pem_ftr = test_token("-----END RSA ", "PRIVATE KEY-----");
+    let pem_body_mid = "MIIEowIBAAKCAQEAtokenMiddleSecretPayload0123456789abcdef";
+    let mut content = format!("// {long_prefix} {jwt}\n");
+    content.push_str("const PEM: &str = \"\n");
+    content.push_str(&pem_hdr);
+    content.push('\n');
+    for i in 0..10 {
+        content.push_str(&format!("{pem_body_mid}{i:02}\n"));
+    }
+    content.push_str(&pem_ftr);
+    content.push_str("\";\n");
+    common::write(&root, "src/keys.rs", &content);
+
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/keys.rs")).unwrap());
+    let cancel = AtomicBool::new(false);
+
+    // 1. File mode: long line JWT straddling 512 bytes must be redacted BEFORE truncation.
+    let built_file = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/keys.rs".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 4_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!built_file.canonical_text.contains("hbGciOiJIUzI1Ni"), "{}", built_file.canonical_text);
+    assert!(!built_file.canonical_text.contains(pem_body_mid), "{}", built_file.canonical_text);
+    assert!(built_file.canonical_text.contains("[REDACTED:PRIVATE_KEY]"));
+    assert!(built_file.manifest.redacted_secrets >= 2);
+
+    // 2. Selection strictly inside the middle base64 lines of the PEM key (no BEGIN/END selected).
+    let built_sel = build_context(
+        &ContextInput {
+            root,
+            rel_path: "src/keys.rs".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::Selection { start_line: 4, start_col: 0, end_line: 8, end_col: 0, linewise: true },
+            budget_chars: 4_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!built_sel.canonical_text.contains(pem_body_mid), "{}", built_sel.canonical_text);
+    assert!(built_sel.canonical_text.contains("[REDACTED:PRIVATE_KEY]"));
+    assert!(built_sel.manifest.redacted_secrets >= 1);
+
+    // 3. Direct `redact_text` on an unterminated PEM block (cut off before END).
+    let unterminated = format!("L1: {pem_hdr}\nL2: {pem_body_mid}\nL3: {pem_body_mid}99\n[... omitted ...]\n");
+    let red = redact_text(&unterminated);
+    assert!(!red.text.contains(pem_body_mid), "{}", red.text);
+    assert!(red.text.contains("[REDACTED:PRIVATE_KEY]"));
+    assert!(red.count >= 1);
+}
+
+#[test]
+fn srcscopeaiignore_fails_closed_on_symlink_oversize_and_invalid_pattern() {
+    // 1. Oversized (> 256 KiB) `.srcscopeaiignore` fails closed.
+    let ws1 = tempfile::tempdir().unwrap();
+    let r1 = ws1.path().canonicalize().unwrap();
+    common::write(&r1, "src/lib.rs", "pub fn ok() {}\n");
+    std::fs::write(r1.join(".srcscopeaiignore"), "a\n".repeat(150_000)).unwrap();
+    let d1 = Denylist::for_workspace(&r1);
+    assert!(d1.load_error().is_some());
+    assert!(d1.is_blocked(&r1.join("src/lib.rs")));
+    let buf1 = Arc::new(SourceBuffer::load(&r1.join("src/lib.rs")).unwrap());
+    let err1 = build_context(
+        &ContextInput {
+            root: r1,
+            rel_path: "src/lib.rs".into(),
+            buf: buf1,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 4_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err1, ContextError::Denylisted(_)));
+
+    // 2. Invalid UTF-8 in `.srcscopeaiignore` fails closed.
+    let ws2 = tempfile::tempdir().unwrap();
+    let r2 = ws2.path().canonicalize().unwrap();
+    common::write(&r2, "src/lib.rs", "pub fn ok() {}\n");
+    std::fs::write(r2.join(".srcscopeaiignore"), b"\xff\xfeinvalid\n").unwrap();
+    let d2 = Denylist::for_workspace(&r2);
+    assert!(d2.load_error().is_some());
+    assert!(d2.is_blocked(&r2.join("src/lib.rs")));
+
+    // 2b. Reversed character range glob `[z-a]` in `.srcscopeaiignore` fails closed.
+    let ws2b = tempfile::tempdir().unwrap();
+    let r2b = ws2b.path().canonicalize().unwrap();
+    common::write(&r2b, "src/lib.rs", "pub fn ok() {}\n");
+    common::write(&r2b, ".srcscopeaiignore", "[z-a]\n");
+    let d2b = Denylist::for_workspace(&r2b);
+    assert!(d2b.load_error().is_some());
+    assert!(d2b.is_blocked(&r2b.join("src/lib.rs")));
+
+    // 3. Symlink `.srcscopeaiignore` fails closed (Unix).
+    #[cfg(unix)]
+    {
+        let ws3 = tempfile::tempdir().unwrap();
+        let r3 = ws3.path().canonicalize().unwrap();
+        common::write(&r3, "src/lib.rs", "pub fn ok() {}\n");
+        common::write(&r3, "real_ignore.txt", "*.secret\n");
+        std::os::unix::fs::symlink(r3.join("real_ignore.txt"), r3.join(".srcscopeaiignore")).unwrap();
+        let d3 = Denylist::for_workspace(&r3);
+        assert!(d3.load_error().is_some());
+        assert!(d3.is_blocked(&r3.join("src/lib.rs")));
+    }
+}
+
+#[test]
+fn ai_questions_and_followups_redact_secrets_before_sending() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "src/main.rs", "fn main() {}\n");
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/main.rs")).unwrap());
+
+    // 1. Initial `ContextTarget::Question` redacts secrets and increments `manifest.redacted_secrets`.
+    let q_secret = test_token("AIza", "QuestionSecret1234567890abcdefghij");
+    let built = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/main.rs".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::Question {
+                text: format!("Why does {q_secret} fail?"),
+                line: 0,
+                col: 0,
+                selection: None,
+            },
+            budget_chars: 8_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let q = built.initial_question.as_deref().unwrap();
+    assert!(!q.contains(&q_secret), "initial question leaked secret: {q}");
+    assert!(q.contains("[REDACTED:API_KEY]"));
+    assert!(built.manifest.redacted_secrets >= 1);
+
+    // 2. Follow-up question in TUI redacts secrets before HTTP send & thread storage.
+    let (base, srv) = spawn_mock_server(2, |_idx, _req, stream| {
+        let body =
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let mut cfg = Config::default();
+    cfg.ai.api_key = Some(SecretString::from(test_token("AIza", "MockKeyForFollowupRedaction123456")));
+    cfg.ai.model = Some("gemini-2.5-flash".into());
+    cfg.ai.base_url = Some(base.clone());
+    let target = resolve_target(Some(root.join("src/main.rs").to_str().unwrap()), &root).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        AppOptions {
+            target,
+            cfg,
+            config_path: None,
+            config_error: None,
+            editor: Some("true".into()),
+            theme: Some("ansi".into()),
+            ai_model: None,
+            reindex: false,
+            width: 140,
+            data_dir: Some(data.path().to_path_buf()),
+            no_lsp: true,
+            trust_lsp: false,
+        },
+        tx,
+    );
+    app.ai.consent.allow_session_for(&base);
+    let pump = |app: &mut App, until: &dyn Fn(&App) -> bool| {
+        let dl = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dl {
+            if until(app) {
+                return true;
+            }
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(10)) {
+                app.handle_event(ev);
+            }
+            app.tick();
+        }
+        until(app)
+    };
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(pump(&mut app, &|a| !a.ai.busy && a.ai.thread.as_ref().is_some_and(|t| !t.turns.is_empty())));
+
+    let fu_secret = test_token("ghp_", "FollowupSecretToken1234567890abcd");
+    send_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+    app.handle_event(AppEvent::Input(Event::Paste(format!("check {fu_secret}"))));
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(pump(&mut app, &|a| !a.ai.busy && a.ai.thread.as_ref().is_some_and(|t| t.turns.len() == 3)));
+    let reqs = srv.join().unwrap();
+    assert!(!reqs[1].body.contains(&fu_secret), "HTTP payload leaked follow-up secret: {}", reqs[1].body);
+    assert!(reqs[1].body.contains("[REDACTED:GITHUB_TOKEN]"));
+    let stored_user = &app.ai.thread.as_ref().unwrap().turns[1].text;
+    assert!(!stored_user.contains(&fu_secret));
+    app.shutdown();
+}
+
+#[test]
+fn settings_wheel_preserves_alignment_and_unrelated_save_preserves_theme_and_color_mode() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "src/main.rs", "fn main() {}\n");
+    let cfg_path = data.path().join("config.toml");
+    std::fs::write(&cfg_path, "[ui]\ntheme = \"custom-unlisted\"\ncolor_mode = \"24bit\"\nmouse = true\n").unwrap();
+    let (cfg, _) = parse_tolerant(&std::fs::read_to_string(&cfg_path).unwrap());
+    let target = resolve_target(Some(root.join("src/main.rs").to_str().unwrap()), &root).unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut app = App::new(
+        AppOptions {
+            target,
+            cfg,
+            config_path: Some(cfg_path.clone()),
+            config_error: None,
+            editor: Some("true".into()),
+            theme: None,
+            ai_model: None,
+            reindex: false,
+            width: 140,
+            data_dir: Some(data.path().to_path_buf()),
+            no_lsp: true,
+            trust_lsp: false,
+        },
+        tx,
+    );
+
+    // Open Settings -> start editing row 0 (ApiKey) -> mouse wheel down -> must exit edit mode and
+    // render every row without shifting `HitTarget::SettingsRow`.
+    send_key(&mut app, KeyCode::Char(':'), KeyModifiers::NONE);
+    for c in "settings".chars() {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::Settings(_))));
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE); // enter edit mode on ApiKey
+    let _ = draw_text(&mut app, 140, 36);
+    app.handle_event(AppEvent::Input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: 50,
+        row: 12,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert!(matches!(&app.overlay, Some(Overlay::Settings(s)) if !s.editing && s.sel == 1));
+    let screen = draw_text(&mut app, 140, 36);
+    assert!(screen.contains("custom-unlisted"), "untouched custom theme must be preserved in display: {screen}");
+    assert!(screen.contains("24bit"), "untouched color_mode alias must be preserved in display: {screen}");
+
+    // Toggle only Mouse (row 11) and save with Ctrl-s -> custom theme & `24bit` must NOT be overwritten!
+    for _ in 0..10 {
+        send_key(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    let saved = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(saved.contains("mouse = false"), "saved:\n{saved}");
+    assert!(saved.contains("theme = \"custom-unlisted\""), "unrelated save clobbered theme:\n{saved}");
+    assert!(saved.contains("color_mode = \"24bit\""), "unrelated save clobbered color_mode:\n{saved}");
+    app.shutdown();
+}
+
+#[test]
+fn ai_panel_scroll_input_isolation_overlay_guard_and_model_fetch_dedup() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "src/main.rs", "fn main() {}\n");
+    let mut cfg = Config::default();
+    cfg.ai.api_key = Some(SecretString::from(test_token("AIza", "IsolationTestKey1234567890abcdef")));
+    cfg.ai.model = Some("gemini-2.5-flash".into());
+    let target = resolve_target(Some(root.join("src/main.rs").to_str().unwrap()), &root).unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut app = App::new(
+        AppOptions {
+            target,
+            cfg,
+            config_path: None,
+            config_error: None,
+            editor: Some("true".into()),
+            theme: Some("ansi".into()),
+            ai_model: None,
+            reindex: false,
+            width: 140,
+            data_dir: Some(data.path().to_path_buf()),
+            no_lsp: true,
+            trust_lsp: false,
+        },
+        tx,
+    );
+
+    // 1. Open AI panel WITHOUT rendering first (empty `hits`), press `G` then `j`, `Ctrl-d`, `PageDown`
+    //    -> must never overflow `usize::MAX + 1`.
+    send_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    assert!(app.layout.ai && app.focus == Focus::Ai);
+    send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('j'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('d'), KeyModifiers::CONTROL);
+    send_key(&mut app, KeyCode::PageDown, KeyModifiers::NONE);
+
+    // 2. When `ai.input_focused` is true, unhandled keys (e.g. `Up`, `Tab`, `Alt-x`) must NOT leak
+    //    into Normal-mode Vim actions.
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    assert!(app.ai.input_focused);
+    send_key(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('x'), KeyModifiers::ALT);
+    assert!(app.ai.input_focused);
+    assert_eq!(app.focus, Focus::Ai);
+
+    // 3. Opening a Picker overlay while `ai.input_focused` was set must NOT let `Event::Paste`
+    //    hijack the Picker input, and switching focus clears `input_focused`.
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!app.ai.input_focused);
+    // `Alt-a` while focused in AiPanel (not editing) must close AiPanel, not enter input mode!
+    send_key(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+    assert!(!app.layout.ai && app.focus == Focus::Code);
+    // Re-open AI panel, focus input, then open File Picker via `:`, test paste isolation.
+    send_key(&mut app, KeyCode::Char('a'), KeyModifiers::ALT);
+    send_key(&mut app, KeyCode::Char('i'), KeyModifiers::NONE);
+    assert!(app.ai.input_focused);
+    // Simulate an active Picker overlay (e.g. opened programmatically or via mouse) and paste.
+    app.overlay = Some(Overlay::Settings(Box::new(SettingsState::from_app(&app.cfg, app.mouse, Vec::new()))));
+    app.handle_event(AppEvent::Input(Event::Paste("not-for-ai-input".into())));
+    assert!(app.ai.input.text.is_empty(), "paste must go to active overlay, not hidden AI input");
+    // While Settings overlay is open and consent is NOT granted, async `AiContextBuilt` must NOT
+    // clobber the Settings overlay with `ConfirmAiSend`.
+    let req = app.ai.req_id;
+    let built = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/main.rs".into(),
+            buf: app.code.buf.clone().unwrap(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 4_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    app.handle_event(AppEvent::AiContextBuilt { req, result: Ok(built) });
+    assert!(
+        matches!(app.overlay, Some(Overlay::Settings(_))),
+        "async AiContextBuilt must not overwrite an active Settings overlay"
+    );
+
+    // 4. Consent revocation cancels in-flight key resolution; `AiKeyResolved` after revocation does NOT spawn HTTP.
+    app.ai.consent.allow_session();
+    app.ai.busy = true;
+    let inflight_req = app.ai.req_id;
+    // Revoke consent -> `AiKeyResolved` for `inflight_req` must abort cleanly without starting HTTP.
+    let _ = app.ai.consent.revoke(&root, None);
+    app.handle_event(AppEvent::AiKeyResolved {
+        req: inflight_req,
+        result: Ok(Some((
+            SecretString::from(test_token("AIza", "RevokedTestKey1234567890abcdef")),
+            ApiKeySource::Config,
+        ))),
+    });
+    assert!(!app.ai.busy, "AiKeyResolved must abort when repo consent was revoked");
+
+    // 5. `fetch_models` deduplicates while `models_busy == true` (Ctrl-r spam does not spawn unbounded threads).
+    app.overlay = None;
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE); // leave ai.input_focused
+    app.ai.models_busy = true;
+    let req_before = app.ai.models_req;
+    send_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::ModelPicker(_))));
+    send_key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    send_key(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert_eq!(app.ai.models_req, req_before, "Ctrl-r while models_busy must not spawn duplicate threads");
+    app.shutdown();
+}
+
+// ----- 8. Round 2 P0 regression suite --------------------------------------------------
+
+#[test]
+fn invalid_base_url_fails_closed_and_consent_is_origin_bound() {
+    // 1. Invalid `base_url` in config.toml MUST NOT clear to `None` (no silent fallback to Google).
+    let (cfg, warns) = parse_tolerant("[ai]\nbase_url = \"http://llm-proxy.corp.internal:8080\"\n");
+    assert!(!warns.is_empty());
+    assert!(cfg.ai.base_url.is_some(), "invalid base_url must be retained to fail closed");
+    assert!(cfg.ai.effective_base_url().is_err(), "effective_base_url must block network calls");
+
+    // 2. Persisted and session consent are strictly bound to `(canonical_root, origin)`.
+    let dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let p = dir.path().join("ai_consent.json");
+    let proxy = "https://proxy.corp.internal:8443/gemini";
+    let public = "https://generativelanguage.googleapis.com";
+
+    let mut store = ConsentStore::default();
+    store.allow_always_for(&root, proxy, Some(&p)).unwrap();
+    assert_eq!(store.status_for(&root, proxy), ConsentStatus::Persisted);
+    assert_eq!(store.status_for(&root, public), ConsentStatus::None, "proxy consent must NOT authorize public host");
+
+    let reloaded = ConsentStore::load(&p);
+    assert_eq!(reloaded.status_for(&root, proxy), ConsentStatus::Persisted);
+    assert_eq!(reloaded.status_for(&root, public), ConsentStatus::None);
+
+    let mut sess = ConsentStore::default();
+    sess.allow_session_for(proxy);
+    assert_eq!(sess.status_for(&root, proxy), ConsentStatus::Session);
+    assert_eq!(sess.status_for(&root, public), ConsentStatus::None);
+}
+
+#[test]
+fn outline_and_type_methods_never_leak_pre_truncated_jwt_or_default_arg_secrets() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    // 320+ byte JWT exceeding SQLite's MAX_SIGNATURE = 240 bytes.
+    let long_jwt = format!(
+        "{}.{}.{}",
+        test_token("eyJ", "hbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0xMjM0NTY3ODkwIn0"),
+        test_token("eyJ", &"c3ViIjoiMTIzNDU2Nzg5MCIsInJvbGUiOiJhZG1pbiIsInNjb3BlIjoicm9vdCJ9".repeat(3)),
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5cSignaturePayload0123456789"
+    );
+    common::write(
+        &root,
+        "src/auth.rs",
+        &format!(
+            "\
+pub const AUTH_JWT: &str = \"{long_jwt}\";
+
+pub struct AuthClient {{
+    pub endpoint: String,
+}}
+"
+        ),
+    );
+    common::write(
+        &root,
+        "src/auth_methods.rs",
+        &format!(
+            "\
+use crate::auth::AuthClient;
+
+impl AuthClient {{
+    pub fn connect(&self) {{
+        let _ = \"{long_jwt}\";
+    }}
+}}
+"
+        ),
+    );
+    // Python class with a default-arg JWT extending past byte 240 in a separate file.
+    common::write(
+        &root,
+        "pkg/base.py",
+        "\
+class VaultClient:
+    pass
+",
+    );
+    common::write(
+        &root,
+        "pkg/methods.py",
+        &format!(
+            "\
+class VaultClient:
+    def login(self, region=\"us-east-1\", long_padding_parameter_name_for_offset=\"abc\", token=\"{long_jwt}\"):
+        return token
+"
+        ),
+    );
+
+    let store = Store::open(&ws.path().join("idx"), 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut svc = IndexService::start(
+        IndexSettings {
+            root: root.clone(),
+            threads: 1,
+            max_file_size: 2 * 1024 * 1024,
+            excludes: Vec::new(),
+            macro_rules: Vec::new(),
+        },
+        store,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        if let Ok(srcscope::index::walker::IndexEvent::Done { .. }) = rx.recv_timeout(Duration::from_millis(20)) {
+            break;
+        }
+    }
+    let reader = svc.reader();
+    svc.shutdown();
+
+    let cancel = AtomicBool::new(false);
+    // 1. `[FILE_OUTLINE]` on `src/auth.rs` must not leak any fragment of the 320-byte JWT.
+    let buf_rs = Arc::new(SourceBuffer::load(&root.join("src/auth.rs")).unwrap());
+    let built_file = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/auth.rs".into(),
+            buf: buf_rs,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 28_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(
+        !built_file.canonical_text.contains("hbGciOiJSUzI1Ni"),
+        "outline leaked JWT:\n{}",
+        built_file.canonical_text
+    );
+    assert!(
+        !built_file.canonical_text.contains("c3ViIjoiMTIz"),
+        "outline leaked JWT claims:\n{}",
+        built_file.canonical_text
+    );
+
+    // 2. `[TYPE_METHODS]` cross-file on `VaultClient` must not leak truncated default-arg JWT.
+    let buf_py = Arc::new(SourceBuffer::load(&root.join("pkg/base.py")).unwrap());
+    let built_py = build_context(
+        &ContextInput {
+            root,
+            rel_path: "pkg/base.py".into(),
+            buf: buf_py,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader),
+            lsp: None,
+            target: ContextTarget::Symbol { line: 0, col: 6 },
+            budget_chars: 28_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(
+        !built_py.canonical_text.contains("hbGciOiJSUzI1Ni"),
+        "cross-file TYPE_METHODS leaked truncated JWT:\n{}",
+        built_py.canonical_text
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn primary_target_workspace_confinement_and_non_utf8_denylist() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let outside = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let ext_file = outside.path().join("external_notes.rs");
+    std::fs::write(&ext_file, "pub fn private_external() {}\n").unwrap();
+    let link = root.join("src/escaped_target.rs");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&ext_file, &link).unwrap();
+
+    // 1. Primary target symlink pointing outside workspace is rejected by `build_context`.
+    let buf = Arc::new(SourceBuffer::load(&link).unwrap());
+    let err = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/escaped_target.rs".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 8_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ContextError::Denylisted(msg) if msg.contains("outside")));
+
+    // 2. Non-UTF-8 Unix filenames and extensionless cloud/git credential files are blocked.
+    let dl = Denylist::for_workspace(&root);
+    let non_utf8_pem = root.join(OsStr::from_bytes(b"prod\xff.pem"));
+    let non_utf8_env = root.join(OsStr::from_bytes(b".env.\xff"));
+    assert!(dl.is_blocked(&non_utf8_pem), "non-UTF-8 .pem must not fail open");
+    assert!(dl.is_blocked(&non_utf8_env), "non-UTF-8 .env must not fail open");
+    assert!(dl.is_blocked(&root.join(".aws/credentials")));
+    assert!(dl.is_blocked(&root.join(".kube/config")));
+    assert!(dl.is_blocked(&root.join(".git-credentials")));
+    // Regular source files stay allowed.
+    assert!(!dl.is_blocked(&root.join("src/credentials.c")));
+    assert!(!dl.is_blocked(&root.join("src/config.rs")));
+}
+
+#[test]
+fn cancel_token_interrupts_stalled_http_and_sse_enforces_wire_cap_and_done() {
+    // 1. Stalled server (never sends body bytes): `cancel.cancel()` interrupts `stream_generate`
+    //    and `list_models` promptly via `Agent::shutdown()` without waiting 90s–300s.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let srv = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut tmp = [0u8; 512];
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.read(&mut tmp);
+                // Hold the socket open silently so the client blocks waiting for response headers.
+                thread::sleep(Duration::from_secs(3));
+            }
+        }
+    });
+
+    let key = SecretString::from("test-key");
+    let cancel_stream = CancelToken::new();
+    let c1 = cancel_stream.clone();
+    let bg1 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        c1.cancel();
+    });
+    let t0 = Instant::now();
+    let req = StreamRequest {
+        base_url: &base,
+        allow_insecure_http: false,
+        api_key: &key,
+        model: "gemini-2.5-flash",
+        payload_json: "{}",
+    };
+    let res = GeminiClient.stream_generate(&req, &cancel_stream, &mut |_| true);
+    let elapsed_stream = t0.elapsed();
+    bg1.join().unwrap();
+    assert!(res.is_ok(), "cancelled stream_generate should return Ok(()), got {res:?}");
+    assert!(elapsed_stream < Duration::from_secs(2), "stream_generate cancel took {elapsed_stream:?}");
+
+    let cancel_models = CancelToken::new();
+    let c2 = cancel_models.clone();
+    let bg2 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        c2.cancel();
+    });
+    let t1 = Instant::now();
+    let mres = GeminiClient.list_models(&base, false, &key, &cancel_models);
+    let elapsed_models = t1.elapsed();
+    bg2.join().unwrap();
+    assert!(mres.is_ok(), "cancelled list_models should return Ok, got {mres:?}");
+    assert!(elapsed_models < Duration::from_secs(2), "list_models cancel took {elapsed_models:?}");
+    let _ = srv.join();
+
+    // 2. `data: [DONE]` terminates immediately without reading subsequent bytes (no keep-alive hang).
+    let sse = b"data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\ndata: [DONE]\n\ndata: {invalid json after done}\n\n";
+    let mut got_done = false;
+    let mut text = String::new();
+    read_sse_stream(std::io::Cursor::new(&sse[..]), &AtomicBool::new(false), &mut |ev| {
+        match ev {
+            StreamEvent::Delta(s) => text.push_str(&s),
+            StreamEvent::Done(_) => got_done = true,
+            StreamEvent::Thinking => {}
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(text, "hi");
+    assert!(got_done);
+
+    // 3. >16 MiB SSE comment flood fails cleanly instead of burning CPU forever.
+    struct InfiniteComments;
+    impl Read for InfiniteComments {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let chunk = b": keep-alive\n";
+            let n = buf.len().min(chunk.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+    let flood_err =
+        read_sse_stream(BufReader::new(InfiniteComments), &AtomicBool::new(false), &mut |_| true).unwrap_err();
+    assert!(flood_err.contains("16 MiB"), "unexpected flood error: {flood_err}");
+
+    // 4. `FinishReason::from_api` clips & sanitizes hostile oversized `finishReason` strings.
+    let huge_reason = format!("\u{1b}[31m{}", "R".repeat(10_000));
+    match FinishReason::from_api(&huge_reason) {
+        FinishReason::Other(s) => {
+            assert!(s.len() <= 64, "FinishReason::Other exceeded 64 bytes: {}", s.len());
+            assert!(!s.contains('\u{1b}'));
+        }
+        other => panic!("expected Other, got {other:?}"),
+    }
+}
+
+#[test]
+fn context_builder_bounds_minified_lines_and_respects_cancel() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    // 2 MiB single-line file with a huge unbroken token straddling byte 512.
+    let prefix = "let blob = \"";
+    let huge_tok = "Z".repeat(2 * 1024 * 1024);
+    common::write(&root, "src/minified.js", &format!("{prefix}{huge_tok}\";\n"));
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/minified.js")).unwrap());
+
+    let t0 = Instant::now();
+    let built = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/minified.js".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 4_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2), "minified line context took {:?}", t0.elapsed());
+    assert!(built.canonical_text.contains("long token truncated"), "{}", built.canonical_text);
+    assert!(!built.canonical_text.contains(&"Z".repeat(64)), "must not leak prefix of unbroken >4KiB token");
+
+    // Pre-raised cancel returns `ContextError::Cancelled` immediately.
+    let err = build_context(
+        &ContextInput {
+            root,
+            rel_path: "src/minified.js".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 4_000,
+        },
+        &AtomicBool::new(true),
+    )
+    .unwrap_err();
+    assert_eq!(err, ContextError::Cancelled);
+}
+
+#[test]
+fn markdown_nesting_bombs_and_streaming_backticks_stay_bounded_and_fast() {
+    let theme = Theme::named("tokyonight", ColorMode::TrueColor).0;
+
+    // 1. Nested list bomb (`- - - ...`) and nested blockquote bomb (`> > > ...`) must not OOM.
+    let list_bomb = "- ".repeat(20_000);
+    let t0 = Instant::now();
+    let list_lines = srcscope::tui::markdown::render_markdown(&list_bomb, 80, &theme);
+    assert!(t0.elapsed() < Duration::from_secs(2), "list bomb took {:?}", t0.elapsed());
+    assert!(list_lines.len() <= 20_000, "list bomb produced {} lines", list_lines.len());
+
+    let quote_bomb = format!("{}{}", "> ".repeat(20_000), "a".repeat(20_000));
+    let t1 = Instant::now();
+    let quote_lines = srcscope::tui::markdown::render_markdown(&quote_bomb, 80, &theme);
+    assert!(t1.elapsed() < Duration::from_secs(2), "quote bomb took {:?}", t1.elapsed());
+    assert!(quote_lines.len() <= 20_000, "quote bomb produced {} lines", quote_lines.len());
+
+    // 2. Inline triple-backtick code span must NOT lock `MarkdownCache` in fence mode.
+    let mut cache = MarkdownCache::default();
+    let md_inline = "```foo``` returns bar.\n\n```rust\nfn real_fn() -> i32 { 1 }\n```\n";
+    let rendered = cache.render(md_inline, 80, 1, &theme);
+    let has_rust_header = rendered.iter().any(|l| l.spans.iter().any(|s| s.content.contains("rust")));
+    assert!(has_rust_header, "inline triple-backtick must not break subsequent Rust code fence");
+
+    // 3. Streaming a 128 KiB unclosed code block in 200 deltas via `update` + `slice_into` stays fast.
+    let mut stream_cache = MarkdownCache::default();
+    let mut doc = String::from("```rust\n");
+    let line = "let value_counter = compute_something(42);\n";
+    let t2 = Instant::now();
+    let mut vis = Vec::new();
+    for _ in 0..200 {
+        for _ in 0..15 {
+            doc.push_str(line);
+        }
+        let total = stream_cache.update(&doc, 80, 1, &theme, true);
+        vis.clear();
+        stream_cache.slice_into(total.saturating_sub(30), 30, &mut vis);
+        assert!(!vis.is_empty() && vis.len() <= 30);
+    }
+    assert!(t2.elapsed() < Duration::from_secs(3), "streaming 128 KiB code block took {:?}", t2.elapsed());
+    // Finalize (`streaming = false`) renders cleanly.
+    let final_total = stream_cache.update(&doc, 80, 1, &theme, false);
+    assert!(final_total >= 3000);
+}
+
+// ----- 9. Round 3 P0 regression suite --------------------------------------------------
+
+#[test]
+fn pem_stale_comment_does_not_shadow_real_key_and_encrypted_pem_blank_line_is_redacted() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let pem_hdr = test_token("-----BEGIN ", "PRIVATE KEY-----");
+    let pem_end = test_token("-----END ", "PRIVATE KEY-----");
+    let rsa_hdr = test_token("-----BEGIN ", "RSA PRIVATE KEY-----");
+    let rsa_end = test_token("-----END ", "RSA PRIVATE KEY-----");
+    let body_real = "REALKEYBASE64BODYSECRET0123456789ABCDEFGH";
+    let body_enc = "ENCRYPTEDPEMBODYSECRET9876543210ZYXWVUTS";
+
+    // Case 1: Unclosed BEGIN comment at top of file, normal code in between, then a real PEM key.
+    let mut lines = Vec::new();
+    lines.push(format!("// Documentation example: {pem_hdr}"));
+    for i in 0..35 {
+        lines.push(format!("pub fn safe_helper_{i}() -> i32 {{ {i} }}"));
+    }
+    let real_start = lines.len();
+    lines.push(format!("const KEY: &str = \"{pem_hdr}"));
+    for _ in 0..8 {
+        lines.push(body_real.to_string());
+    }
+    lines.push(format!("{pem_end}\";"));
+    common::write(&root, "src/shadowed.rs", &(lines.join("\n") + "\n"));
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/shadowed.rs")).unwrap());
+    let cancel = AtomicBool::new(false);
+
+    // Middle-only selection inside the real PEM key must be redacted despite the earlier comment.
+    let sel_real = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/shadowed.rs".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::Selection {
+                start_line: real_start + 2,
+                start_col: 0,
+                end_line: real_start + 6,
+                end_col: 0,
+                linewise: true,
+            },
+            budget_chars: 4_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!sel_real.canonical_text.contains(body_real), "{}", sel_real.canonical_text);
+    assert!(sel_real.canonical_text.contains("[REDACTED:PRIVATE_KEY]"), "{}", sel_real.canonical_text);
+
+    // Unrelated normal code well below the stale L1 comment (outside 10-line CONTEXT_BEFORE) must
+    // NOT be redacted — proves the unclosed comment did not bleed across the file.
+    let sel_safe = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/shadowed.rs".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::Selection { start_line: 16, start_col: 0, end_line: 24, end_col: 0, linewise: true },
+            budget_chars: 4_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    let target_section =
+        sel_safe.canonical_text.split("[TARGET_SELECTION").nth(1).expect("TARGET_SELECTION section present");
+    assert!(target_section.contains("safe_helper_16"), "{}", sel_safe.canonical_text);
+    assert!(!target_section.contains("[REDACTED:PRIVATE_KEY]"), "{}", sel_safe.canonical_text);
+
+    // Case 2: RFC 1421 encrypted PEM with `Proc-Type`/`DEK-Info` headers + blank line + base64 body.
+    let enc_src = format!(
+        "\
+{rsa_hdr}
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF
+
+{body_enc}
+{body_enc}AA
+{body_enc}BB
+{rsa_end}
+"
+    );
+    common::write(&root, "src/encrypted.txt", &enc_src);
+    let enc_buf = Arc::new(SourceBuffer::load(&root.join("src/encrypted.txt")).unwrap());
+    let sel_enc = build_context(
+        &ContextInput {
+            root,
+            rel_path: "src/encrypted.txt".into(),
+            buf: enc_buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::Selection { start_line: 4, start_col: 0, end_line: 6, end_col: 0, linewise: true },
+            budget_chars: 4_000,
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!sel_enc.canonical_text.contains(body_enc), "{}", sel_enc.canonical_text);
+    assert!(sel_enc.canonical_text.contains("[REDACTED:PRIVATE_KEY]"), "{}", sel_enc.canonical_text);
+
+    // Direct `redact_text` on an unterminated RFC 1421 encrypted PEM with blank line.
+    let enc_unterminated = format!(
+        "{rsa_hdr}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n{body_enc}\n{body_enc}CC\n"
+    );
+    let red = redact_text(&enc_unterminated);
+    assert!(!red.text.contains(body_enc), "unterminated encrypted PEM leaked body:\n{}", red.text);
+    assert!(red.text.contains("[REDACTED:PRIVATE_KEY]"), "{}", red.text);
+}
+
+#[test]
+fn long_line_quoted_secret_and_url_creds_with_punctuation_never_bypass_redaction() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let pad = "x".repeat(495);
+    let tail = "y".repeat(4_500);
+    // Secret value contains `)` before its closing quote and straddles byte 512 on a >4 KiB line.
+    let quoted_val = "Ab3$Cd4%Ef5^Gh6&Ij7)Kl8*Mn9!Op0";
+    // URL password contains `)` before `@` and straddles byte 512 on a >4 KiB line.
+    let url_pw = "Pw9$Qr8%St7)Uv6*Wx5";
+    let src = format!(
+        "const PAD1 = \"{pad}\"; const api_key = \"{quoted_val}\"; const TAIL1 = \"{tail}\";\n\
+         const PAD2 = \"{pad}\"; const dsn = \"https://admin:{url_pw}@prod.db.internal:5432/app\"; const TAIL2 = \"{tail}\";\n"
+    );
+    common::write(&root, "src/minified_creds.js", &src);
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/minified_creds.js")).unwrap());
+
+    let built = build_context(
+        &ContextInput {
+            root,
+            rel_path: "src/minified_creds.js".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 16_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(!built.canonical_text.contains("Ab3$Cd4%Ef5"), "quoted secret leaked:\n{}", built.canonical_text);
+    assert!(!built.canonical_text.contains("Kl8*Mn9"), "quoted secret tail leaked:\n{}", built.canonical_text);
+    assert!(!built.canonical_text.contains("Pw9$Qr8%St7"), "URL password leaked:\n{}", built.canonical_text);
+    assert!(!built.canonical_text.contains("Uv6*Wx5"), "URL password tail leaked:\n{}", built.canonical_text);
+    assert!(built.manifest.redacted_secrets >= 2, "expected >= 2 redactions, got {}", built.manifest.redacted_secrets);
+}
+
+#[test]
+fn stale_index_row_beyond_shortened_file_still_scrubs_truncated_signature() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let long_jwt = format!(
+        "{}.{}.{}",
+        test_token("eyJ", "hbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InN0YWxlLWtleS0xMjM0In0"),
+        test_token("eyJ", &"c3ViIjoiOTk5OSIsInJvbGUiOiJhZG1pbiIsInNjb3BlIjoic3RhbGUifQ".repeat(3)),
+        "StaleSignaturePayload0123456789abcdefghijklmnopqrstuvwxyz"
+    );
+    let mut initial = String::new();
+    for i in 0..25 {
+        initial.push_str(&format!("# padding line {i}\n"));
+    }
+    initial.push_str(&format!(
+        "def deploy(region=\"us-east-1\", long_padding_parameter_name_for_offset=\"abc\", token=\"{long_jwt}\"):\n    return token\n"
+    ));
+    common::write(&root, "src/stale.py", &initial);
+
+    let store = Store::open(&ws.path().join("idx"), 2).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut svc = IndexService::start(
+        IndexSettings {
+            root: root.clone(),
+            threads: 1,
+            max_file_size: 2 * 1024 * 1024,
+            excludes: Vec::new(),
+            macro_rules: Vec::new(),
+        },
+        store,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dl {
+        if let Ok(srcscope::index::walker::IndexEvent::Done { .. }) = rx.recv_timeout(Duration::from_millis(20)) {
+            break;
+        }
+    }
+    let reader = svc.reader();
+    svc.shutdown();
+
+    // Shorten the file on disk WITHOUT re-indexing so `sym.start_line (25) >= buf.line_count()`.
+    common::write(&root, "src/stale.py", "def stub():\n    pass\n");
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/stale.py")).unwrap());
+    assert!(buf.line_count() < 10);
+
+    let built = build_context(
+        &ContextInput {
+            root,
+            rel_path: "src/stale.py".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader),
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 16_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(
+        !built.canonical_text.contains("hbGciOiJSUzI1Ni"),
+        "stale index fallback leaked truncated JWT:\n{}",
+        built.canonical_text
+    );
+    assert!(
+        !built.canonical_text.contains("c3ViIjoiOTk5OS"),
+        "stale index fallback leaked JWT claims:\n{}",
+        built.canonical_text
+    );
+}
+
+#[test]
+fn consent_revoke_clears_memory_fail_closed_even_when_disk_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let origin = "https://generativelanguage.googleapis.com";
+    let ok_path = dir.path().join("ai_consent.json");
+
+    let mut store = ConsentStore::default();
+    store.allow_always_for(&root, origin, Some(&ok_path)).unwrap();
+    assert_eq!(store.status_for(&root, origin), ConsentStatus::Persisted);
+
+    // Non-empty directory target forces `write_private_atomic`'s rename to fail deterministically.
+    let bad_path = dir.path().join("unwritable_dir_target");
+    std::fs::create_dir(&bad_path).unwrap();
+    std::fs::write(bad_path.join("blocker"), b"x").unwrap();
+
+    let err = store.revoke(&root, Some(&bad_path));
+    assert!(err.is_err(), "revoking onto a non-empty directory must return an I/O error");
+    assert_eq!(
+        store.status_for(&root, origin),
+        ConsentStatus::None,
+        "in-memory consent must fail closed even when disk persistence fails"
+    );
+}
+
+#[test]
+fn streaming_raw_code_fence_tag_sanitizes_ansi_osc52_and_bidi() {
+    let theme = Theme::named("tokyonight", ColorMode::TrueColor).0;
+    let mut cache = MarkdownCache::default();
+    // Hostile fence tag with OSC 52 clipboard escape + CSI color + BiDi RLO override + oversized body
+    // so `split_blocks` emits streaming `SplitKind::RawCode` chunks carrying `fence_tag`.
+    let hostile_tag = format!("\u{1b}]52;c;cHduZWQ=\u{07}\u{1b}[31m\u{202E}rust{}", "x".repeat(120));
+    let mut doc = format!("```{hostile_tag}\n");
+    for i in 0..160 {
+        doc.push_str(&format!("let line_{i} = \"safe_body_payload_0123456789\";\n"));
+    }
+
+    let total = cache.update(&doc, 60, 1, &theme, true);
+    assert!(total > 0);
+    let mut all = Vec::new();
+    cache.slice_into(0, total, &mut all);
+    assert!(!all.is_empty());
+    for line in &all {
+        for span in &line.spans {
+            assert!(!span.content.contains('\u{1b}'), "raw ESC leaked in span: {:?}", span.content);
+            assert!(!span.content.contains('\u{07}'), "raw BEL leaked in span: {:?}", span.content);
+            assert!(!span.content.contains('\u{202E}'), "raw BiDi RLO leaked in span: {:?}", span.content);
+        }
+    }
+}
+
+#[test]
+fn newline_free_streaming_and_huge_single_line_stay_fast_and_capped() {
+    let theme = Theme::named("tokyonight", ColorMode::TrueColor).0;
+
+    // 1. Streaming 128 KiB of plain prose with ZERO newlines stays sub-second via chunking.
+    let mut prose_cache = MarkdownCache::default();
+    let mut prose = String::new();
+    let chunk = "token ".repeat(108); // ~648 bytes, zero newlines
+    let t0 = Instant::now();
+    let mut vis = Vec::new();
+    for _ in 0..200 {
+        prose.push_str(&chunk);
+        let total = prose_cache.update(&prose, 80, 1, &theme, true);
+        vis.clear();
+        prose_cache.slice_into(total.saturating_sub(25), 25, &mut vis);
+        assert!(!vis.is_empty() && vis.len() <= 25);
+    }
+    assert!(t0.elapsed() < Duration::from_secs(3), "newline-free prose stream took {:?}", t0.elapsed());
+
+    // 2. Streaming 128 KiB inside an unclosed code fence with ZERO further newlines stays fast.
+    let mut code_cache = MarkdownCache::default();
+    let mut fenced = String::from("```rust\n");
+    let code_chunk = "a_long_identifier_without_newlines_".repeat(18);
+    let t1 = Instant::now();
+    for _ in 0..200 {
+        fenced.push_str(&code_chunk);
+        let total = code_cache.update(&fenced, 80, 1, &theme, true);
+        vis.clear();
+        code_cache.slice_into(total.saturating_sub(25), 25, &mut vis);
+        assert!(!vis.is_empty() && vis.len() <= 25);
+    }
+    assert!(t1.elapsed() < Duration::from_secs(3), "newline-free fenced stream took {:?}", t1.elapsed());
+
+    // 3. Huge single-line payload at narrow width caps output early at `MAX_RENDERED_LINES = 20_000`.
+    let huge_single = "x".repeat(200_000);
+    let t2 = Instant::now();
+    let lines = srcscope::tui::markdown::render_markdown(&huge_single, 4, &theme);
+    assert!(t2.elapsed() < Duration::from_secs(2), "huge single-line wrap took {:?}", t2.elapsed());
+    assert!(lines.len() <= 20_000, "huge single line produced {} rows", lines.len());
+}
+
+// ----- 10. Round 4 P0 regression suite -------------------------------------------------
+
+#[test]
+fn denylist_never_panics_on_out_of_root_paths_and_enforces_top_down_dir_exclusion() {
+    // 1. Out-of-root absolute paths and external symlinks with a non-empty `.srcscopeaiignore`
+    //    must NEVER panic (previously `ignore::Gitignore::matched_path_or_any_parents` asserted
+    //    `!path.has_root()`).
+    let outside = tempfile::tempdir().unwrap();
+    let ext_file = outside.path().join("external_secret.rs");
+    std::fs::write(&ext_file, "pub fn external_helper() { /* EXTERNAL_LEAK_MARKER */ }\n").unwrap();
+
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, ".srcscopeaiignore", "\u{feff}secrets/\nprivate/\n!*.rs\n");
+    common::write(&root, "src/public.rs", "pub fn ok() { helper(); }\n");
+    common::write(&root, "src/ext.rs", "pub fn helper() {}\n");
+    common::write(&root, "private/auth.rs", "pub fn secret_auth() {}\n");
+    common::write(&root, "secrets/nested/token.rs", "pub fn secret_tok() {}\n");
+
+    let dl = Denylist::for_workspace(&root);
+    assert!(dl.load_error().is_none());
+    // Out-of-root absolute path does not panic.
+    let _ = dl.is_blocked(&ext_file);
+    // Top-down directory exclusion beats trailing `!*.rs` negation (including UTF-8 BOM on line 1).
+    assert!(dl.is_blocked(&root.join("private/auth.rs")), "private/ must block private/auth.rs despite !*.rs");
+    assert!(
+        dl.is_blocked(&root.join("secrets/nested/token.rs")),
+        "BOM-prefixed secrets/ must block nested files despite !*.rs"
+    );
+    assert!(!dl.is_blocked(&root.join("src/public.rs")), "unexcluded src/public.rs must stay allowed");
+
+    // 2. Allowlist-style `.srcscopeaiignore` (`*`, `!*/`, `!*.rs`, `private/`).
+    let ws2 = tempfile::tempdir().unwrap();
+    let r2 = ws2.path().canonicalize().unwrap();
+    common::write(&r2, ".srcscopeaiignore", "*\n!*/\n!*.rs\nprivate/\n");
+    common::write(&r2, "src/main.rs", "fn main() {}\n");
+    common::write(&r2, "private/auth.rs", "fn secret() {}\n");
+    common::write(&r2, "src/notes.txt", "notes\n");
+    let dl2 = Denylist::for_workspace(&r2);
+    assert!(!dl2.is_blocked(&r2.join("src/main.rs")), "allowlisted src/main.rs should be allowed");
+    assert!(dl2.is_blocked(&r2.join("private/auth.rs")), "excluded dir private/ must beat !*.rs");
+    assert!(dl2.is_blocked(&r2.join("src/notes.txt")), "non-.rs file must remain excluded by *");
+
+    // 3. File-level negation (`*.secret` + `!public.secret`) still works as expected.
+    let ws3 = tempfile::tempdir().unwrap();
+    let r3 = ws3.path().canonicalize().unwrap();
+    common::write(&r3, ".srcscopeaiignore", "*.secret\n!public.secret\n");
+    common::write(&r3, "src/real.secret", "x\n");
+    common::write(&r3, "src/public.secret", "y\n");
+    let dl3 = Denylist::for_workspace(&r3);
+    assert!(dl3.is_blocked(&r3.join("src/real.secret")));
+    assert!(!dl3.is_blocked(&r3.join("src/public.secret")));
+
+    // 4. End-to-end: indexed callee replaced on disk by an external symlink while `.srcscopeaiignore`
+    //    is active must NOT panic `build_context` and must NOT leak external file contents.
+    #[cfg(unix)]
+    {
+        let store = Store::open(&ws.path().join("idx"), 2).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut svc = IndexService::start(
+            IndexSettings {
+                root: root.clone(),
+                threads: 1,
+                max_file_size: 2 * 1024 * 1024,
+                excludes: Vec::new(),
+                macro_rules: Vec::new(),
+            },
+            store,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        let dl_time = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dl_time {
+            if let Ok(srcscope::index::walker::IndexEvent::Done { .. }) = rx.recv_timeout(Duration::from_millis(20)) {
+                break;
+            }
+        }
+        let reader = svc.reader();
+        svc.shutdown();
+
+        // Replace `src/ext.rs` with a symlink outside workspace after indexing.
+        let ext_link = root.join("src/ext.rs");
+        std::fs::remove_file(&ext_link).unwrap();
+        std::os::unix::fs::symlink(&ext_file, &ext_link).unwrap();
+        let _ = dl.is_blocked(&ext_link);
+
+        let buf = Arc::new(SourceBuffer::load(&root.join("src/public.rs")).unwrap());
+        let built = build_context(
+            &ContextInput {
+                root,
+                rel_path: "src/public.rs".into(),
+                buf,
+                imported: HashSet::new(),
+                local_symbols: Vec::new(),
+                local_imports: Vec::new(),
+                reader: Some(reader),
+                lsp: None,
+                target: ContextTarget::Symbol { line: 0, col: 7 },
+                budget_chars: 12_000,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(
+            !built.canonical_text.contains("EXTERNAL_LEAK_MARKER"),
+            "external symlink leaked into context:\n{}",
+            built.canonical_text
+        );
+    }
+}
+
+// ----- 11. Round 5 P0 regression suite -------------------------------------------------
+
+#[test]
+fn lsp_hover_blocks_denylisted_and_external_defs_and_redacts_before_512_truncation() {
+    use std::net::TcpStream;
+
+    use serde_json::json;
+    use srcscope::lsp::client::{LspClient, ServerState};
+    use srcscope::lsp::proto::{path_to_uri, read_message, write_message};
+    use srcscope::lsp::registry::LspServerId;
+    use srcscope::model::{ExtractedSymbol, SymbolKind, Visibility};
+
+    let outside = tempfile::tempdir().unwrap();
+    let ext_file = outside.path().join("ext.rs");
+    std::fs::write(&ext_file, "pub const EXT_SECRET: &str = \"x\";\n").unwrap();
+
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, ".srcscopeaiignore", "private/\n");
+    common::write(&root, "private/secret.rs", "pub const SECRET_VAL: &str = \"top_secret\";\n");
+    common::write(&root, "src/public_helper.rs", "pub fn helper() {}\n");
+    common::write(
+        &root,
+        "src/app.rs",
+        "\
+pub fn entry() {
+    let a = SECRET_VAL;
+    let b = TYPED_SECRET;
+    let c = EXT_SECRET;
+    let d = helper();
+}
+",
+    );
+
+    let app_uri = path_to_uri(&root.join("src/app.rs"));
+    let priv_uri = path_to_uri(&root.join("private/secret.rs"));
+    let ext_uri = path_to_uri(&ext_file);
+    let pub_uri = path_to_uri(&root.join("src/public_helper.rs"));
+
+    // Hover secret straddling byte 512 (previously severed by `parse_hover`'s 512-byte cap).
+    let pad = "p".repeat(495);
+    let hover_secret = "Ab3$Cd4%Ef5^Gh6&Ij7*Kl8!Mn9";
+    let long_hover = format!("const PAD = \"{pad}\"; const api_key = \"{hover_secret}\"; // tail");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut w = stream;
+        while let Ok(Some(msg)) = read_message(&mut r) {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").cloned();
+            match method {
+                "initialize" => {
+                    write_message(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "capabilities": {
+                                    "hoverProvider": true,
+                                    "definitionProvider": true,
+                                    "typeDefinitionProvider": true
+                                }
+                            }
+                        }),
+                    )
+                    .unwrap();
+                }
+                "textDocument/definition" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let uri = match line {
+                        1 => priv_uri.as_str(),
+                        2 => app_uri.as_str(),
+                        3 => ext_uri.as_str(),
+                        _ => pub_uri.as_str(),
+                    };
+                    write_message(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "uri": uri,
+                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}
+                            }
+                        }),
+                    )
+                    .unwrap();
+                }
+                "textDocument/typeDefinition" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let result = if line == 2 {
+                        json!({
+                            "uri": priv_uri,
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}
+                        })
+                    } else {
+                        json!([])
+                    };
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap();
+                }
+                "textDocument/hover" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let val = match line {
+                        1 => "DENYLISTED_HOVER_LEAK".to_string(),
+                        2 => "TYPEDEF_HOVER_LEAK".to_string(),
+                        3 => "EXTERNAL_HOVER_LEAK".to_string(),
+                        _ => long_hover.clone(),
+                    };
+                    write_message(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "contents": { "kind": "plaintext", "value": val } }
+                        }),
+                    )
+                    .unwrap();
+                }
+                "shutdown" => {
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": null})).unwrap();
+                }
+                "exit" => break,
+                _ => {}
+            }
+        }
+    });
+
+    let cli_stream = TcpStream::connect(addr).unwrap();
+    let cli_r = cli_stream.try_clone().unwrap();
+    let client = Arc::new(LspClient::start_with_io(
+        LspServerId::RustAnalyzer,
+        1,
+        Box::new(cli_r),
+        Box::new(cli_stream),
+        None,
+        None,
+        &root,
+        None,
+        Arc::new(|_, _, _, _| {}),
+    ));
+    assert_eq!(client.wait_until_ready(Duration::from_secs(3)), ServerState::Ready);
+
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/app.rs")).unwrap());
+    let local_syms = vec![ExtractedSymbol {
+        name: "entry".into(),
+        qualified_name: "entry".into(),
+        kind: SymbolKind::Function,
+        visibility: Visibility::Public,
+        is_declaration: false,
+        owner_type: None,
+        line: 0,
+        col: 7,
+        start_line: 0,
+        end_line: 5,
+        signature: "pub fn entry()".into(),
+        parent: None,
+    }];
+    let run_at = |line: usize| {
+        build_context(
+            &ContextInput {
+                root: root.clone(),
+                rel_path: "src/app.rs".into(),
+                buf: buf.clone(),
+                imported: HashSet::new(),
+                local_symbols: local_syms.clone(),
+                local_imports: Vec::new(),
+                reader: None,
+                lsp: Some(client.clone()),
+                target: ContextTarget::Symbol { line, col: 12 },
+                budget_chars: 12_000,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+
+    // 1. Definition in `.srcscopeaiignore` (`private/secret.rs`) blocks hover.
+    let b1 = run_at(1);
+    assert!(!b1.canonical_text.contains("DENYLISTED_HOVER_LEAK"), "{}", b1.canonical_text);
+    assert!(b1.manifest.denylisted_skipped >= 1);
+
+    // 2. `typeDefinition` in `.srcscopeaiignore` blocks hover even when `definition` is in active file.
+    let b2 = run_at(2);
+    assert!(!b2.canonical_text.contains("TYPEDEF_HOVER_LEAK"), "{}", b2.canonical_text);
+    assert!(b2.manifest.denylisted_skipped >= 1);
+
+    // 3. Definition outside workspace root blocks hover.
+    let b3 = run_at(3);
+    assert!(!b3.canonical_text.contains("EXTERNAL_HOVER_LEAK"), "{}", b3.canonical_text);
+    assert!(b3.manifest.denylisted_skipped >= 1);
+
+    // 4. Allowed in-workspace definition includes `[LSP_HOVER]`, redacts >512-byte secret BEFORE
+    //    truncation, and records the contributing file in `manifest.entries`.
+    let b4 = run_at(4);
+    assert!(b4.canonical_text.contains("[LSP_HOVER]"), "{}", b4.canonical_text);
+    assert!(!b4.canonical_text.contains("Ab3$Cd4%Ef5"), "hover leaked pre-512 secret:\n{}", b4.canonical_text);
+    assert!(!b4.canonical_text.contains("Kl8!Mn9"), "hover leaked post-512 secret:\n{}", b4.canonical_text);
+    assert!(b4.manifest.redacted_secrets >= 1);
+    assert!(
+        b4.manifest.entries.iter().any(|e| e.label == "hover" && e.location.starts_with("src/public_helper.rs:")),
+        "expected hover manifest entry for public_helper.rs: {:?}",
+        b4.manifest.entries
+    );
+
+    client.shutdown();
+    let _ = server.join();
+}
+
+#[test]
+fn go_short_var_decl_and_equality_comparisons_redact_secrets() {
+    let go_src = "\
+package auth
+func check(inTok string) bool {
+    apiSecret := \"X9kL2mP4!qR7@vN8#bZ1\"
+    hmacKey := \"0123456789abcdef0123456789abcdef\"
+    okPath := \"/usr/local/bin/srcscope_helper\"
+    if authToken == \"P9qR8sT7!uV6@wX5#yZ4\" {
+        return inTok != \"\" && okPath != \"\"
+    }
+    return len(apiSecret) > 0 && len(hmacKey) > 0
+}
+";
+    let res = redact_text(go_src);
+    assert!(!res.text.contains("X9kL2mP4!qR7"), "Go := secret leaked:\n{}", res.text);
+    assert!(!res.text.contains("0123456789abcdef0123456789abcdef"), "Go := hex key leaked:\n{}", res.text);
+    assert!(!res.text.contains("P9qR8sT7!uV6"), "== secret comparison leaked:\n{}", res.text);
+    assert!(res.text.contains("/usr/local/bin/srcscope_helper"), "benign path must stay intact:\n{}", res.text);
+    assert_eq!(res.count, 3);
+}
+
+#[test]
+fn bash_heredoc_non_ascii_and_many_fenced_blocks_do_not_panic_or_freeze() {
+    use srcscope::model::LanguageId;
+    use srcscope::syntax::highlight::highlight_snippet;
+
+    let theme = Theme::named("tokyonight", ColorMode::TrueColor).0;
+
+    // 1. Exact 15-byte Bash heredoc with non-ASCII `'é'` must produce valid UTF-8 char boundaries
+    //    and never panic when rendered in Markdown.
+    let bash_src = "cat <<a\n$x\\\n é";
+    let hl = highlight_snippet(LanguageId::Bash, bash_src);
+    for (idx, line) in bash_src.split('\n').enumerate() {
+        for sp in hl.get(idx).map(Vec::as_slice).unwrap_or(&[]) {
+            assert!(
+                line.is_char_boundary(sp.start as usize) && line.is_char_boundary(sp.end as usize),
+                "invalid UTF-8 boundary {:?} for line {:?}",
+                sp,
+                line
+            );
+        }
+    }
+    let md_bash = format!("```bash\n{bash_src}\n```\n");
+    let mut cache = MarkdownCache::default();
+    let lines = cache.render(&md_bash, 80, 1, &theme);
+    assert!(lines.iter().any(|l| l.spans.iter().any(|s| s.content.contains('é'))));
+
+    // 2. Hundreds of short pathological fenced Bash code blocks must respect the cumulative
+    //    UI-thread highlighting budget on both initial render and resize (no multi-second freeze).
+    let nested = format!("```bash\n{}{}\n```\n\n", "$(echo ".repeat(24), ")".repeat(24));
+    let huge_blocks = nested.repeat(500);
+    let mut mc = MarkdownCache::default();
+    let t0 = Instant::now();
+    let total_80 = mc.update(&huge_blocks, 80, 1, &theme, false);
+    assert!(total_80 > 0);
+    assert!(t0.elapsed() < Duration::from_secs(2), "500 bash blocks initial render took {:?}", t0.elapsed());
+
+    let t1 = Instant::now();
+    let total_60 = mc.update(&huge_blocks, 60, 1, &theme, false);
+    assert!(total_60 > 0);
+    assert!(t1.elapsed() < Duration::from_secs(2), "500 bash blocks resize render took {:?}", t1.elapsed());
+}
+
+// ----- 12. Round 6 P0 regression suite -------------------------------------------------
+
+#[test]
+fn lsp_hover_blocks_declaration_and_non_file_uris_and_redacts_pem_and_over_4k_lines() {
+    use std::net::TcpStream;
+
+    use serde_json::json;
+    use srcscope::lsp::client::{LspClient, ServerState};
+    use srcscope::lsp::proto::{path_to_uri, read_message, write_message};
+    use srcscope::lsp::registry::LspServerId;
+    use srcscope::model::{ExtractedSymbol, SymbolKind, Visibility};
+
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, ".srcscopeaiignore", "private/\n");
+    common::write(&root, "private/secret.h", "/// CONFIDENTIAL_HEADER_DOC\nvoid init_auth(void);\n");
+    common::write(
+        &root,
+        "src/app.c",
+        "\
+void init_auth(void) {
+    call_decl_blocked();
+    call_nonfile_def();
+    call_nonfile_typedef();
+    call_pem_hover();
+    call_huge_hover();
+}
+",
+    );
+
+    let app_uri = path_to_uri(&root.join("src/app.c"));
+    let priv_h_uri = path_to_uri(&root.join("private/secret.h"));
+
+    let pem_hdr = test_token("-----BEGIN ", "RSA PRIVATE KEY-----");
+    let pem_end = test_token("-----END ", "RSA PRIVATE KEY-----");
+    let pem_body = "HOVERPEMBASE64BODYSECRET0123456789ABCDEF";
+    let pem_hover_doc = format!(
+        "void call_pem_hover(void)\n{pem_hdr}\n{pem_body}11\n{pem_body}22\n{pem_body}33\n{pem_body}44\n{pem_body}55\n{pem_body}66\n{pem_end}"
+    );
+    // > 4 KiB hover line with an unbroken > 4.5 KiB secret straddling byte 512.
+    let huge_tok = "Q".repeat(4_800);
+    let huge_hover_doc = format!("const api_key = \"{huge_tok}\";");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut w = stream;
+        while let Ok(Some(msg)) = read_message(&mut r) {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").cloned();
+            match method {
+                "initialize" => {
+                    write_message(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "capabilities": {
+                                    "hoverProvider": true,
+                                    "definitionProvider": true,
+                                    "declarationProvider": true,
+                                    "typeDefinitionProvider": true
+                                }
+                            }
+                        }),
+                    )
+                    .unwrap();
+                }
+                "textDocument/definition" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let res = if line == 2 {
+                        json!([
+                            {"uri": app_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}},
+                            {"uri": "jdt://external/Secret.class", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}}
+                        ])
+                    } else {
+                        json!({"uri": app_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}})
+                    };
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": res})).unwrap();
+                }
+                "textDocument/declaration" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let res = if line == 1 {
+                        json!({"uri": priv_h_uri, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}})
+                    } else {
+                        json!([])
+                    };
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": res})).unwrap();
+                }
+                "textDocument/typeDefinition" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let res = if line == 3 {
+                        json!([{"uri": "jdt://external/SecretType.class", "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}}])
+                    } else {
+                        json!([])
+                    };
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": res})).unwrap();
+                }
+                "textDocument/hover" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let val = match line {
+                        1 => "CONFIDENTIAL_HEADER_DOC".to_string(),
+                        2 => "NONFILE_DEF_LEAK".to_string(),
+                        3 => "NONFILE_TYPEDEF_LEAK".to_string(),
+                        4 => pem_hover_doc.clone(),
+                        _ => huge_hover_doc.clone(),
+                    };
+                    write_message(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "contents": { "kind": "plaintext", "value": val } }
+                        }),
+                    )
+                    .unwrap();
+                }
+                "shutdown" => {
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": null})).unwrap();
+                }
+                "exit" => break,
+                _ => {}
+            }
+        }
+    });
+
+    let cli_stream = TcpStream::connect(addr).unwrap();
+    let cli_r = cli_stream.try_clone().unwrap();
+    let client = Arc::new(LspClient::start_with_io(
+        LspServerId::Clangd,
+        1,
+        Box::new(cli_r),
+        Box::new(cli_stream),
+        None,
+        None,
+        &root,
+        None,
+        Arc::new(|_, _, _, _| {}),
+    ));
+    assert_eq!(client.wait_until_ready(Duration::from_secs(3)), ServerState::Ready);
+
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/app.c")).unwrap());
+    let local_syms = vec![ExtractedSymbol {
+        name: "init_auth".into(),
+        qualified_name: "init_auth".into(),
+        kind: SymbolKind::Function,
+        visibility: Visibility::Public,
+        is_declaration: false,
+        owner_type: None,
+        line: 0,
+        col: 5,
+        start_line: 0,
+        end_line: 6,
+        signature: "void init_auth(void)".into(),
+        parent: None,
+    }];
+    let run_at = |line: usize| {
+        build_context(
+            &ContextInput {
+                root: root.clone(),
+                rel_path: "src/app.c".into(),
+                buf: buf.clone(),
+                imported: HashSet::new(),
+                local_symbols: local_syms.clone(),
+                local_imports: Vec::new(),
+                reader: None,
+                lsp: Some(client.clone()),
+                target: ContextTarget::Symbol { line, col: 6 },
+                budget_chars: 12_000,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+
+    // 1. Denylisted `textDocument/declaration` (`private/secret.h`) blocks hover.
+    let b1 = run_at(1);
+    assert!(!b1.canonical_text.contains("CONFIDENTIAL_HEADER_DOC"), "{}", b1.canonical_text);
+    assert!(b1.manifest.denylisted_skipped >= 1);
+
+    // 2. Non-`file://` URI in `definition` fails closed (never silently dropped).
+    let b2 = run_at(2);
+    assert!(!b2.canonical_text.contains("NONFILE_DEF_LEAK"), "{}", b2.canonical_text);
+
+    // 3. Non-`file://` URI in `typeDefinition` fails closed.
+    let b3 = run_at(3);
+    assert!(!b3.canonical_text.contains("NONFILE_TYPEDEF_LEAK"), "{}", b3.canonical_text);
+
+    // 4. Multiline PEM key in hover redacts ALL base64 body lines (even across the 6-line doc cap).
+    let b4 = run_at(4);
+    assert!(b4.canonical_text.contains("[LSP_HOVER]"), "{}", b4.canonical_text);
+    assert!(b4.canonical_text.contains("[REDACTED:PRIVATE_KEY]"), "{}", b4.canonical_text);
+    assert!(!b4.canonical_text.contains(pem_body), "hover leaked PEM body:\n{}", b4.canonical_text);
+
+    // 5. > 4 KiB hover line with unbroken token triggers `redact_bounded_line` backup (no prefix leak).
+    let b5 = run_at(5);
+    assert!(b5.canonical_text.contains("[LSP_HOVER]"), "{}", b5.canonical_text);
+    assert!(
+        !b5.canonical_text.contains(&"Q".repeat(64)),
+        "hover leaked prefix of >4KiB unbroken token:\n{}",
+        b5.canonical_text
+    );
+    assert!(b5.canonical_text.contains("long token truncated"), "{}", b5.canonical_text);
+
+    client.shutdown();
+    let _ = server.join();
+}
+
+#[test]
+fn unterminated_pem_in_rust_doc_and_multi_char_comments_is_redacted() {
+    let pem_hdr = test_token("-----BEGIN ", "RSA PRIVATE KEY-----");
+    let body_doc = "RUSTDOCPEMBODYSECRET0123456789ABCDEFGHIJ";
+    let body_enc = "RUSTDOCENCRYPTEBODY9876543210ZYXWVUTSRQP";
+
+    // 1. Direct `redact_text` on `///`, `//!`, `##`, and RFC 1421 encrypted `///` PEMs.
+    let doc_pem = format!("/// {pem_hdr}\n/// {body_doc}11\n/// {body_doc}22\n");
+    let r1 = redact_text(&doc_pem);
+    assert!(!r1.text.contains(body_doc), "/// PEM leaked body:\n{}", r1.text);
+    assert!(r1.text.contains("[REDACTED:PRIVATE_KEY]"));
+
+    let inner_doc_pem = format!("//! {pem_hdr}\n//! {body_doc}33\n## {body_doc}44\n");
+    let r2 = redact_text(&inner_doc_pem);
+    assert!(!r2.text.contains(body_doc), "//! or ## PEM leaked body:\n{}", r2.text);
+
+    let enc_doc_pem = format!(
+        "/// {pem_hdr}\n/// Proc-Type: 4,ENCRYPTED\n/// DEK-Info: AES-128-CBC,0123456789ABCDEF\n///\n/// {body_enc}11\n/// {body_enc}22\n"
+    );
+    let r3 = redact_text(&enc_doc_pem);
+    assert!(!r3.text.contains(body_enc), "encrypted /// PEM leaked body:\n{}", r3.text);
+
+    // 2. `build_context` partial-line selection inside `///` encrypted PEM redacts base64 body.
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "src/doc_pem.rs", &format!("{enc_doc_pem}pub fn after() {{}}\n"));
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/doc_pem.rs")).unwrap());
+    let built = build_context(
+        &ContextInput {
+            root,
+            rel_path: "src/doc_pem.rs".into(),
+            buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::Selection { start_line: 4, start_col: 0, end_line: 5, end_col: 0, linewise: true },
+            budget_chars: 4_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(!built.canonical_text.contains(body_enc), "selection leaked /// encrypted PEM:\n{}", built.canonical_text);
+    assert!(built.canonical_text.contains("[REDACTED:PRIVATE_KEY]"));
 }

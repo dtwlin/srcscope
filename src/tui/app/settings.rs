@@ -9,16 +9,18 @@
 //!   in separate state files and are exposed as visually separated immediate action buttons so
 //!   `Esc` never leaves ambiguous half-saved state.
 
+use std::fmt;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use secrecy::SecretString;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::ai::TextInput;
 use super::mouse::{HitTarget, Region};
 use super::{App, Level, Overlay};
 use crate::config::{
     ApiKeySource, Config, DEFAULT_GEMINI_BASE_URL, MAX_CONTEXT_BUDGET_CHARS, MIN_CONTEXT_BUDGET_CHARS,
-    normalize_model_id, patch_toml_file, validate_base_url,
+    normalize_model_id, patch_toml_file, validate_base_url, zeroize_toml_value,
 };
 use crate::editor;
 use crate::tui::theme::{ColorMode, THEME_NAMES};
@@ -137,8 +139,8 @@ impl SettingField {
 }
 
 /// Draft state for the unified single-scrollable Settings modal.
-/// Automatically zeroizes `api_key_draft` on drop.
-#[derive(Clone, Debug)]
+/// Automatically zeroizes `api_key_draft` on drop and redacts it in `Debug` output.
+#[derive(Clone)]
 pub struct SettingsState {
     pub sel: usize,
     pub scroll: usize,
@@ -160,7 +162,9 @@ pub struct SettingsState {
     // Appearance drafts
     pub themes: Vec<String>,
     pub theme_idx: usize,
+    pub theme_dirty: bool,
     pub color_mode_idx: usize,
+    pub color_mode_dirty: bool,
     pub mouse: bool,
     pub sticky_headers: bool,
     pub relative_line_numbers: bool,
@@ -187,6 +191,25 @@ pub struct SettingsState {
     orig_editor_command: Option<String>,
     orig_editor_detached: bool,
     orig_lsp_enabled: bool,
+}
+
+impl fmt::Debug for SettingsState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SettingsState")
+            .field("sel", &self.sel)
+            .field("scroll", &self.scroll)
+            .field("editing", &self.editing)
+            .field("error", &self.error)
+            .field("api_key_draft", &"[REDACTED]")
+            .field("clear_saved_key", &self.clear_saved_key)
+            .field("had_saved_key", &self.had_saved_key)
+            .field("key_source", &self.key_source)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("allow_insecure_http", &self.allow_insecure_http)
+            .field("api_key_cmd", &self.api_key_cmd)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for SettingsState {
@@ -225,7 +248,9 @@ impl SettingsState {
             ),
             themes,
             theme_idx,
+            theme_dirty: false,
             color_mode_idx,
+            color_mode_dirty: false,
             mouse,
             sticky_headers: cfg.ui.sticky_headers,
             relative_line_numbers: cfg.ui.relative_line_numbers,
@@ -335,10 +360,17 @@ impl SettingsState {
                 if t.is_empty() { "(model default)".into() } else { t.to_string() }
             }
             SettingField::Theme => {
-                let name = self.themes.get(self.theme_idx).map(String::as_str).unwrap_or("ansi");
+                let name = if self.theme_dirty {
+                    self.themes.get(self.theme_idx).map(String::as_str).unwrap_or("ansi")
+                } else {
+                    self.orig_theme.as_str()
+                };
                 format!("< {name} >")
             }
-            SettingField::ColorMode => format!("< {} >", COLOR_MODES[self.color_mode_idx]),
+            SettingField::ColorMode => {
+                let mode = if self.color_mode_dirty { COLOR_MODES[self.color_mode_idx] } else { &self.orig_color_mode };
+                format!("< {mode} >")
+            }
             SettingField::Mouse => toggle_str(self.mouse),
             SettingField::StickyHeaders => toggle_str(self.sticky_headers),
             SettingField::RelativeLineNumbers => toggle_str(self.relative_line_numbers),
@@ -469,11 +501,13 @@ impl App {
         match ev.kind {
             MouseEventKind::ScrollDown => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
+                    s.editing = false;
                     s.sel = (s.sel + 1).min(len - 1);
                 }
             }
             MouseEventKind::ScrollUp => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
+                    s.editing = false;
                     s.sel = s.sel.saturating_sub(1);
                 }
             }
@@ -505,10 +539,12 @@ impl App {
             SettingField::Theme => {
                 let n = s.themes.len().max(1) as isize;
                 s.theme_idx = ((s.theme_idx as isize + delta).rem_euclid(n)) as usize;
+                s.theme_dirty = true;
             }
             SettingField::ColorMode => {
                 let n = COLOR_MODES.len() as isize;
                 s.color_mode_idx = ((s.color_mode_idx as isize + delta).rem_euclid(n)) as usize;
+                s.color_mode_dirty = true;
             }
             SettingField::AllowInsecureHttp => s.allow_insecure_http = !s.allow_insecure_http,
             SettingField::Mouse => s.mouse = !s.mouse,
@@ -555,16 +591,32 @@ impl App {
                 }
             }
             SettingField::RepoAiConsent => {
-                // Immediate action against `ConsentStore` (separate from config.toml draft).
-                if self.ai.consent.status(&self.root).is_allowed() {
-                    match self.ai.consent.revoke(&self.root, self.ai.consent_path.as_deref()) {
-                        Ok(_) => self.toast(Level::Info, "AI consent revoked for this repository".into()),
-                        Err(e) => self.toast(Level::Warn, format!("could not revoke AI consent: {e}")),
+                // Immediate action against `ConsentStore` (separate from config.toml draft),
+                // bound to the active destination origin.
+                match self.cfg.ai.effective_base_url() {
+                    Ok(base_url) => {
+                        if self.ai.consent.status_for(&self.root, &base_url).is_allowed() {
+                            // Abort any in-flight AI context/key/HTTP work immediately on revocation.
+                            self.ai_cancel();
+                            match self.ai.consent.revoke(&self.root, self.ai.consent_path.as_deref()) {
+                                Ok(_) => self.toast(Level::Info, "AI consent revoked for this repository".into()),
+                                Err(e) => self.toast(Level::Warn, format!("could not revoke AI consent: {e}")),
+                            }
+                        } else {
+                            match self.ai.consent.allow_always_for(
+                                &self.root,
+                                &base_url,
+                                self.ai.consent_path.as_deref(),
+                            ) {
+                                Ok(()) => self.toast(Level::Info, "AI consent granted for this repository".into()),
+                                Err(e) => self.toast(Level::Warn, format!("could not persist AI consent: {e}")),
+                            }
+                        }
                     }
-                } else {
-                    match self.ai.consent.allow_always(&self.root, self.ai.consent_path.as_deref()) {
-                        Ok(()) => self.toast(Level::Info, "AI consent granted for this repository".into()),
-                        Err(e) => self.toast(Level::Warn, format!("could not persist AI consent: {e}")),
+                    Err(e) => {
+                        self.ai_cancel();
+                        let _ = self.ai.consent.revoke(&self.root, self.ai.consent_path.as_deref());
+                        self.toast(Level::Warn, format!("fix invalid base_url before granting AI consent: {e}"));
                     }
                 }
             }
@@ -662,82 +714,105 @@ impl App {
             Some(ed_raw)
         };
 
-        let new_theme = s.themes.get(s.theme_idx).cloned().unwrap_or_else(|| "ansi".into());
-        let new_color_mode = COLOR_MODES[s.color_mode_idx].to_string();
+        let new_theme = if s.theme_dirty {
+            s.themes.get(s.theme_idx).cloned().unwrap_or_else(|| "ansi".into())
+        } else {
+            s.orig_theme.clone()
+        };
+        let new_color_mode =
+            if s.color_mode_dirty { COLOR_MODES[s.color_mode_idx].to_string() } else { s.orig_color_mode.clone() };
+        let theme_changed = new_theme != s.orig_theme;
+        let color_mode_changed = new_color_mode != s.orig_color_mode;
         let new_mouse = s.mouse;
         let new_sticky = s.sticky_headers;
         let new_rnu = s.relative_line_numbers;
         let new_ed_detached = s.editor_detached;
         let new_lsp_enabled = s.lsp_enabled;
         let new_allow_http = s.allow_insecure_http;
-        let typed_key = s.api_key_draft.text.trim().to_string();
+        let mut typed_key = Zeroizing::new(s.api_key_draft.text.trim().to_string());
         let key_changed = !typed_key.is_empty() || s.clear_saved_key;
         let clear_key = s.clear_saved_key;
         let base_url_changed = new_base_url != s.orig_base_url || new_allow_http != s.orig_allow_insecure_http;
         let cmd_changed = new_api_key_cmd != s.orig_api_key_cmd;
 
+        struct ZeroizeEdits<'a>(Vec<(&'a str, &'a str, Option<toml::Value>)>);
+        impl Drop for ZeroizeEdits<'_> {
+            fn drop(&mut self) {
+                for (_, _, val) in &mut self.0 {
+                    if let Some(v) = val {
+                        zeroize_toml_value(v);
+                    }
+                }
+            }
+        }
+
         // Build targeted diff for `config.toml` (only touch keys the user actually modified).
-        let mut edits: Vec<(&str, &str, Option<toml::Value>)> = Vec::new();
+        let mut edits = ZeroizeEdits(Vec::new());
         if !typed_key.is_empty() {
-            edits.push(("ai", "api_key", Some(toml::Value::String(typed_key.clone()))));
+            edits.0.push(("ai", "api_key", Some(toml::Value::String((*typed_key).clone()))));
         } else if clear_key {
-            edits.push(("ai", "api_key", None));
+            edits.0.push(("ai", "api_key", None));
         }
         let model_changed = new_model != s.orig_model;
         if model_changed {
-            edits.push(("ai", "model", new_model.clone().map(toml::Value::String)));
+            edits.0.push(("ai", "model", new_model.clone().map(toml::Value::String)));
         }
         if new_base_url != s.orig_base_url {
-            edits.push(("ai", "base_url", new_base_url.clone().map(toml::Value::String)));
+            edits.0.push(("ai", "base_url", new_base_url.clone().map(toml::Value::String)));
         }
         if new_allow_http != s.orig_allow_insecure_http {
-            edits.push(("ai", "allow_insecure_http", Some(toml::Value::Boolean(new_allow_http))));
+            edits.0.push(("ai", "allow_insecure_http", Some(toml::Value::Boolean(new_allow_http))));
         }
         if cmd_changed {
-            edits.push(("ai", "api_key_cmd", new_api_key_cmd.clone().map(toml::Value::String)));
+            edits.0.push(("ai", "api_key_cmd", new_api_key_cmd.clone().map(toml::Value::String)));
         }
         if new_budget != s.orig_context_budget {
-            edits.push(("ai", "context_budget_chars", Some(toml::Value::Integer(new_budget as i64))));
+            edits.0.push(("ai", "context_budget_chars", Some(toml::Value::Integer(new_budget as i64))));
         }
         let temp_str = format!("{new_temp:.2}");
         if temp_str != s.orig_temperature {
-            edits.push(("ai", "temperature", Some(toml::Value::Float((f64::from(new_temp) * 100.0).round() / 100.0))));
+            edits.0.push((
+                "ai",
+                "temperature",
+                Some(toml::Value::Float((f64::from(new_temp) * 100.0).round() / 100.0)),
+            ));
         }
         if new_max_tok != s.orig_max_output_tokens {
-            edits.push(("ai", "max_output_tokens", new_max_tok.map(|v| toml::Value::Integer(i64::from(v)))));
+            edits.0.push(("ai", "max_output_tokens", new_max_tok.map(|v| toml::Value::Integer(i64::from(v)))));
         }
-        if new_theme != s.orig_theme {
-            edits.push(("ui", "theme", Some(toml::Value::String(new_theme.clone()))));
+        if theme_changed {
+            edits.0.push(("ui", "theme", Some(toml::Value::String(new_theme.clone()))));
         }
-        if new_color_mode != s.orig_color_mode {
-            edits.push(("ui", "color_mode", Some(toml::Value::String(new_color_mode.clone()))));
+        if color_mode_changed {
+            edits.0.push(("ui", "color_mode", Some(toml::Value::String(new_color_mode.clone()))));
         }
         if new_mouse != s.orig_mouse {
-            edits.push(("ui", "mouse", Some(toml::Value::Boolean(new_mouse))));
+            edits.0.push(("ui", "mouse", Some(toml::Value::Boolean(new_mouse))));
         }
         if new_sticky != s.orig_sticky_headers {
-            edits.push(("ui", "sticky_headers", Some(toml::Value::Boolean(new_sticky))));
+            edits.0.push(("ui", "sticky_headers", Some(toml::Value::Boolean(new_sticky))));
         }
         if new_rnu != s.orig_relative_line_numbers {
-            edits.push(("ui", "relative_line_numbers", Some(toml::Value::Boolean(new_rnu))));
+            edits.0.push(("ui", "relative_line_numbers", Some(toml::Value::Boolean(new_rnu))));
         }
         if new_tab_width != s.orig_tab_width {
-            edits.push(("ui", "tab_width", Some(toml::Value::Integer(new_tab_width as i64))));
+            edits.0.push(("ui", "tab_width", Some(toml::Value::Integer(new_tab_width as i64))));
         }
         if new_editor_cmd != s.orig_editor_command {
-            edits.push(("editor", "command", new_editor_cmd.clone().map(toml::Value::String)));
+            edits.0.push(("editor", "command", new_editor_cmd.clone().map(toml::Value::String)));
         }
         if new_ed_detached != s.orig_editor_detached {
-            edits.push(("editor", "detached", Some(toml::Value::Boolean(new_ed_detached))));
+            edits.0.push(("editor", "detached", Some(toml::Value::Boolean(new_ed_detached))));
         }
         if new_lsp_enabled != s.orig_lsp_enabled {
-            edits.push(("lsp", "enabled", Some(toml::Value::Boolean(new_lsp_enabled))));
+            edits.0.push(("lsp", "enabled", Some(toml::Value::Boolean(new_lsp_enabled))));
         }
 
+        let had_edits = !edits.0.is_empty();
         let mut save_warn: Option<String> = None;
-        if !edits.is_empty() {
+        if had_edits {
             if let Some(path) = self.config_path.clone() {
-                if let Err(e) = patch_toml_file(&path, &edits) {
+                if let Err(e) = patch_toml_file(&path, &edits.0) {
                     s.error = Some(format!("could not save {}: {e}", path.display()));
                     return;
                 }
@@ -745,17 +820,17 @@ impl App {
                 save_warn = Some("applied in memory (no config.toml path; set $HOME or --config)".into());
             }
         }
+        drop(edits);
         // Drop draft overlay immediately (runs `Drop` -> zeroizes `api_key_draft`).
-        let mut typed_key = typed_key;
         self.overlay = None;
 
         // Apply live in memory.
         if !typed_key.is_empty() {
-            self.cfg.ai.api_key = Some(SecretString::from(std::mem::take(&mut typed_key)));
+            self.cfg.ai.api_key = Some(SecretString::from(std::mem::take(&mut *typed_key)));
         } else if clear_key {
             self.cfg.ai.api_key = None;
         }
-        typed_key.zeroize();
+        drop(typed_key);
         self.cfg.ai.model = new_model.clone();
         if model_changed {
             self.ai.cli_model_override = None;
@@ -768,16 +843,21 @@ impl App {
         self.cfg.ai.temperature = new_temp;
         self.cfg.ai.max_output_tokens = new_max_tok;
         if key_changed || base_url_changed || cmd_changed {
+            self.ai_cancel();
+            self.ai_cancel_models();
             self.ai.models_cache = None;
             self.ai.models_error = None;
+            self.ai.cache.clear();
         }
 
-        self.cfg.ui.theme = new_theme.clone();
-        self.cfg.ui.color_mode = new_color_mode.clone();
-        self.color_mode = ColorMode::detect(&new_color_mode);
-        let (theme, _) = self.resolve_theme(&new_theme);
-        self.theme = theme;
-        self.theme_gen += 1;
+        if theme_changed || color_mode_changed {
+            self.cfg.ui.theme = new_theme.clone();
+            self.cfg.ui.color_mode = new_color_mode.clone();
+            self.color_mode = ColorMode::detect(&new_color_mode);
+            let (theme, _) = self.resolve_theme(&new_theme);
+            self.theme = theme;
+            self.theme_gen += 1;
+        }
         if self.mouse != new_mouse {
             self.mouse = new_mouse;
             self.mouse_request = Some(new_mouse);
@@ -798,7 +878,7 @@ impl App {
 
         if let Some(w) = save_warn {
             self.toast(Level::Warn, w);
-        } else if !edits.is_empty() {
+        } else if had_edits {
             self.toast(Level::Info, "settings saved and applied".into());
         } else {
             self.toast(Level::Info, "no config changes to save".into());

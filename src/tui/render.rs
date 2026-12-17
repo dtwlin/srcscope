@@ -62,17 +62,18 @@ pub fn compute_layout(area: Rect, app: &App) -> Panes {
     // On `>= 86` cols, `AiPanel` sits on the right; below 86 cols it docks in the bottom slot.
     let ai_bottom = app.layout.ai && main.width < AI_SIDE_MIN_TOTAL_WIDTH;
     if app.layout.ai && !ai_bottom {
-        let max_ai = (main.width * 45 / 100).max(MIN_AI_WIDTH).min(main.width.saturating_sub(MIN_CODE_WIDTH));
+        let max_ai = (((main.width as usize) * 45) / 100) as u16;
+        let max_ai = max_ai.max(MIN_AI_WIDTH).min(main.width.saturating_sub(MIN_CODE_WIDTH));
         let ai_w = app.layout.ai_width.clamp(MIN_AI_WIDTH, max_ai.max(MIN_AI_WIDTH));
-        if main.width >= ai_w + MIN_CODE_WIDTH {
+        if main.width >= ai_w.saturating_add(MIN_CODE_WIDTH) {
             let [l, a] = Layout::horizontal([Constraint::Min(1), Constraint::Length(ai_w)]).areas(main);
             p.ai = Some(a);
             work = l;
         }
     }
     let mut right = work;
-    let side_w = app.layout.sidebar_width.min(work.width * 2 / 5);
-    if app.layout.sidebar && work.width >= side_w + MIN_CODE_WIDTH {
+    let side_w = app.layout.sidebar_width.min((((work.width as usize) * 2) / 5) as u16);
+    if app.layout.sidebar && work.width >= side_w.saturating_add(MIN_CODE_WIDTH) {
         let [s, r] = Layout::horizontal([Constraint::Length(side_w), Constraint::Min(1)]).areas(work);
         p.sidebar = Some(s);
         right = r;
@@ -957,6 +958,16 @@ fn draw_drawer_list(f: &mut Frame, app: &App, active: Tab, inner: Rect, hits: &m
 
 fn draw_drawer_graph(f: &mut Frame, app: &mut App, tab: Tab, inner: Rect, drawer_height: u16, hits: &mut Vec<Region>) {
     app.drawer.graph_mut(tab).last_drawer_height = drawer_height;
+    // When the full-screen `Space G` overlay covers this graph tab, skip drawing the hidden
+    // drawer copy so it cannot overwrite `canvas_view` or consume `canvas_auto_center` first.
+    let covered_by_overlay = match &app.overlay {
+        Some(Overlay::GraphCanvas(st)) => st.tab == tab,
+        Some(Overlay::ContextMenu(m)) => m.prior_canvas.is_some_and(|st| st.tab == tab),
+        _ => false,
+    };
+    if covered_by_overlay {
+        return;
+    }
     if app.graph_is_canvas_active(tab, false) {
         super::render_graph::draw_graph_canvas_inner(f, app, tab, inner, false, hits);
     } else {
@@ -1265,12 +1276,18 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let is_themes = p.kind == PickerKind::Themes;
     let box_area = if is_themes {
         let w = THEME_PICKER_WIDTH.min(area.width.saturating_sub(2)).max(20.min(area.width));
-        let h = (p.all.len() as u16 + 4).min(area.height.saturating_sub(3)).max(6.min(area.height));
+        let h = u16::try_from(p.all.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(4)
+            .min(area.height.saturating_sub(3))
+            .max(6.min(area.height));
         let x = area.x + area.width.saturating_sub(w + 1);
         let y = area.y + if area.height > h + 2 { 1 } else { 0 };
         Rect::new(x, y, w, h).intersection(area)
     } else {
-        centered(area, 140.min(area.width * 9 / 10), 34.min(area.height * 8 / 10))
+        let pw = 140.min((((area.width as usize) * 9) / 10) as u16);
+        let ph = 34.min((((area.height as usize) * 8) / 10) as u16);
+        centered(area, pw, ph)
     };
     f.render_widget(Clear, box_area);
     hits.push(Region::new(box_area, HitTarget::PickerFrame));
@@ -1299,7 +1316,12 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let [input, list] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(inner);
     let prompt = format!("> {}", text::sanitize_inline(&p.input));
     f.render_widget(Paragraph::new(prompt.clone()).style(t.base.add_modifier(Modifier::BOLD)), input);
-    f.set_cursor_position((input.x + text::line_width(&prompt, 4).min(input.width as usize - 1) as u16, input.y));
+    if input.width > 0 {
+        f.set_cursor_position((
+            input.x + text::line_width(&prompt, 4).min(input.width.saturating_sub(1) as usize) as u16,
+            input.y,
+        ));
+    }
     let width = list.width as usize;
     let height = list.height as usize;
     let start = list_window(p.sel, p.items.len(), height);

@@ -16,7 +16,8 @@ use crate::text;
 
 /// Draws `AiPanel` (right split on `>= 86` cols, bottom dock on `< 86` cols, or zoomed).
 pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
-    let focused = app.focus == Focus::Ai;
+    let focused = app.focus == Focus::Ai && app.overlay.is_none() && app.prompt.is_none();
+    let input_active = focused && app.ai.input_focused;
     let t = &app.theme;
     let model_label = text::sanitize_inline(app.ai.active_model_label());
     let badge = format!(" [{model_label}] ");
@@ -31,7 +32,7 @@ pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
     } else {
         None
     };
-    let bottom_hint = if app.ai.input_focused {
+    let bottom_hint = if input_active {
         " Enter:send  Esc:cancel  Paste:ok "
     } else if app.ai.busy {
         " Esc:cancel  k/j:scroll  G:follow "
@@ -85,46 +86,50 @@ pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
     let md = app.ai.transcript_markdown();
     let theme_gen = app.theme_gen;
     let theme = app.theme.clone();
-    let md_lines: Vec<Line<'static>> =
-        if md.is_empty() { Vec::new() } else { app.ai.markdown.render(&md, w, theme_gen, &theme).to_vec() };
+    let streaming = app.ai.busy;
+    let md_line_count = if md.is_empty() { 0 } else { app.ai.markdown.update(&md, w, theme_gen, &theme, streaming) };
     let t = &app.theme;
 
-    let mut all_lines = header_lines;
-    if md_lines.is_empty() && !app.ai.busy && app.ai.streaming_error.is_none() {
+    let mut welcome_lines: Vec<Line<'static>> = Vec::new();
+    let use_welcome = md_line_count == 0 && !app.ai.busy && app.ai.streaming_error.is_none();
+    if use_welcome {
         if app.cfg.ai.key_source() == ApiKeySource::Missing || app.ai.active_model.is_none() {
-            all_lines.push(Line::default());
-            all_lines.push(Line::from(Span::styled(clip("Gemini AI is not configured yet.", w), t.base)));
-            all_lines.push(Line::from(Span::styled(
+            welcome_lines.push(Line::default());
+            welcome_lines.push(Line::from(Span::styled(clip("Gemini AI is not configured yet.", w), t.base)));
+            welcome_lines.push(Line::from(Span::styled(
                 clip("Press S to configure Gemini API key / model", w),
                 t.info.add_modifier(Modifier::BOLD),
             )));
-            all_lines
+            welcome_lines
                 .push(Line::from(Span::styled(clip("Or set GEMINI_API_KEY and press m to pick a model.", w), t.dim)));
         } else {
-            all_lines.push(Line::default());
-            all_lines.push(Line::from(Span::styled(clip("ge / Space a  Explain symbol or selection", w), t.dim)));
-            all_lines.push(Line::from(Span::styled(clip("Space A       Explain current file", w), t.dim)));
-            all_lines.push(Line::from(Span::styled(clip("Space q       Ask a question", w), t.dim)));
-            all_lines.push(Line::from(Span::styled(clip("m / Space m   Switch Gemini model", w), t.dim)));
+            welcome_lines.push(Line::default());
+            welcome_lines.push(Line::from(Span::styled(clip("ge / Space a  Explain symbol or selection", w), t.dim)));
+            welcome_lines.push(Line::from(Span::styled(clip("Space A       Explain current file", w), t.dim)));
+            welcome_lines.push(Line::from(Span::styled(clip("Space q       Ask a question", w), t.dim)));
+            welcome_lines.push(Line::from(Span::styled(clip("m / Space m   Switch Gemini model", w), t.dim)));
         }
-    } else {
-        all_lines.extend(md_lines);
     }
 
+    let mut footer_lines: Vec<Line<'static>> = Vec::new();
     if app.ai.busy && app.ai.streaming_thinking {
-        all_lines
+        footer_lines
             .push(Line::from(Span::styled(format!("{} Thinking…", spinner()), t.info.add_modifier(Modifier::ITALIC))));
     } else if app.ai.busy && app.ai.streaming_text.is_empty() {
-        all_lines.push(Line::from(Span::styled(format!("{} {}", spinner(), app.ai.busy_label), t.info)));
+        footer_lines.push(Line::from(Span::styled(format!("{} {}", spinner(), app.ai.busy_label), t.info)));
     }
     if let Some(warn) = &app.ai.streaming_warning {
-        all_lines.push(Line::from(Span::styled(clip(warn, w), t.warn.add_modifier(Modifier::BOLD))));
+        footer_lines.push(Line::from(Span::styled(clip(warn, w), t.warn.add_modifier(Modifier::BOLD))));
     }
     if let Some(err) = &app.ai.streaming_error {
-        all_lines.push(Line::from(Span::styled(clip(&format!("Error: {err}"), w), t.error)));
+        footer_lines.push(Line::from(Span::styled(clip(&format!("Error: {err}"), w), t.error)));
     }
 
-    let max_scroll = all_lines.len().saturating_sub(body_area.height as usize);
+    let body_count = if use_welcome { welcome_lines.len() } else { md_line_count };
+    let total_lines = header_lines.len() + body_count + footer_lines.len();
+
+    let vh = body_area.height as usize;
+    let max_scroll = total_lines.saturating_sub(vh);
     if app.ai.stick_bottom {
         app.ai.scroll = max_scroll;
     } else {
@@ -132,8 +137,39 @@ pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
     }
     hits.push(Region::new(body_area, HitTarget::AiBody { max_scroll }));
 
-    let mut visible: Vec<Line<'static>> =
-        all_lines.into_iter().skip(app.ai.scroll).take(body_area.height as usize).collect();
+    // Slice ONLY the visible viewport window directly from cached blocks (zero full-transcript clone).
+    let mut visible: Vec<Line<'static>> = Vec::with_capacity(vh);
+    let mut skip = app.ai.scroll;
+    // 1. Header segment
+    if visible.len() < vh {
+        if skip >= header_lines.len() {
+            skip -= header_lines.len();
+        } else {
+            let take = (vh - visible.len()).min(header_lines.len() - skip);
+            visible.extend(header_lines[skip..skip + take].iter().cloned());
+            skip = 0;
+        }
+    }
+    // 2. Body segment (welcome placeholder or incremental Markdown blocks)
+    if visible.len() < vh {
+        if skip >= body_count {
+            skip -= body_count;
+        } else {
+            let take = (vh - visible.len()).min(body_count - skip);
+            if use_welcome {
+                visible.extend(welcome_lines[skip..skip + take].iter().cloned());
+            } else {
+                app.ai.markdown.slice_into(skip, take, &mut visible);
+            }
+            skip = 0;
+        }
+    }
+    // 3. Footer segment
+    if visible.len() < vh && skip < footer_lines.len() {
+        let take = (vh - visible.len()).min(footer_lines.len() - skip);
+        visible.extend(footer_lines[skip..skip + take].iter().cloned());
+    }
+    let t = &app.theme;
     if app.ai.busy && !app.ai.stick_bottom && !visible.is_empty() {
         let last = visible.len() - 1;
         visible[last] = Line::from(Span::styled(clip("↓ Streaming… (press G to follow)", w), t.info));
@@ -142,10 +178,10 @@ pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
 
     if let Some(inp_rect) = input_area {
         hits.push(Region::new(inp_rect, HitTarget::AiInput));
-        let prefix = if app.ai.input_focused { "> " } else { "Ask> " };
+        let prefix = if input_active { "> " } else { "Ask> " };
         let pw = text::line_width(prefix, 4);
         let avail = (inp_rect.width as usize).saturating_sub(pw).max(1);
-        if app.ai.input_focused {
+        if input_active {
             let (vis, cur_x) = app.ai.input.visible(avail, false);
             let line = Line::from(vec![
                 Span::styled(prefix, t.info.add_modifier(Modifier::BOLD)),
@@ -359,7 +395,10 @@ pub(super) fn draw_confirm_ai_send(f: &mut Frame, app: &App, area: Rect, hits: &
 /// separated immediate Workspace State buttons.
 pub(super) fn draw_settings_modal(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     let trust_label = app.lsp.trust_status().label().to_string();
-    let consent_label = app.ai.consent.status(&app.root).label().to_string();
+    let consent_label = match app.cfg.ai.effective_base_url() {
+        Ok(u) => app.ai.consent.status_for(&app.root, &u).label().to_string(),
+        Err(_) => "blocked (invalid base_url)".into(),
+    };
     let cfg_label = app
         .config_path
         .as_ref()
@@ -440,13 +479,14 @@ pub(super) fn draw_settings_modal(f: &mut Frame, app: &mut App, area: Rect, hits
                 let base_st = if selected { t.list_selected } else { t.popup };
                 let prefix = if selected { "▸ " } else { "  " };
                 let lbl = format!("{prefix}{:<w$}", field.label(), w = label_col.saturating_sub(2));
-                if selected && s.editing {
-                    if let Some(inp) = s.active_input() {
-                        let (vis, cx) = inp.visible(val_col, field.is_masked());
-                        let edit_st = Style::default().patch(t.status);
-                        lines.push(Line::from(vec![Span::styled(lbl, base_st), Span::styled(vis, edit_st)]));
-                        cursor_pos = Some((list_rect.x + (label_col + cx) as u16, y));
-                    }
+                if selected
+                    && s.editing
+                    && let Some(inp) = s.active_input()
+                {
+                    let (vis, cx) = inp.visible(val_col, field.is_masked());
+                    let edit_st = Style::default().patch(t.status);
+                    lines.push(Line::from(vec![Span::styled(lbl, base_st), Span::styled(vis, edit_st)]));
+                    cursor_pos = Some((list_rect.x + (label_col + cx) as u16, y));
                 } else {
                     let val = s.display_value(*field, &trust_label, &consent_label);
                     lines

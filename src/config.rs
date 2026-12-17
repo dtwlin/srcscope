@@ -6,11 +6,12 @@ use std::io::{self, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::model::{MacroRule, default_macro_rules};
 use crate::util::{cpu_count, write_private_atomic};
@@ -324,8 +325,16 @@ impl AiConfig {
     /// Resolves the active Gemini API key (`GEMINI_API_KEY` > `api_key_cmd` > `config.toml`).
     /// Call off the UI thread because `api_key_cmd` may spawn a subprocess (5s timeout).
     pub fn resolve_api_key(&self) -> Result<Option<(SecretString, ApiKeySource)>, String> {
+        self.resolve_api_key_cancellable(None)
+    }
+
+    /// Like [`Self::resolve_api_key`], aborting `api_key_cmd` promptly when `cancel` is raised.
+    pub fn resolve_api_key_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<(SecretString, ApiKeySource)>, String> {
         let env = std::env::var("GEMINI_API_KEY").ok();
-        let res = self.resolve_api_key_with_env(env.as_deref());
+        let res = self.resolve_api_key_with_env_cancellable(env.as_deref(), cancel);
         if let Some(mut s) = env {
             s.zeroize();
         }
@@ -336,11 +345,19 @@ impl AiConfig {
         &self,
         env_key: Option<&str>,
     ) -> Result<Option<(SecretString, ApiKeySource)>, String> {
+        self.resolve_api_key_with_env_cancellable(env_key, None)
+    }
+
+    pub fn resolve_api_key_with_env_cancellable(
+        &self,
+        env_key: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<(SecretString, ApiKeySource)>, String> {
         if let Some(v) = env_key.map(str::trim).filter(|s| !s.is_empty()) {
             return Ok(Some((SecretString::from(v.to_owned()), ApiKeySource::Env)));
         }
         if let Some(cmd) = self.api_key_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let key = run_api_key_cmd(cmd)?;
+            let key = run_api_key_cmd_cancellable(cmd, cancel)?;
             return Ok(Some((key, ApiKeySource::Command)));
         }
         if let Some(saved) = &self.api_key {
@@ -439,68 +456,137 @@ pub fn is_loopback_host(host: &str) -> bool {
 }
 
 /// Executes `api_key_cmd` directly (no shell), capped at 4 KiB stdout and 5s wall-clock time,
-/// killing and reaping the child on timeout. Stderr is discarded and stdout is never logged.
+/// killing the entire process group on timeout or cancellation. Stderr is discarded and stdout
+/// is never logged.
 pub fn run_api_key_cmd(cmd_line: &str) -> Result<SecretString, String> {
+    run_api_key_cmd_cancellable(cmd_line, None)
+}
+
+/// Like [`run_api_key_cmd`], aborting promptly when `cancel` is set to `true`.
+pub fn run_api_key_cmd_cancellable(cmd_line: &str, cancel: Option<&AtomicBool>) -> Result<SecretString, String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("api_key_cmd cancelled".into());
+    }
     let tokens = shlex::split(cmd_line).ok_or_else(|| "api_key_cmd has unmatched quotes".to_string())?;
     let (prog, args) = tokens.split_first().ok_or_else(|| "api_key_cmd is empty".to_string())?;
-    let mut child = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("api_key_cmd '{prog}' failed to start: {e}"))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| "api_key_cmd stdout unavailable".to_string())?;
-    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        let mut limited = (&mut stdout).take(API_KEY_CMD_MAX_BYTES as u64 + 1);
-        limited.read_to_end(&mut buf)?;
-        Ok(buf)
+    let mut cmd = Command::new(prog);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("api_key_cmd '{prog}' failed to start: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        kill_api_key_tree(&mut child);
+        "api_key_cmd stdout unavailable".to_string()
+    })?;
+    let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<io::Result<Zeroizing<Vec<u8>>>>(1);
+    std::thread::spawn(move || {
+        let mut buf = Zeroizing::new(Vec::new());
+        let res = (&mut stdout).take(API_KEY_CMD_MAX_BYTES as u64 + 1).read_to_end(&mut buf).map(|_| buf);
+        let _ = out_tx.send(res);
     });
+
+    // Keep `child` unreaped until stdout hits EOF (or timeout/cancel fires) so its Unix process
+    // group stays reserved and `kill_api_key_tree` terminates any grandchild holding stdout open.
     let deadline = Instant::now() + API_KEY_CMD_TIMEOUT;
+    let mut out_res: Option<io::Result<Zeroizing<Vec<u8>>>> = None;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader.join();
-                    return Err("api_key_cmd timed out after 5s".into());
-                }
-                std::thread::sleep(Duration::from_millis(20));
+        if out_res.is_none()
+            && let Ok(v) = out_rx.try_recv()
+        {
+            if let Ok(ref bytes) = v
+                && bytes.len() > API_KEY_CMD_MAX_BYTES
+            {
+                kill_api_key_tree(&mut child);
+                return Err("api_key_cmd output exceeded 4 KiB limit".into());
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(format!("api_key_cmd wait error: {e}"));
+            out_res = Some(v);
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            kill_api_key_tree(&mut child);
+            return Err("api_key_cmd cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            kill_api_key_tree(&mut child);
+            return Err("api_key_cmd timed out after 5s".into());
+        }
+        if out_res.is_some() {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {}
+                Err(e) => {
+                    kill_api_key_tree(&mut child);
+                    return Err(format!("api_key_cmd wait error: {e}"));
+                }
             }
         }
+        std::thread::sleep(Duration::from_millis(10));
     };
-    let mut raw = reader
-        .join()
-        .map_err(|_| "api_key_cmd reader thread panicked".to_string())?
+
+    let raw = out_res
+        .ok_or_else(|| "api_key_cmd stdout unavailable".to_string())?
         .map_err(|e| format!("api_key_cmd read error: {e}"))?;
     if raw.len() > API_KEY_CMD_MAX_BYTES {
-        raw.zeroize();
         return Err("api_key_cmd output exceeded 4 KiB limit".into());
     }
     if !status.success() {
-        raw.zeroize();
         return Err(format!("api_key_cmd exited with status {}", status.code().unwrap_or(-1)));
     }
-    let mut text = String::from_utf8(raw).map_err(|e| {
-        let mut bytes = e.into_bytes();
-        bytes.zeroize();
-        "api_key_cmd output was not valid UTF-8".to_string()
-    })?;
+    let text = match std::str::from_utf8(&raw) {
+        Ok(s) => s,
+        Err(_) => return Err("api_key_cmd output was not valid UTF-8".to_string()),
+    };
     let trimmed = text.lines().next().unwrap_or("").trim().to_owned();
-    text.zeroize();
     if trimmed.is_empty() {
         return Err("api_key_cmd produced an empty key".into());
     }
     Ok(SecretString::from(trimmed))
+}
+
+fn kill_api_key_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pgid) = libc::pid_t::try_from(child.id())
+            && pgid > 0
+        {
+            // SAFETY: `child` was spawned with `process_group(0)` and has not been reaped yet.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Zeroizes all string values inside a `toml::Value` tree (used for tables holding `[ai].api_key`).
+pub fn zeroize_toml_value(val: &mut toml::Value) {
+    match val {
+        toml::Value::String(s) => s.zeroize(),
+        toml::Value::Array(arr) => {
+            for item in arr {
+                zeroize_toml_value(item);
+            }
+        }
+        toml::Value::Table(tbl) => zeroize_toml_table(tbl),
+        _ => {}
+    }
+}
+
+fn zeroize_toml_table(tbl: &mut toml::Table) {
+    for (_, v) in tbl.iter_mut() {
+        zeroize_toml_value(v);
+    }
+}
+
+struct ZeroizeTable(toml::Table);
+
+impl Drop for ZeroizeTable {
+    fn drop(&mut self) {
+        zeroize_toml_table(&mut self.0);
+    }
 }
 
 /// Active config file path (`--config PATH` if set, else `$XDG_CONFIG_HOME/srcscope/config.toml`).
@@ -524,39 +610,48 @@ pub fn themes_dir(path_override: Option<&Path>) -> Option<PathBuf> {
 /// with mode `0o600`. Existing unrelated sections and keys (such as `[ai].api_key` when saving
 /// `[ai].model`) are preserved untouched. Fails rather than overwriting a syntactically invalid file.
 pub fn patch_toml_file(path: &Path, edits: &[(&str, &str, Option<toml::Value>)]) -> io::Result<()> {
-    let mut table = match std::fs::read_to_string(path) {
+    let mut table = ZeroizeTable(match std::fs::read_to_string(path) {
         Ok(mut text) => {
-            let parsed = text.parse::<toml::Table>().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+            // Never embed the full `toml::de::Error` Display (which includes verbatim source
+            // lines and could expose `[ai].api_key` in UI toasts or `--log-file`).
+            let parsed = text.parse::<toml::Table>().map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("invalid TOML syntax: {}", e.message()))
+            });
             text.zeroize();
             parsed?
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => toml::Table::new(),
         Err(e) => return Err(e),
-    };
+    });
     for (section, key, val) in edits {
         match val {
             Some(v) => {
                 let entry =
-                    table.entry((*section).to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                    table.0.entry((*section).to_string()).or_insert_with(|| toml::Value::Table(toml::Table::new()));
                 let toml::Value::Table(sec) = entry else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("config key '{section}' is not a table"),
                     ));
                 };
-                sec.insert((*key).to_string(), v.clone());
+                if let Some(mut old) = sec.insert((*key).to_string(), v.clone()) {
+                    zeroize_toml_value(&mut old);
+                }
             }
             None => {
-                if let Some(toml::Value::Table(sec)) = table.get_mut(*section) {
-                    sec.remove(*key);
+                if let Some(toml::Value::Table(sec)) = table.0.get_mut(*section) {
+                    if let Some(mut old) = sec.remove(*key) {
+                        zeroize_toml_value(&mut old);
+                    }
                     if sec.is_empty() {
-                        table.remove(*section);
+                        table.0.remove(*section);
                     }
                 }
             }
         }
     }
-    let mut serialized = toml::to_string_pretty(&table).map_err(io::Error::other)?;
+    let mut serialized =
+        toml::to_string_pretty(&table.0).map_err(|_| io::Error::other("could not serialize config.toml"))?;
     let res = write_private_atomic(path, serialized.as_bytes());
     serialized.zeroize();
     res
@@ -582,7 +677,11 @@ fn load_from(path_override: Option<&Path>, dir: Option<&Path>) -> (Config, Vec<S
         },
     };
     match std::fs::read_to_string(&path) {
-        Ok(text) => parse_tolerant(&text),
+        Ok(mut text) => {
+            let res = parse_tolerant(&text);
+            text.zeroize();
+            res
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && path_override.is_none() => {
             (Config::default(), Vec::new())
         }
@@ -592,23 +691,23 @@ fn load_from(path_override: Option<&Path>, dir: Option<&Path>) -> (Config, Vec<S
 
 /// Parses configuration text, keeping every valid setting (see [`load`]).
 pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
-    let first_line = |e: &dyn std::fmt::Display| e.to_string().lines().next().unwrap_or("invalid").trim().to_string();
+    let err_msg = |e: &toml::de::Error| e.message().lines().next().unwrap_or("invalid").trim().to_string();
     let table = match text.parse::<toml::Table>() {
-        Ok(t) => t,
-        Err(e) => return (Config::default(), vec![format!("config.toml ignored: {}", first_line(&e))]),
+        Ok(t) => ZeroizeTable(t),
+        Err(e) => return (Config::default(), vec![format!("config.toml ignored: {}", err_msg(&e))]),
     };
     let mut warnings = Vec::new();
-    let mut clean = toml::Table::new();
-    for (section, value) in table {
+    let mut clean = ZeroizeTable(toml::Table::new());
+    for (section, value) in &table.0 {
         let toml::Value::Table(entries) = value else {
             warnings.push(format!("config.toml: `{section}` is not a [section]; ignored"));
             continue;
         };
-        if let Err(e) = probe(&section, toml::Table::new()) {
-            warnings.push(format!("config.toml: [{section}]: {}; ignored", first_line(&e)));
+        if let Err(e) = probe(section, toml::Table::new()) {
+            warnings.push(format!("config.toml: [{section}]: {}; ignored", err_msg(&e)));
             continue;
         }
-        let mut kept = toml::Table::new();
+        let mut kept = ZeroizeTable(toml::Table::new());
         for (key, value) in entries {
             if section == "ui"
                 && key == "theme_overrides"
@@ -617,12 +716,12 @@ pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
                 let mut kept_ov = toml::Table::new();
                 for (ok, ov) in overrides {
                     if let toml::Value::String(s) = ov {
-                        kept_ov.insert(ok, toml::Value::String(s));
+                        kept_ov.insert(ok.clone(), toml::Value::String(s.clone()));
                     } else {
                         warnings.push(format!("config.toml: [ui.theme_overrides] {ok}: expected string; ignored"));
                     }
                 }
-                kept.insert(key, toml::Value::Table(kept_ov));
+                kept.0.insert(key.clone(), toml::Value::Table(kept_ov));
                 continue;
             }
             if section == "lsp"
@@ -641,31 +740,38 @@ pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
                         single_field.insert(fk.clone(), fv.clone());
                         match LspServerOverride::deserialize(single_field) {
                             Ok(_) => {
-                                kept_fields.insert(fk, fv);
+                                kept_fields.insert(fk.clone(), fv.clone());
                             }
-                            Err(e) => warnings.push(format!(
-                                "config.toml: [lsp.servers.{srv_name}] {fk}: {}; ignored",
-                                first_line(&e)
-                            )),
+                            Err(e) => warnings
+                                .push(format!("config.toml: [lsp.servers.{srv_name}] {fk}: {}; ignored", err_msg(&e))),
                         }
                     }
-                    kept_servers.insert(srv_name, toml::Value::Table(kept_fields));
+                    kept_servers.insert(srv_name.clone(), toml::Value::Table(kept_fields));
                 }
-                kept.insert(key, toml::Value::Table(kept_servers));
+                kept.0.insert(key.clone(), toml::Value::Table(kept_servers));
+                continue;
+            }
+            if section == "ai" && key == "api_key" {
+                match value {
+                    toml::Value::String(_) => {
+                        kept.0.insert(key.clone(), value.clone());
+                    }
+                    _ => warnings.push("config.toml: [ai] api_key: invalid type, expected a string; ignored".into()),
+                }
                 continue;
             }
             let mut single = toml::Table::new();
             single.insert(key.clone(), value.clone());
-            match probe(&section, single) {
+            match probe(section, single) {
                 Ok(()) => {
-                    kept.insert(key, value);
+                    kept.0.insert(key.clone(), value.clone());
                 }
-                Err(e) => warnings.push(format!("config.toml: [{section}] {key}: {}; ignored", first_line(&e))),
+                Err(e) => warnings.push(format!("config.toml: [{section}] {key}: {}; ignored", err_msg(&e))),
             }
         }
-        clean.insert(section, toml::Value::Table(kept));
+        clean.0.insert(section.clone(), toml::Value::Table(std::mem::take(&mut kept.0)));
     }
-    match Config::deserialize(clean) {
+    match Config::deserialize(std::mem::take(&mut clean.0)) {
         Ok(mut cfg) => {
             if let Some(m) = cfg.ai.model.clone() {
                 match normalize_model_id(&m) {
@@ -680,14 +786,15 @@ pub fn parse_tolerant(text: &str) -> (Config, Vec<String>) {
                 if u.trim().is_empty() {
                     cfg.ai.base_url = None;
                 } else if let Err(e) = validate_base_url(&u, cfg.ai.allow_insecure_http) {
-                    warnings.push(format!("config.toml: [ai] base_url: {e}; ignored"));
-                    cfg.ai.base_url = None;
+                    // Fail closed: retain the invalid `base_url` so `effective_base_url()`
+                    // blocks AI calls rather than silently falling back to the public endpoint.
+                    warnings.push(format!("config.toml: [ai] base_url: {e} (AI requests blocked until fixed)"));
                 }
             }
             (cfg, warnings)
         }
         Err(e) => {
-            warnings.push(format!("config.toml ignored: {}", first_line(&e)));
+            warnings.push(format!("config.toml ignored: {}", err_msg(&e)));
             (Config::default(), warnings)
         }
     }

@@ -174,6 +174,8 @@ pub struct PendingExport {
     pub content: String,
     pub force: bool,
     pub format_label: &'static str,
+    /// Restored when confirmation completes/cancels if `:export-graph` was launched from `Space G`.
+    pub prior_canvas: Option<GraphCanvasState>,
 }
 
 impl App {
@@ -365,6 +367,7 @@ impl App {
         };
 
         let tab = if let Some(t) = existing {
+            self.overlay = Some(Overlay::GraphCanvas(GraphCanvasState { tab: t, prior_focus, prior_drawer }));
             t
         } else {
             let Some(buf) = self.code.buf.clone() else {
@@ -374,13 +377,16 @@ impl App {
                 return self.toast(Level::Warn, "index is not available for graphs".into());
             }
             let prefer_uml = self.cursor_is_type(&buf);
+            let tab = if prefer_uml { Tab::Uml } else { Tab::CallGraph };
+            // Set `Overlay::GraphCanvas` BEFORE calling `open_*` so `start_graph` sees the active
+            // overlay and does not force the bottom drawer open or steal `self.focus`.
+            self.overlay = Some(Overlay::GraphCanvas(GraphCanvasState { tab, prior_focus, prior_drawer }));
             if prefer_uml {
                 self.open_uml_symbol();
-                Tab::Uml
             } else {
                 self.open_call_graph(None);
-                Tab::CallGraph
             }
+            tab
         };
 
         let pane = self.drawer.graph_mut(tab);
@@ -389,7 +395,6 @@ impl App {
         if pane.graph.is_some() && pane.canvas.is_none() {
             pane.rebuild_canvas();
         }
-        self.overlay = Some(Overlay::GraphCanvas(GraphCanvasState { tab, prior_focus, prior_drawer }));
         self.dirty = true;
     }
 
@@ -866,16 +871,23 @@ impl App {
     }
 
     pub(super) fn export_graph_command(&mut self, arg: &str, force: bool) {
-        let active_tab = match self.drawer.active() {
-            Tab::CallGraph if self.drawer.call_graph.graph.is_some() => Some(Tab::CallGraph),
-            Tab::Uml if self.drawer.uml.graph.is_some() => Some(Tab::Uml),
-            _ => self
-                .drawer
-                .last_graph_tab
-                .filter(|&t| self.drawer.graph(t).graph.is_some())
-                .or_else(|| self.drawer.call_graph.graph.is_some().then_some(Tab::CallGraph))
-                .or_else(|| self.drawer.uml.graph.is_some().then_some(Tab::Uml)),
+        let prior_canvas = match self.overlay {
+            Some(Overlay::GraphCanvas(st)) => Some(st),
+            _ => None,
         };
+        let active_tab =
+            prior_canvas.map(|st| st.tab).filter(|&t| self.drawer.graph(t).graph.is_some()).or_else(|| {
+                match self.drawer.active() {
+                    Tab::CallGraph if self.drawer.call_graph.graph.is_some() => Some(Tab::CallGraph),
+                    Tab::Uml if self.drawer.uml.graph.is_some() => Some(Tab::Uml),
+                    _ => self
+                        .drawer
+                        .last_graph_tab
+                        .filter(|&t| self.drawer.graph(t).graph.is_some())
+                        .or_else(|| self.drawer.call_graph.graph.is_some().then_some(Tab::CallGraph))
+                        .or_else(|| self.drawer.uml.graph.is_some().then_some(Tab::Uml)),
+                }
+            });
         let Some(tab) = active_tab else {
             return self.toast(Level::Warn, "no graph open — press gc, gu, or Space g first".into());
         };
@@ -890,13 +902,18 @@ impl App {
             return self.toast(Level::Info, format!("copied {} diagram to clipboard", fmt.label()));
         };
         let cwd = std::env::current_dir().unwrap_or_else(|_| self.root.clone());
-        let dest = match export::resolve_export_path(&raw_path, &cwd) {
+        let dest = match export::resolve_export_path_in_workspace(&raw_path, &cwd, Some(&self.root)) {
             Ok(p) => p,
             Err(e) => return self.toast(Level::Error, format!("export-graph: {e}")),
         };
         if export::is_inside_workspace(&dest, &self.root) {
-            self.overlay =
-                Some(Overlay::ConfirmExport(PendingExport { dest, content, force, format_label: fmt.label() }));
+            self.overlay = Some(Overlay::ConfirmExport(PendingExport {
+                dest,
+                content,
+                force,
+                format_label: fmt.label(),
+                prior_canvas,
+            }));
             return;
         }
         match export::write_export_file(&dest, &content, force) {
@@ -910,7 +927,7 @@ impl App {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 let p = pending.clone();
-                self.overlay = None;
+                self.overlay = p.prior_canvas.map(Overlay::GraphCanvas);
                 match export::write_export_file(&p.dest, &p.content, p.force) {
                     Ok(()) => {
                         self.toast(Level::Info, format!("wrote {} diagram to {}", p.format_label, p.dest.display()))
@@ -919,7 +936,8 @@ impl App {
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
-                self.overlay = None;
+                let prior = pending.prior_canvas;
+                self.overlay = prior.map(Overlay::GraphCanvas);
                 self.toast(Level::Info, "export cancelled".into());
             }
             _ => {}
