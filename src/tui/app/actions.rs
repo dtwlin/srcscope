@@ -72,6 +72,33 @@ impl App {
 
     pub(super) fn do_action(&mut self, action: Action, count: Option<usize>) {
         let n = count.unwrap_or(1);
+        if self.is_markdown_preview()
+            && matches!(
+                action,
+                Action::Align(_)
+                    | Action::Definition
+                    | Action::Declaration
+                    | Action::TypeDefinition
+                    | Action::Implementation
+                    | Action::OpenReference
+                    | Action::References
+                    | Action::Hover
+                    | Action::SearchWord(_)
+                    | Action::CallGraph
+                    | Action::UmlSymbol
+                    | Action::ShowCommit
+                    | Action::AiExplain
+                    | Action::Visual(_)
+                    | Action::ToggleBlame
+                    | Action::YankLine
+                    | Action::Yank
+            )
+        {
+            if !matches!(action, Action::Align(_)) {
+                self.toast(Level::Info, "switch to raw view (Space M) for this action".into());
+            }
+            return;
+        }
         match action {
             Action::Move(m) => {
                 self.cancel_cursor_lsp_requests();
@@ -200,6 +227,7 @@ impl App {
                     self.cancel_lsp_preview();
                 }
             }
+            Action::ToggleMarkdownPreview => self.toggle_markdown_preview(None),
             Action::Edit => self.request_editor(),
             Action::Command => {
                 self.cancel_cursor_lsp_requests();
@@ -278,6 +306,10 @@ impl App {
 
     fn motion(&mut self, m: Motion, count: Option<usize>) {
         let Some(buf) = self.code.buf.clone() else { return };
+        if self.is_markdown_preview() {
+            self.motion_markdown_preview(&buf, m, count);
+            return;
+        }
         let n = count.unwrap_or(1);
         let tab = self.tab_width();
         let c = self.code.cur;
@@ -369,9 +401,117 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        if v.is_empty() && self.syntax_for(buf).is_none() && crate::tui::markdown::is_markdown_path(&buf.path) {
+            v = crate::tui::markdown::extract_headings(buf).into_iter().map(|s| s.start_line as usize).collect();
+        }
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    fn motion_markdown_preview(&mut self, buf: &SourceBuffer, m: Motion, count: Option<usize>) {
+        let n = count.unwrap_or(1);
+        let rows = self.code.rows.max(1);
+        let total = self.code.md_cache.total_lines();
+        let max_scroll = total.saturating_sub(rows);
+        let mut scroll_updated = true;
+        match m {
+            Motion::Down => self.code.md_scroll = self.code.md_scroll.saturating_add(n).min(max_scroll),
+            Motion::Up => self.code.md_scroll = self.code.md_scroll.saturating_sub(n),
+            Motion::HalfDown => {
+                let step = (rows / 2).max(1).saturating_mul(n);
+                self.code.md_scroll = self.code.md_scroll.saturating_add(step).min(max_scroll);
+            }
+            Motion::HalfUp => {
+                let step = (rows / 2).max(1).saturating_mul(n);
+                self.code.md_scroll = self.code.md_scroll.saturating_sub(step);
+            }
+            Motion::PageDown => {
+                let step = rows.saturating_sub(2).max(1).saturating_mul(n);
+                self.code.md_scroll = self.code.md_scroll.saturating_add(step).min(max_scroll);
+            }
+            Motion::PageUp => {
+                let step = rows.saturating_sub(2).max(1).saturating_mul(n);
+                self.code.md_scroll = self.code.md_scroll.saturating_sub(step);
+            }
+            Motion::Top | Motion::Bottom => {
+                self.record_jump();
+                if let Some(l) = count {
+                    let target = l.saturating_sub(1).min(buf.line_count().saturating_sub(1));
+                    self.code.cur = Cursor::new(target, 0);
+                    self.code.md_pending_line = Some(target);
+                    scroll_updated = false;
+                } else if m == Motion::Top {
+                    self.code.md_scroll = 0;
+                } else {
+                    self.code.md_scroll = max_scroll;
+                }
+            }
+            Motion::PrevSymbol | Motion::NextSymbol => {
+                let starts = self.symbol_lines(buf);
+                let cur_line = self.code.cur.line;
+                let line = if m == Motion::NextSymbol {
+                    let i = starts.partition_point(|&l| l <= cur_line);
+                    if i >= starts.len() {
+                        cur_line
+                    } else {
+                        starts[i.saturating_add(n.saturating_sub(1)).min(starts.len() - 1)]
+                    }
+                } else {
+                    let i = starts.partition_point(|&l| l < cur_line);
+                    if i == 0 { cur_line } else { starts[i.saturating_sub(n)] }
+                };
+                if line != cur_line {
+                    self.record_jump();
+                    self.code.cur = Cursor::new(line, 0);
+                    self.code.md_pending_line = Some(line);
+                }
+                scroll_updated = false;
+            }
+            Motion::NextParagraph => {
+                let lines = self.code.md_cache.lines();
+                let mut pos = self.code.md_scroll;
+                for _ in 0..n {
+                    while pos < max_scroll && lines.get(pos).is_some_and(|l| !l.spans.is_empty()) {
+                        pos += 1;
+                    }
+                    while pos < max_scroll && lines.get(pos).is_some_and(|l| l.spans.is_empty()) {
+                        pos += 1;
+                    }
+                }
+                self.code.md_scroll = pos.min(max_scroll);
+            }
+            Motion::PrevParagraph => {
+                let lines = self.code.md_cache.lines();
+                let mut pos = self.code.md_scroll;
+                for _ in 0..n {
+                    pos = pos.saturating_sub(1);
+                    while pos > 0 && lines.get(pos).is_some_and(|l| l.spans.is_empty()) {
+                        pos -= 1;
+                    }
+                    while pos > 0 && lines.get(pos.saturating_sub(1)).is_some_and(|l| !l.spans.is_empty()) {
+                        pos -= 1;
+                    }
+                }
+                self.code.md_scroll = pos;
+            }
+            Motion::Left
+            | Motion::Right
+            | Motion::WordFwd(_)
+            | Motion::WordBack(_)
+            | Motion::WordEnd(_)
+            | Motion::LineStart
+            | Motion::FirstNonBlank
+            | Motion::LineEnd
+            | Motion::MatchBracket => {
+                scroll_updated = false;
+            }
+        }
+        if scroll_updated {
+            let src =
+                self.code.md_cache.source_line_for_row(self.code.md_scroll).min(buf.line_count().saturating_sub(1));
+            self.code.cur = Cursor::new(src, 0);
+        }
     }
 
     /// Keeps the cursor inside the viewport (called before drawing).
@@ -599,6 +739,7 @@ fn is_code_action(a: &Action) -> bool {
             | Action::CallGraph
             | Action::UmlSymbol
             | Action::ToggleBlame
+            | Action::ToggleMarkdownPreview
             | Action::ShowCommit
             | Action::Hover
             | Action::SearchPrompt(_)

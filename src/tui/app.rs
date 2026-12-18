@@ -240,6 +240,14 @@ pub struct CodeState {
     /// Content size from the last render.
     pub rows: usize,
     pub cols: usize,
+    /// Active Markdown preview state (initialized from `[ui].markdown_preview` on file open).
+    pub md_preview: bool,
+    /// Top rendered row in Markdown preview mode.
+    pub md_scroll: usize,
+    /// Deferred 0-based source line jump resolved once `md_cache` is built for the active width.
+    pub md_pending_line: Option<usize>,
+    /// Cached full-document Markdown preview bound to `(buf.rev, width, theme_gen)`.
+    pub md_cache: crate::tui::markdown::MarkdownDocCache,
 }
 
 pub struct LayoutState {
@@ -620,6 +628,25 @@ impl App {
 
     pub fn tab_width(&self) -> usize {
         self.cfg.ui.tab_width.clamp(1, 64)
+    }
+
+    /// True when the active code buffer is a displayable Markdown file.
+    pub fn is_markdown_file(&self) -> bool {
+        self.code
+            .buf
+            .as_ref()
+            .is_some_and(|b| !b.binary && !b.too_large && crate::tui::markdown::is_markdown_path(&b.path))
+    }
+
+    /// True when the active code pane renders formatted Markdown preview instead of raw text.
+    pub fn is_markdown_preview(&self) -> bool {
+        self.code.md_preview
+            && self.code.buf.as_ref().is_some_and(|b| {
+                !b.binary
+                    && !b.too_large
+                    && crate::tui::markdown::is_markdown_path(&b.path)
+                    && b.text.len() <= crate::tui::markdown::MAX_MARKDOWN_INPUT_BYTES
+            })
     }
 
     /// Directory searched for custom `<name>.toml` themes (hermetic under `data_dir` tests

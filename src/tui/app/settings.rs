@@ -49,6 +49,7 @@ pub enum SettingField {
     StickyHeaders,
     RelativeLineNumbers,
     TabWidth,
+    MarkdownPreview,
     // Editor
     EditorCommand,
     EditorDetached,
@@ -60,7 +61,7 @@ pub enum SettingField {
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 20] = [
+    pub const ALL: [SettingField; 21] = [
         SettingField::ApiKey,
         SettingField::ClearSavedKey,
         SettingField::Model,
@@ -76,6 +77,7 @@ impl SettingField {
         SettingField::StickyHeaders,
         SettingField::RelativeLineNumbers,
         SettingField::TabWidth,
+        SettingField::MarkdownPreview,
         SettingField::EditorCommand,
         SettingField::EditorDetached,
         SettingField::LspEnabled,
@@ -111,6 +113,7 @@ impl SettingField {
             SettingField::StickyHeaders => "Sticky scope headers",
             SettingField::RelativeLineNumbers => "Relative line numbers",
             SettingField::TabWidth => "Tab width (1-16)",
+            SettingField::MarkdownPreview => "Markdown preview",
             SettingField::EditorCommand => "Editor command",
             SettingField::EditorDetached => "Detached GUI editor",
             SettingField::LspEnabled => "LSP enabled",
@@ -169,6 +172,7 @@ pub struct SettingsState {
     pub sticky_headers: bool,
     pub relative_line_numbers: bool,
     pub tab_width: TextInput,
+    pub markdown_preview: bool,
     // Editor drafts
     pub editor_command: TextInput,
     pub editor_detached: bool,
@@ -188,6 +192,7 @@ pub struct SettingsState {
     orig_sticky_headers: bool,
     orig_relative_line_numbers: bool,
     orig_tab_width: usize,
+    orig_markdown_preview: bool,
     orig_editor_command: Option<String>,
     orig_editor_detached: bool,
     orig_lsp_enabled: bool,
@@ -255,6 +260,7 @@ impl SettingsState {
             sticky_headers: cfg.ui.sticky_headers,
             relative_line_numbers: cfg.ui.relative_line_numbers,
             tab_width: TextInput::from_string(cfg.ui.tab_width.clamp(1, 16).to_string()),
+            markdown_preview: cfg.ui.markdown_preview,
             editor_command: TextInput::from_string(cfg.editor.command.clone().unwrap_or_default()),
             editor_detached: cfg.editor.detached,
             lsp_enabled: cfg.lsp.enabled,
@@ -271,6 +277,7 @@ impl SettingsState {
             orig_sticky_headers: cfg.ui.sticky_headers,
             orig_relative_line_numbers: cfg.ui.relative_line_numbers,
             orig_tab_width: cfg.ui.tab_width.clamp(1, 16),
+            orig_markdown_preview: cfg.ui.markdown_preview,
             orig_editor_command: cfg.editor.command.clone(),
             orig_editor_detached: cfg.editor.detached,
             orig_lsp_enabled: cfg.lsp.enabled,
@@ -375,6 +382,7 @@ impl SettingsState {
             SettingField::StickyHeaders => toggle_str(self.sticky_headers),
             SettingField::RelativeLineNumbers => toggle_str(self.relative_line_numbers),
             SettingField::TabWidth => self.tab_width.text.clone(),
+            SettingField::MarkdownPreview => toggle_str(self.markdown_preview),
             SettingField::EditorCommand => {
                 let e = self.editor_command.text.trim();
                 if e.is_empty() { "(default: $VISUAL / $EDITOR / vi)".into() } else { e.to_string() }
@@ -550,6 +558,7 @@ impl App {
             SettingField::Mouse => s.mouse = !s.mouse,
             SettingField::StickyHeaders => s.sticky_headers = !s.sticky_headers,
             SettingField::RelativeLineNumbers => s.relative_line_numbers = !s.relative_line_numbers,
+            SettingField::MarkdownPreview => s.markdown_preview = !s.markdown_preview,
             SettingField::EditorDetached => s.editor_detached = !s.editor_detached,
             SettingField::LspEnabled => s.lsp_enabled = !s.lsp_enabled,
             _ => {}
@@ -726,6 +735,7 @@ impl App {
         let new_mouse = s.mouse;
         let new_sticky = s.sticky_headers;
         let new_rnu = s.relative_line_numbers;
+        let new_md_preview = s.markdown_preview;
         let new_ed_detached = s.editor_detached;
         let new_lsp_enabled = s.lsp_enabled;
         let new_allow_http = s.allow_insecure_http;
@@ -798,6 +808,9 @@ impl App {
         if new_tab_width != s.orig_tab_width {
             edits.0.push(("ui", "tab_width", Some(toml::Value::Integer(new_tab_width as i64))));
         }
+        if new_md_preview != s.orig_markdown_preview {
+            edits.0.push(("ui", "markdown_preview", Some(toml::Value::Boolean(new_md_preview))));
+        }
         if new_editor_cmd != s.orig_editor_command {
             edits.0.push(("editor", "command", new_editor_cmd.clone().map(toml::Value::String)));
         }
@@ -866,6 +879,7 @@ impl App {
         self.cfg.ui.sticky_headers = new_sticky;
         self.cfg.ui.relative_line_numbers = new_rnu;
         self.cfg.ui.tab_width = new_tab_width;
+        self.cfg.ui.markdown_preview = new_md_preview;
 
         self.cfg.editor.command = new_editor_cmd.clone();
         self.cfg.editor.detached = new_ed_detached;

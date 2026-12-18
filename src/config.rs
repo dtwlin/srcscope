@@ -56,6 +56,9 @@ pub struct UiConfig {
     /// Mouse support (wheel, click, drag-select). While on, the terminal's own
     /// click-drag selection needs a modifier (usually Shift). Toggle at runtime: `:mouse`.
     pub mouse: bool,
+    /// Render Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`) as formatted preview by
+    /// default in the main code pane. Toggle at runtime: `Space M` or `:markdown`.
+    pub markdown_preview: bool,
     /// Per-token/slot color overrides (e.g. `keyword = "#ff79c6 bold"`, `bg = "#101018"`).
     pub theme_overrides: HashMap<String, String>,
 }
@@ -69,6 +72,7 @@ impl Default for UiConfig {
             tab_width: 4,
             sticky_headers: true,
             mouse: true,
+            markdown_preview: true,
             theme_overrides: HashMap::new(),
         }
     }

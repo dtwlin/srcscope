@@ -22,7 +22,9 @@ use crate::tui::app::{
     Tab, WHICH_KEY_DELAY, preview_window,
 };
 use crate::tui::keys::{BINDINGS, Category};
+use crate::tui::markdown;
 use crate::tui::theme::{THEME_PICKER_WIDTH, Theme};
+use crate::tui::view::{self, Cursor};
 
 /// Screen regions for one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -468,14 +470,68 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
         draw_welcome(f, app, inner);
         return;
     };
+    // Update the Markdown document cache and resolve any pending line-targeted jump BEFORE
+    // building the title bar so an auto-fallback to Raw mode renders `[MD Raw]` and raw code
+    // on the same frame with zero flicker.
+    let inner_w = area.width.saturating_sub(2);
+    let inner_h = area.height.saturating_sub(2);
+    if !buf.binary && !buf.too_large && app.is_markdown_preview() && inner_w > 0 && inner_h > 0 {
+        let margin_x: usize = if inner_w >= 48 { 2 } else { 1 };
+        let render_w = (inner_w as usize).saturating_sub(margin_x * 2).max(8);
+        app.code.md_cache.update(&buf, render_w, app.theme_gen, &theme);
+        if let Some(target_line) = app.code.md_pending_line.take() {
+            match app.code.md_cache.rendered_row_for_source(target_line) {
+                Some(row) => {
+                    app.code.md_scroll = row.saturating_sub((inner_h as usize) / 3);
+                }
+                None => {
+                    app.code.md_preview = false;
+                    app.code.cur = view::clamp(&buf, Cursor::new(target_line, 0));
+                    app.code.top = target_line.saturating_sub((inner_h as usize) / 3);
+                    app.code.left = 0;
+                    if let Some(s) = &mut app.search {
+                        s.rev = 0;
+                        s.rendered_width = None;
+                        s.active_idx = None;
+                    }
+                    app.toast(Level::Info, "target past preview limit — switched to raw view".into());
+                }
+            }
+        }
+        if app.is_markdown_preview()
+            && app.search.as_ref().is_some_and(|s| s.show && (s.rev != buf.rev || s.rendered_width != Some(render_w)))
+        {
+            app.search_refresh();
+        }
+    }
+
     let rel = app.rel(&buf.path);
     let crumb = breadcrumb(app, &buf);
     let (back, fwd) = app.jumps.depth();
+    let is_md = app.is_markdown_file();
     let mut right = vec![];
     if back + fwd > 0 {
         right.push(Span::styled(format!(" [←{back} | →{fwd}] "), theme.dim));
     }
+    let md_badge = if is_md {
+        let label = if app.code.md_preview { " [MD Preview] " } else { " [MD Raw] " };
+        let style = if app.code.md_preview { theme.matched } else { theme.dim };
+        right.push(Span::styled(label, style));
+        Some(label)
+    } else {
+        None
+    };
     right.push(Span::styled(" RO ", theme.dim));
+    if let Some(label) = md_badge {
+        let ro_w: u16 = 4;
+        let badge_w = text::line_width(label, 4) as u16;
+        let badge_end = area.right().saturating_sub(1).saturating_sub(ro_w);
+        let badge_start = badge_end.saturating_sub(badge_w).max(area.x + 1);
+        let badge_rect = Rect::new(badge_start, area.y, badge_end.saturating_sub(badge_start), 1).intersection(area);
+        if !badge_rect.is_empty() {
+            hits.push(Region::new(badge_rect, HitTarget::CodeModeBadge));
+        }
+    }
     let title = vec![Span::styled(
         format!(" {}{} ", text::sanitize_inline(&rel), text::sanitize_inline(&crumb)),
         title_style(&theme, focused),
@@ -486,6 +542,10 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     if buf.binary || buf.too_large {
         let msg = if buf.binary { "binary file — not displayed" } else { "file too large to display" };
         f.render_widget(Paragraph::new(format!("{msg} ({} bytes)", buf.stamp.size)).style(theme.dim), inner);
+        return;
+    }
+    if app.is_markdown_preview() {
+        draw_markdown_preview(f, app, &buf, inner, &theme, hits);
         return;
     }
     let digits = buf.line_count().to_string().len().max(3);
@@ -649,6 +709,65 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
             f.set_cursor_position((inner.x + (gutter + x) as u16, y));
         }
     }
+}
+
+fn draw_markdown_preview(
+    f: &mut Frame,
+    app: &mut App,
+    buf: &SourceBuffer,
+    inner: Rect,
+    theme: &Theme,
+    hits: &mut Vec<Region>,
+) {
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let height = inner.height as usize;
+    let margin_x: usize = if inner.width >= 48 { 2 } else { 1 };
+    let render_w = (inner.width as usize).saturating_sub(margin_x * 2).max(8);
+    app.code.md_cache.update(buf, render_w, app.theme_gen, theme);
+    let total = app.code.md_cache.total_lines();
+    let max_scroll = total.saturating_sub(height);
+    app.code.md_scroll = app.code.md_scroll.min(max_scroll);
+    app.code.rows = height;
+    app.code.cols = render_w;
+    app.code.md_cache.highlight_visible(app.code.md_scroll, height, theme);
+    hits.push(Region::new(inner, HitTarget::MarkdownBody { max_scroll, margin_x: margin_x as u16 }));
+
+    let scroll = app.code.md_scroll;
+    let search = app.search.as_ref().filter(|s| s.show && s.rev == buf.rev && s.rendered_width == Some(render_w));
+    let active_match = search.and_then(|s| s.active_idx.and_then(|i| s.matches.get(i).copied()));
+    let pad = " ".repeat(margin_x);
+    let mut rendered: Vec<Line<'static>> = Vec::with_capacity(height);
+    for (idx, line) in app.code.md_cache.slice(scroll, height).iter().enumerate() {
+        let row = scroll + idx;
+        let mut styled = if let Some(s) = search {
+            let start = s.matches.partition_point(|m| m.0 < row);
+            let row_ranges: Vec<(usize, usize)> =
+                s.matches[start..].iter().take_while(|m| m.0 == row).map(|m| (m.1, m.2)).collect();
+            let mut l = if row_ranges.is_empty() {
+                line.clone()
+            } else {
+                markdown::highlight_rendered_line(line, &row_ranges, theme.search)
+            };
+            if let Some((mr, ms, me)) = active_match
+                && mr == row
+            {
+                l = markdown::highlight_rendered_line(&l, &[(ms, me)], theme.search.add_modifier(Modifier::REVERSED));
+            }
+            l
+        } else {
+            line.clone()
+        };
+        if margin_x > 0 {
+            let mut spans = Vec::with_capacity(styled.spans.len() + 1);
+            spans.push(Span::styled(pad.clone(), theme.base));
+            spans.extend(std::mem::take(&mut styled.spans));
+            styled = Line::from(spans);
+        }
+        rendered.push(styled);
+    }
+    f.render_widget(Paragraph::new(rendered).style(theme.base), inner);
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
@@ -1158,25 +1277,51 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         f.set_cursor_position((area.x + x as u16, area.y));
         return;
     }
-    let mode = match app.code.visual {
-        Some((_, true)) => " V-LINE ",
-        Some((_, false)) => " VISUAL ",
-        None => " NORMAL ",
+    let mode = if app.is_markdown_preview() {
+        " PREVIEW "
+    } else {
+        match app.code.visual {
+            Some((_, true)) => " V-LINE ",
+            Some((_, false)) => " VISUAL ",
+            None => " NORMAL ",
+        }
     };
     // (priority, text, style): lower priority numbers are dropped first.
     let mut left: Vec<(u8, String, Style)> = vec![(9, mode.into(), t.status_mode)];
     if let Some(buf) = &app.code.buf {
-        left.push((
-            8,
-            format!(
-                " {}:{}:{} ",
-                text::sanitize_inline(&app.rel(&buf.path)),
-                app.code.cur.line + 1,
-                buf.char_col_1based(app.code.cur.line, app.code.cur.col, app.tab_width())
-            ),
-            t.status,
-        ));
-        left.push((3, format!(" {} ", buf.lang.name()), t.status));
+        if app.is_markdown_preview() {
+            let total = app.code.md_cache.total_lines();
+            let rows = app.code.rows.max(1);
+            let max_scroll = total.saturating_sub(rows);
+            let pos = if max_scroll == 0 {
+                "All".to_string()
+            } else if app.code.md_scroll == 0 {
+                "Top".to_string()
+            } else if app.code.md_scroll >= max_scroll {
+                "Bot".to_string()
+            } else {
+                let pct = ((app.code.md_scroll * 100) / max_scroll).clamp(1, 99);
+                format!("{pct}%")
+            };
+            left.push((
+                8,
+                format!(" {}  L{}  {} ", text::sanitize_inline(&app.rel(&buf.path)), app.code.cur.line + 1, pos),
+                t.status,
+            ));
+        } else {
+            left.push((
+                8,
+                format!(
+                    " {}:{}:{} ",
+                    text::sanitize_inline(&app.rel(&buf.path)),
+                    app.code.cur.line + 1,
+                    buf.char_col_1based(app.code.cur.line, app.code.cur.col, app.tab_width())
+                ),
+                t.status,
+            ));
+        }
+        let lang_name = if app.is_markdown_file() { "Markdown" } else { buf.lang.name() };
+        left.push((3, format!(" {lang_name} "), t.status));
     }
     if !app.keys.pending.is_empty() || app.keys.count.is_some() {
         let c = app.keys.count.map(|c| c.to_string()).unwrap_or_default();
@@ -1559,7 +1704,7 @@ const PANE_HELP: [&str; 11] = [
     "         drag selects code (y copies) or pans canvas · Shift+drag terminal select · :mouse",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
     "            :trust  :untrust  :lsp  :ai-config  :settings  :model [id]  :ai-clear",
-    "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]",
+    "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]  :markdown",
 ];
 
 #[cfg(test)]

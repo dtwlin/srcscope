@@ -74,6 +74,26 @@ impl App {
             self.code.top = cur.line.saturating_sub(self.code.rows / 3);
             self.preview.target = None;
             self.preview_loading = None;
+            let is_md = !buf.binary && !buf.too_large && crate::tui::markdown::is_markdown_path(&buf.path);
+            let fits_md = buf.text.len() <= crate::tui::markdown::MAX_MARKDOWN_INPUT_BYTES;
+            self.code.md_preview = is_md && self.cfg.ui.markdown_preview && fits_md;
+            self.code.md_scroll = 0;
+            self.code.md_pending_line = if self.code.md_preview { at.map(|c| c.line) } else { None };
+            if is_md && self.cfg.ui.markdown_preview && !fits_md {
+                self.toast(Level::Info, "Markdown file exceeds 1 MiB — showing raw view".into());
+            }
+        } else if self.code.md_preview
+            && (buf.binary || buf.too_large || buf.text.len() > crate::tui::markdown::MAX_MARKDOWN_INPUT_BYTES)
+        {
+            self.code.md_preview = false;
+            self.code.md_pending_line = None;
+            if !buf.binary && !buf.too_large {
+                self.toast(Level::Info, "Markdown file exceeds 1 MiB — showing raw view".into());
+            }
+        } else if self.is_markdown_preview()
+            && let Some(target) = at
+        {
+            self.code.md_pending_line = Some(target.line);
         }
         self.ensure_syntax(&buf);
         self.lsp.probe_availability(buf.lang);
@@ -81,6 +101,72 @@ impl App {
         self.reveal_in_tree(&path);
         self.preview_touch();
         self.dirty = true;
+    }
+
+    /// Toggles or explicitly sets Markdown preview mode for the active buffer.
+    pub(super) fn toggle_markdown_preview(&mut self, explicit: Option<bool>) {
+        let Some(buf) = self.code.buf.clone() else {
+            return self.toast(Level::Info, "no file open".into());
+        };
+        if buf.binary || buf.too_large || !crate::tui::markdown::is_markdown_path(&buf.path) {
+            return self.toast(Level::Info, "active file is not Markdown".into());
+        }
+        let next = explicit.unwrap_or(!self.code.md_preview);
+        if next && buf.text.len() > crate::tui::markdown::MAX_MARKDOWN_INPUT_BYTES {
+            self.code.md_preview = false;
+            return self.toast(Level::Warn, "Markdown file exceeds 1 MiB — raw view only".into());
+        }
+        if next == self.code.md_preview {
+            let label = if next { "preview" } else { "raw" };
+            return self.toast(Level::Info, format!("Markdown {label} already active"));
+        }
+        self.code.visual = None;
+        self.drag = None;
+        if next {
+            // Raw -> Preview: preserve reading position at the current source line.
+            self.code.md_preview = true;
+            self.code.md_pending_line = Some(self.code.cur.line);
+        } else {
+            // Preview -> Raw: keep the current jumped/synced source line if it is visible in the
+            // preview viewport; otherwise map the top visible rendered row back to its source line.
+            let vis_start = self.code.md_scroll;
+            let vis_end = vis_start.saturating_add(self.code.rows.max(1));
+            let cur_visible = self
+                .code
+                .md_cache
+                .rendered_row_for_source(self.code.cur.line)
+                .is_some_and(|r| r >= vis_start && r < vis_end);
+            let src_line = if cur_visible {
+                self.code.cur.line.min(buf.line_count() - 1)
+            } else {
+                self.code.md_cache.source_line_for_row(self.code.md_scroll).min(buf.line_count() - 1)
+            };
+            self.code.md_preview = false;
+            self.code.md_pending_line = None;
+            self.code.cur = Cursor::new(src_line, view::first_non_blank(&buf, src_line));
+            self.code.top = self.code.md_cache.source_line_for_row(self.code.md_scroll).min(src_line);
+            self.code.left = 0;
+        }
+        if let Some(s) = &mut self.search {
+            s.rev = 0;
+            s.rendered_width = None;
+            s.active_idx = None;
+        }
+        let label = if self.code.md_preview { "preview" } else { "raw" };
+        self.toast(Level::Info, format!("Markdown {label} (Space M to toggle)"));
+    }
+
+    /// Handles `:markdown [on|off|preview|raw|toggle]` / `:md`.
+    pub(super) fn set_markdown_mode(&mut self, arg: &str) {
+        let mode = match arg.to_ascii_lowercase().as_str() {
+            "" | "toggle" => None,
+            "on" | "preview" | "1" | "true" => Some(true),
+            "off" | "raw" | "0" | "false" => Some(false),
+            other => {
+                return self.toast(Level::Warn, format!("usage: :markdown [preview|raw|toggle] (got '{other}')"));
+            }
+        };
+        self.toggle_markdown_preview(mode);
     }
 
     pub(super) fn goto_location(&mut self, loc: &Location) {

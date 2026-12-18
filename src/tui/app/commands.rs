@@ -109,7 +109,11 @@ impl App {
                 self.record_jump();
                 let l = line.saturating_sub(1).min(buf.line_count() - 1);
                 self.code.cur = Cursor::new(l, view::first_non_blank(&buf, l));
-                self.center_if_offscreen();
+                if self.is_markdown_preview() {
+                    self.code.md_pending_line = Some(l);
+                } else {
+                    self.center_if_offscreen();
+                }
             }
             return;
         }
@@ -124,6 +128,7 @@ impl App {
             "theme" if arg.is_empty() => self.open_picker(PickerKind::Themes),
             "theme" => self.set_theme(arg),
             "mouse" => self.set_mouse_mode(arg),
+            "markdown" | "md" => self.set_markdown_mode(arg),
             "sticky" => {
                 self.cfg.ui.sticky_headers = !self.cfg.ui.sticky_headers;
                 let state = if self.cfg.ui.sticky_headers { "on" } else { "off" };

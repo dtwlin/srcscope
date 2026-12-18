@@ -169,6 +169,23 @@ pub fn compute_menu_rect(area: Rect, anchor_x: u16, anchor_y: u16, entries: &[Me
 /// no contextual menu (such as modal overlays).
 pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&'static str, Vec<MenuEntry>)> {
     let entries = match target {
+        HitTarget::MarkdownBody { .. } | HitTarget::CodeModeBadge | HitTarget::CodeFrame
+            if app.is_markdown_preview() =>
+        {
+            (
+                "Markdown",
+                vec![
+                    act("Show raw Markdown", "Space M", Action::ToggleMarkdownPreview),
+                    MenuEntry::Separator,
+                    act("AI explain file", "Space A", Action::AiExplainFile),
+                    act("Ask AI", "Space q", Action::AiAsk),
+                    MenuEntry::Separator,
+                    item("Copy file path", "", MenuCommand::CopyPath),
+                    act("Open in $EDITOR", "Space E", Action::Edit),
+                    act("Settings", ":settings", Action::OpenSettings),
+                ],
+            )
+        }
         HitTarget::CodeText { .. } if on_selection => (
             "Selection",
             vec![
@@ -180,9 +197,15 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 act("Open in $EDITOR", "Space E", Action::Edit),
             ],
         ),
-        HitTarget::CodeText { .. } | HitTarget::Sticky { .. } | HitTarget::CodeFrame if app.code.buf.is_some() => (
-            "Code",
-            vec![
+        HitTarget::CodeText { .. } | HitTarget::Sticky { .. } | HitTarget::CodeFrame | HitTarget::CodeModeBadge
+            if app.code.buf.is_some() =>
+        {
+            let mut v = Vec::new();
+            if app.is_markdown_file() {
+                v.push(act("Show Markdown preview", "Space M", Action::ToggleMarkdownPreview));
+                v.push(MenuEntry::Separator);
+            }
+            v.extend([
                 act("Go to definition", "gd", Action::Definition),
                 act("Go to declaration", "gD", Action::Declaration),
                 act("Go to type definition", "gt", Action::TypeDefinition),
@@ -203,9 +226,14 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 item("Copy file path", "", MenuCommand::CopyPath),
                 act("Open in $EDITOR", "Space E", Action::Edit),
                 act("Settings", ":settings", Action::OpenSettings),
-            ],
-        ),
-        HitTarget::CodeFrame | HitTarget::CodeText { .. } | HitTarget::Sticky { .. } => (
+            ]);
+            ("Code", v)
+        }
+        HitTarget::CodeFrame
+        | HitTarget::CodeText { .. }
+        | HitTarget::Sticky { .. }
+        | HitTarget::CodeModeBadge
+        | HitTarget::MarkdownBody { .. } => (
             "Workspace",
             vec![
                 act("Find file", "Space f", Action::FindFile),

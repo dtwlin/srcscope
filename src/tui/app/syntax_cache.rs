@@ -137,7 +137,13 @@ impl App {
             (buf.clone(), self.tx.clone(), self.macro_rules.clone(), self.files.clone(), self.root.clone());
         self.pool.spawn(move || {
             let (tree, extract) = if buf.parseable() {
-                extract_text(buf.lang, &buf.text, &rules, &mut Parsers::default())
+                if crate::tui::markdown::is_markdown_path(&buf.path) {
+                    let ex =
+                        FileExtract { symbols: crate::tui::markdown::extract_headings(&buf), ..Default::default() };
+                    (None, ex)
+                } else {
+                    extract_text(buf.lang, &buf.text, &rules, &mut Parsers::default())
+                }
             } else {
                 (None, FileExtract::default())
             };

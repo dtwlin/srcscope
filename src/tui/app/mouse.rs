@@ -25,6 +25,13 @@ const WHEEL_COLS: isize = 6;
 pub enum HitTarget {
     /// Code pane border, title, or the welcome screen.
     CodeFrame,
+    /// Clickable `[MD Preview]` / `[MD Raw]` badge in the code pane top border.
+    CodeModeBadge,
+    /// Rendered Markdown document body (main code pane in preview mode).
+    MarkdownBody {
+        max_scroll: usize,
+        margin_x: u16,
+    },
     /// Code text rows; `gutter` columns of line numbers precede the text.
     CodeText {
         gutter: u16,
@@ -240,7 +247,26 @@ impl App {
     fn wheel(&mut self, hit: Option<Region>, delta: isize) {
         let Some(r) = hit else { return };
         match r.target {
-            HitTarget::CodeFrame | HitTarget::CodeText { .. } | HitTarget::Sticky { .. } => {
+            HitTarget::MarkdownBody { max_scroll, .. } => self.scroll_markdown_lines(max_scroll, delta),
+            HitTarget::CodeFrame if self.is_markdown_preview() => {
+                let max = self
+                    .last_frame(|t| match t {
+                        HitTarget::MarkdownBody { max_scroll, .. } => Some(max_scroll),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                self.scroll_markdown_lines(max, delta);
+            }
+            HitTarget::CodeModeBadge if self.is_markdown_preview() => {
+                let max = self
+                    .last_frame(|t| match t {
+                        HitTarget::MarkdownBody { max_scroll, .. } => Some(max_scroll),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                self.scroll_markdown_lines(max, delta);
+            }
+            HitTarget::CodeFrame | HitTarget::CodeModeBadge | HitTarget::CodeText { .. } | HitTarget::Sticky { .. } => {
                 self.scroll_code_lines(delta)
             }
             HitTarget::SidebarFrame | HitTarget::SidebarTab(_) | HitTarget::SidebarList { .. } => {
@@ -293,6 +319,21 @@ impl App {
         }
     }
 
+    /// Scrolls the Markdown preview body by `delta` rendered rows and keeps `code.cur.line`
+    /// synced to the top visible source line.
+    fn scroll_markdown_lines(&mut self, max_scroll: usize, delta: isize) {
+        let next = if delta >= 0 {
+            self.code.md_scroll.saturating_add(delta as usize).min(max_scroll)
+        } else {
+            self.code.md_scroll.saturating_sub(delta.unsigned_abs())
+        };
+        self.code.md_scroll = next;
+        if let Some(buf) = &self.code.buf {
+            let src = self.code.md_cache.source_line_for_row(next).min(buf.line_count().saturating_sub(1));
+            self.code.cur = Cursor::new(src, 0);
+        }
+    }
+
     /// Scrolls the code view like `Ctrl-e`/`Ctrl-y`: the cursor stays on its line unless
     /// that line leaves the window.
     pub(super) fn scroll_code_lines(&mut self, delta: isize) {
@@ -341,6 +382,13 @@ impl App {
         self.cancel_cursor_lsp_requests();
         match r.target {
             HitTarget::CodeFrame => self.focus = Focus::Code,
+            HitTarget::CodeModeBadge => {
+                self.focus = Focus::Code;
+                self.toggle_markdown_preview(None);
+            }
+            HitTarget::MarkdownBody { .. } => {
+                self.focus = Focus::Code;
+            }
             HitTarget::CodeText { gutter } => {
                 self.focus = Focus::Code;
                 let Some(pos) = self.code_pos(r.rect, gutter, x, y) else { return };
