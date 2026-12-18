@@ -298,3 +298,144 @@ fn readme_renders_without_panics_across_extreme_viewports() {
         assert!(out.contains("srcscope"), "viewport {w}x{h} missing README title");
     }
 }
+
+#[test]
+fn clicking_markdown_links_and_gf_picker_follow_local_targets_and_block_escapes() {
+    let index_md = "\
+# Home
+
+Open [Guide](docs/guide.md#deep-section) or jump to [Second Notes](#notes-1).
+
+External: [Web](https://example.com/docs), [Mail](mailto:dev@example.com), [File](file:///etc/passwd), [JS](javascript:alert(1)).
+
+Bad: [Up](../../etc/passwd) and [Abs](/etc/passwd) and [Sym](escape.md).
+
+## Notes
+
+first notes body
+
+## Notes
+
+second notes body
+";
+    let mut guide_md = String::from("# Guide\n\n");
+    for i in 0..40 {
+        guide_md.push_str(&format!("Filler line {i}.\n\n"));
+    }
+    guide_md.push_str("## Deep Section\n\nReached deep section!\n");
+
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.md");
+    std::fs::write(&secret, "# Secret outside workspace\n").unwrap();
+
+    let (_ws, _data, mut app, _rx) = make_md_app(
+        &[("README.md", index_md), ("docs/guide.md", &guide_md), ("plain.md", "# No Links Here\n")],
+        "README.md",
+        Config::default(),
+        None,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, app.root.join("escape.md")).unwrap();
+
+    draw(&mut app, 120, 30);
+
+    // 1) Click `#notes-1` (duplicate heading anchor) in the rendered body (accounting for margin_x).
+    let (body_rect, margin_x) = app
+        .hits
+        .iter()
+        .rev()
+        .find_map(|r| match r.target {
+            HitTarget::MarkdownBody { margin_x, .. } => Some((r.rect, margin_x)),
+            _ => None,
+        })
+        .expect("MarkdownBody region");
+    let link_row = app
+        .code
+        .md_cache
+        .lines()
+        .iter()
+        .position(|l| srcscope::tui::markdown::line_plain_text(l).contains("Second Notes"))
+        .unwrap();
+    let row_plain = srcscope::tui::markdown::line_plain_text(&app.code.md_cache.lines()[link_row]);
+    let col = row_plain.find("Second Notes").unwrap() as u16;
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: body_rect.x + margin_x + col + 1,
+        row: body_rect.y + link_row as u16,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert_eq!(app.code.cur.line, 12, "#notes-1 must jump to the second '## Notes' heading (line 12)");
+
+    // 2) Click `docs/guide.md#deep-section` -> opens `docs/guide.md` scrolled to Deep Section; Ctrl-o returns.
+    let guide_col = row_plain.find("Guide").unwrap() as u16;
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: body_rect.x + margin_x + guide_col + 1,
+        row: body_rect.y + link_row as u16,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert!(
+        app.code.buf.as_ref().unwrap().path.ends_with("docs/guide.md"),
+        "clicking relative link must open docs/guide.md"
+    );
+    assert!(app.is_markdown_preview());
+    draw(&mut app, 120, 30);
+    assert!(app.code.md_scroll > 10, "fragment #deep-section must scroll down to heading");
+
+    // Ctrl-o returns to README.md.
+    app.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(app.code.buf.as_ref().unwrap().path.ends_with("README.md"));
+    draw(&mut app, 120, 30);
+
+    // 3) `gf` opens MarkdownLinks picker; filtering + Enter on external URL toasts only (no navigation).
+    send_keys(&mut app, "gf");
+    assert!(matches!(
+        &app.overlay,
+        Some(Overlay::Picker(p)) if p.kind == srcscope::tui::app::PickerKind::MarkdownLinks
+    ));
+    send_keys(&mut app, "Web");
+    send_key(&mut app, KeyCode::Enter);
+    assert!(app.code.buf.as_ref().unwrap().path.ends_with("README.md"));
+    assert!(
+        app.toast.as_ref().is_some_and(|t| t.text.contains("external link:") && t.text.contains("https://example.com")),
+        "external link must toast URL without navigating: {:?}",
+        app.toast.as_ref().map(|t| &t.text)
+    );
+
+    // 4) External schemes (`mailto:`, `file://`, `javascript:`) toast only; traversal & symlink blocked.
+    for (filter, expected) in [
+        ("Mail", "external link:"),
+        ("File", "external link:"),
+        ("JS", "external link:"),
+        ("Up", "blocked link outside workspace"),
+        ("Abs", "blocked link outside workspace"),
+    ] {
+        app.toast = None;
+        send_keys(&mut app, "gf");
+        send_keys(&mut app, filter);
+        send_key(&mut app, KeyCode::Enter);
+        assert!(app.code.buf.as_ref().unwrap().path.ends_with("README.md"), "{filter} must stay on README.md");
+        let msg = app.toast.as_ref().map(|t| t.text.as_str()).unwrap_or("");
+        assert!(msg.contains(expected), "{filter}: expected {expected:?}, got {msg:?}");
+    }
+
+    #[cfg(unix)]
+    {
+        app.toast = None;
+        send_keys(&mut app, "gf");
+        send_keys(&mut app, "Sym");
+        send_key(&mut app, KeyCode::Enter);
+        assert!(app.code.buf.as_ref().unwrap().path.ends_with("README.md"), "external symlink must be blocked");
+        let msg = app.toast.as_ref().map(|t| t.text.as_str()).unwrap_or("");
+        assert!(msg.contains("blocked link outside workspace"), "symlink toast: {msg:?}");
+    }
+
+    // 5) `gf` on a Markdown file with no links toasts cleanly without opening an empty picker.
+    let plain_path = app.root.join("plain.md");
+    app.open_path(&plain_path, None, false);
+    draw(&mut app, 120, 30);
+    app.toast = None;
+    send_keys(&mut app, "gf");
+    assert!(app.overlay.is_none(), "no-link file must not open empty picker");
+    assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("no links in this document")));
+}

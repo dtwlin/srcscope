@@ -1436,7 +1436,7 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     };
     f.render_widget(Clear, box_area);
     hits.push(Region::new(box_area, HitTarget::PickerFrame));
-    let show_preview = box_area.width >= 90 && !is_themes;
+    let show_preview = box_area.width >= 90 && !is_themes && p.kind != PickerKind::MarkdownLinks;
     let (list_area, prev_area) = if show_preview {
         let [l, r] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(box_area);
         (l, Some(r))
@@ -1446,6 +1446,8 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let busy = if p.busy { format!(" {}", spinner()) } else { String::new() };
     let bottom_hint = if is_themes {
         " Enter:keep Esc:revert "
+    } else if p.kind == PickerKind::MarkdownLinks {
+        " Enter:follow Esc:cancel Ctrl-j/k:move "
     } else {
         " Enter:open Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview "
     };

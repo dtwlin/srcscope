@@ -53,6 +53,10 @@ const MAX_TABLE_CELL_BYTES: usize = 2048;
 const MAX_CELL_LINES: usize = 8;
 /// Cap on headings extracted for Outline / `Space o` / `[[` `]]`.
 const MAX_EXTRACTED_HEADINGS: usize = 4096;
+/// Cap on Markdown links indexed for the `gf` Links picker and click hit-testing.
+const MAX_MD_LINKS: usize = 4096;
+/// Cap on rendered link hit-test spans (wrapped multi-line links create one span per row).
+const MAX_MD_LINK_SPANS: usize = 16_384;
 /// Snippet highlight limits mirrored from `syntax::highlight::highlight_snippet_until`.
 const MAX_SNIPPET_BYTES: usize = 32 * 1024;
 const MAX_SNIPPET_LINES: usize = 256;
@@ -281,6 +285,25 @@ impl HighlightBudget {
 
 // ----- Document preview cache (main code pane) -----------------------------------------
 
+/// One clickable link hit-span on a rendered document row. Columns are 0-based display cells
+/// relative to the rendered content area (after subtracting `margin_x`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdLink {
+    pub row: usize,
+    pub col_start: usize,
+    pub col_end: usize,
+    pub dest_idx: usize,
+}
+
+/// One Markdown link collected in document order for the `gf` Links picker and click targets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdLinkEntry {
+    pub label: String,
+    pub dest: String,
+    pub source_line: usize,
+    pub rendered_row: Option<usize>,
+}
+
 struct PendingCodeBlock {
     row_start: usize,
     row_end: usize,
@@ -300,6 +323,9 @@ pub struct MarkdownDocCache {
     row_to_source: Vec<usize>,
     /// Sorted `(source_line, first_rendered_row)` pairs for O(log N) source→row jumps.
     source_to_row: Vec<(usize, usize)>,
+    link_entries: Vec<MdLinkEntry>,
+    /// Sorted by `(row, col_start)` for O(log N) click hit-testing.
+    link_spans: Vec<MdLink>,
     pending_code: Vec<PendingCodeBlock>,
     truncated: bool,
     last_rendered_source_line: usize,
@@ -313,6 +339,8 @@ impl MarkdownDocCache {
         self.lines.clear();
         self.row_to_source.clear();
         self.source_to_row.clear();
+        self.link_entries.clear();
+        self.link_spans.clear();
         self.pending_code.clear();
         self.truncated = false;
         self.last_rendered_source_line = 0;
@@ -372,6 +400,8 @@ impl MarkdownDocCache {
         self.lines = res.lines;
         self.row_to_source = res.row_to_source;
         self.source_to_row = source_to_row;
+        self.link_entries = res.link_entries;
+        self.link_spans = res.link_spans;
         self.pending_code = res.pending_code;
         self.truncated = res.truncated;
         self.last_rendered_source_line = res.last_src_line;
@@ -438,6 +468,26 @@ impl MarkdownDocCache {
     /// Maps a 0-based rendered row back to its approximate 0-based source line.
     pub fn source_line_for_row(&self, row: usize) -> usize {
         self.row_to_source.get(row).copied().or_else(|| self.row_to_source.last().copied()).unwrap_or(0)
+    }
+
+    /// Returns the raw destination URL/path of the link at rendered `(row, col)`, where `col`
+    /// is 0-based inside the content area (after subtracting `margin_x`).
+    pub fn link_at(&self, row: usize, col: usize) -> Option<&str> {
+        let start = self.link_spans.partition_point(|s| s.row < row);
+        for span in self.link_spans[start..].iter().take_while(|s| s.row == row) {
+            if col >= span.col_start && col < span.col_end {
+                return self.link_entries.get(span.dest_idx).map(|e| e.dest.as_str());
+            }
+            if span.col_start > col {
+                break;
+            }
+        }
+        None
+    }
+
+    /// All Markdown links collected in document order (for the `gf` Links picker).
+    pub fn links(&self) -> &[MdLinkEntry] {
+        &self.link_entries
     }
 
     #[cfg(test)]
@@ -694,9 +744,13 @@ pub fn render_markdown(md: &str, width: usize, theme: &Theme) -> Vec<Line<'stati
 
 // ----- Core pulldown-cmark renderer ----------------------------------------------------
 
+type InlinePiece = (String, Style, Option<usize>);
+
 struct DocOut {
     lines: Vec<Line<'static>>,
     row_to_source: Vec<usize>,
+    link_entries: Vec<MdLinkEntry>,
+    link_spans: Vec<MdLink>,
     pending_code: Vec<PendingCodeBlock>,
     track_source: bool,
     max_rows: usize,
@@ -709,6 +763,8 @@ impl DocOut {
         Self {
             lines: Vec::new(),
             row_to_source: Vec::new(),
+            link_entries: Vec::new(),
+            link_spans: Vec::new(),
             pending_code: Vec::new(),
             track_source,
             max_rows,
@@ -737,23 +793,44 @@ impl DocOut {
         }
         true
     }
+
+    fn push_link_span(&mut self, row: usize, col_start: usize, col_end: usize, dest_idx: usize) {
+        if !self.track_source || col_end <= col_start {
+            return;
+        }
+        if let Some(entry) = self.link_entries.get_mut(dest_idx) {
+            entry.rendered_row.get_or_insert(row);
+        }
+        if let Some(last) = self.link_spans.last_mut()
+            && last.row == row
+            && last.dest_idx == dest_idx
+            && last.col_end == col_start
+        {
+            last.col_end = col_end;
+            return;
+        }
+        if self.link_spans.len() < MAX_MD_LINK_SPANS {
+            self.link_spans.push(MdLink { row, col_start, col_end, dest_idx });
+        }
+    }
 }
 
 struct ActiveLink {
     dest: String,
     label_buf: String,
     has_image: bool,
+    entry_idx: Option<usize>,
 }
 
 struct TableBuilder {
     alignments: Vec<Alignment>,
-    header: Option<Vec<Vec<(String, Style)>>>,
+    header: Option<Vec<Vec<InlinePiece>>>,
     header_src_line: usize,
-    rows: Vec<Vec<Vec<(String, Style)>>>,
+    rows: Vec<Vec<Vec<InlinePiece>>>,
     row_src_lines: Vec<usize>,
-    cur_row: Vec<Vec<(String, Style)>>,
+    cur_row: Vec<Vec<InlinePiece>>,
     cur_row_src_line: usize,
-    cur_cell: Vec<(String, Style)>,
+    cur_cell: Vec<InlinePiece>,
     cur_cell_bytes: usize,
     in_head: bool,
     in_cell: bool,
@@ -778,14 +855,14 @@ impl TableBuilder {
         }
     }
 
-    fn push_cell_piece(&mut self, txt: String, st: Style) {
+    fn push_cell_piece(&mut self, txt: String, st: Style, link_idx: Option<usize>) {
         if !self.in_cell || self.cur_cell_bytes >= MAX_TABLE_CELL_BYTES {
             return;
         }
         let rem = MAX_TABLE_CELL_BYTES - self.cur_cell_bytes;
         let kept = if txt.len() > rem { crate::util::truncate_on_char_boundary(&txt, rem).to_string() } else { txt };
         self.cur_cell_bytes += kept.len();
-        self.cur_cell.push((kept, st));
+        self.cur_cell.push((kept, st, link_idx));
     }
 }
 
@@ -803,7 +880,7 @@ fn render_markdown_core(
     let parser = Parser::new_ext(md, markdown_options()).into_offset_iter();
 
     let mut out = DocOut::new(src_buf.is_some(), ropts.max_rows);
-    let mut cur: Vec<(String, Style)> = Vec::new();
+    let mut cur: Vec<InlinePiece> = Vec::new();
     let mut cur_src_line = 0usize;
     let mut style_stack: Vec<Style> = vec![theme.base];
     let mut in_code_block = false;
@@ -829,18 +906,19 @@ fn render_markdown_core(
     let line_of = |byte_off: usize| src_buf.map_or(0, |b| b.line_of_byte(byte_off));
 
     let push_inline = |table: &mut Option<TableBuilder>,
-                       cur: &mut Vec<(String, Style)>,
+                       cur: &mut Vec<InlinePiece>,
                        cur_src: &mut usize,
                        txt: String,
                        st: Style,
+                       link_idx: Option<usize>,
                        src_line: usize| {
         if let Some(tb) = table.as_mut() {
-            tb.push_cell_piece(txt, st);
+            tb.push_cell_piece(txt, st, link_idx);
         } else {
             if cur.is_empty() {
                 *cur_src = src_line;
             }
-            cur.push((txt, st));
+            cur.push((txt, st, link_idx));
         }
     };
 
@@ -947,7 +1025,7 @@ fn render_markdown_core(
                             HeadingLevel::H2 => "## ",
                             _ => "### ",
                         };
-                        cur.push((marker.to_string(), theme.dim));
+                        cur.push((marker.to_string(), theme.dim, None));
                     } else {
                         let prefix = match level {
                             HeadingLevel::H1 | HeadingLevel::H2 => None,
@@ -956,7 +1034,7 @@ fn render_markdown_core(
                             HeadingLevel::H5 | HeadingLevel::H6 => Some("· "),
                         };
                         if let Some(p) = prefix {
-                            cur.push((p.to_string(), theme.dim));
+                            cur.push((p.to_string(), theme.dim, None));
                         }
                     }
                 }
@@ -1097,11 +1175,22 @@ fn render_markdown_core(
                     style_stack.push(current_style(&style_stack).add_modifier(Modifier::CROSSED_OUT));
                 }
                 Tag::Link { dest_url, .. } => {
-                    link_stack.push(ActiveLink {
-                        dest: dest_url.into_string(),
-                        label_buf: String::new(),
-                        has_image: false,
-                    });
+                    let dest = dest_url.into_string();
+                    let trimmed = dest.trim().to_string();
+                    let entry_idx = if out.track_source && !trimmed.is_empty() && out.link_entries.len() < MAX_MD_LINKS
+                    {
+                        let idx = out.link_entries.len();
+                        out.link_entries.push(MdLinkEntry {
+                            label: String::new(),
+                            dest: trimmed,
+                            source_line: ev_line,
+                            rendered_row: None,
+                        });
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    link_stack.push(ActiveLink { dest, label_buf: String::new(), has_image: false, entry_idx });
                     style_stack.push(current_style(&style_stack).patch(theme.info).add_modifier(Modifier::UNDERLINED));
                 }
                 Tag::Image { .. } => {
@@ -1251,21 +1340,28 @@ fn render_markdown_core(
                     if style_stack.len() > 1 {
                         style_stack.pop();
                     }
-                    if let Some(active) = link_stack.pop()
-                        && ropts.show_link_urls
-                        && !active.has_image
-                    {
-                        let clean_url = text::sanitize_inline(active.dest.trim());
-                        if !clean_url.is_empty() && clean_url != active.label_buf.trim() {
-                            let clipped = crate::tui::render::clip(&clean_url, MAX_URL_DISPLAY_CHARS);
-                            push_inline(
-                                &mut table,
-                                &mut cur,
-                                &mut cur_src_line,
-                                format!(" ({clipped})"),
-                                theme.dim,
-                                ev_line,
-                            );
+                    if let Some(active) = link_stack.pop() {
+                        if let Some(idx) = active.entry_idx
+                            && let Some(entry) = out.link_entries.get_mut(idx)
+                        {
+                            let clean_lbl = text::sanitize_inline(active.label_buf.trim());
+                            entry.label =
+                                if clean_lbl.is_empty() { text::sanitize_inline(&entry.dest) } else { clean_lbl };
+                        }
+                        if ropts.show_link_urls && !active.has_image {
+                            let clean_url = text::sanitize_inline(active.dest.trim());
+                            if !clean_url.is_empty() && clean_url != active.label_buf.trim() {
+                                let clipped = crate::tui::render::clip(&clean_url, MAX_URL_DISPLAY_CHARS);
+                                push_inline(
+                                    &mut table,
+                                    &mut cur,
+                                    &mut cur_src_line,
+                                    format!(" ({clipped})"),
+                                    theme.dim,
+                                    active.entry_idx,
+                                    ev_line,
+                                );
+                            }
                         }
                     }
                 }
@@ -1275,7 +1371,13 @@ fn render_markdown_core(
                         if image_depth == 0 {
                             let alt = text::sanitize_inline(image_alt.trim());
                             let label = if alt.is_empty() { "[img]".to_string() } else { format!("[img: {alt}]") };
-                            push_inline(&mut table, &mut cur, &mut cur_src_line, label, theme.dim, ev_line);
+                            let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                            if let Some(active) = link_stack.last_mut()
+                                && active.label_buf.len() < 512
+                            {
+                                active.label_buf.push_str(&label);
+                            }
+                            push_inline(&mut table, &mut cur, &mut cur_src_line, label, theme.dim, cur_link, ev_line);
                             image_alt.clear();
                         }
                     }
@@ -1306,7 +1408,16 @@ fn render_markdown_core(
                     {
                         active.label_buf.push_str(&clean);
                     }
-                    push_inline(&mut table, &mut cur, &mut cur_src_line, clean, current_style(&style_stack), ev_line);
+                    let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                    push_inline(
+                        &mut table,
+                        &mut cur,
+                        &mut cur_src_line,
+                        clean,
+                        current_style(&style_stack),
+                        cur_link,
+                        ev_line,
+                    );
                 }
             }
             Event::Code(t) => {
@@ -1324,7 +1435,8 @@ fn render_markdown_core(
                         active.label_buf.push_str(&clean);
                     }
                     let st = theme.syntax(HighlightKind::String);
-                    push_inline(&mut table, &mut cur, &mut cur_src_line, clean, st, ev_line);
+                    let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                    push_inline(&mut table, &mut cur, &mut cur_src_line, clean, st, cur_link, ev_line);
                 }
             }
             Event::SoftBreak => {
@@ -1339,23 +1451,27 @@ fn render_markdown_core(
                 {
                     active.label_buf.push(' ');
                 }
+                let cur_link = link_stack.last().and_then(|a| a.entry_idx);
                 push_inline(
                     &mut table,
                     &mut cur,
                     &mut cur_src_line,
                     " ".to_string(),
                     current_style(&style_stack),
+                    cur_link,
                     ev_line,
                 );
             }
             Event::HardBreak => {
                 if table.is_some() {
+                    let cur_link = link_stack.last().and_then(|a| a.entry_idx);
                     push_inline(
                         &mut table,
                         &mut cur,
                         &mut cur_src_line,
                         " ".to_string(),
                         current_style(&style_stack),
+                        cur_link,
                         ev_line,
                     );
                 } else {
@@ -1401,7 +1517,8 @@ fn render_markdown_core(
             Event::Html(t) | Event::InlineHtml(t) => {
                 let clean = sanitize_preserve_spaces(&t);
                 if !clean.is_empty() {
-                    push_inline(&mut table, &mut cur, &mut cur_src_line, clean, theme.dim, ev_line);
+                    let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                    push_inline(&mut table, &mut cur, &mut cur_src_line, clean, theme.dim, cur_link, ev_line);
                 }
             }
             _ => {}
@@ -1443,6 +1560,7 @@ fn render_markdown_core(
         out.lines.truncate(keep);
         if out.track_source {
             out.row_to_source.truncate(keep);
+            out.link_spans.retain(|s| s.row < keep);
         }
         let msg =
             if ropts.compact { "[… output truncated …]" } else { "[… truncated — press Space M for raw …]" };
@@ -1511,9 +1629,9 @@ fn emit_table(out: &mut DocOut, tb: TableBuilder, width: usize, quote_depth: usi
 
     // Measure natural display width of each visible column.
     let mut natural = vec![3usize; vis_cols];
-    let measure_row = |row: &[Vec<(String, Style)>], natural: &mut [usize]| {
+    let measure_row = |row: &[Vec<InlinePiece>], natural: &mut [usize]| {
         for (c, cell) in row.iter().take(vis_cols).enumerate() {
-            let w: usize = cell.iter().map(|(t, _)| text::line_width(t, 4)).sum();
+            let w: usize = cell.iter().map(|(t, _, _)| text::line_width(t, 4)).sum();
             natural[c] = natural[c].max(w);
         }
     };
@@ -1573,14 +1691,14 @@ fn emit_table(out: &mut DocOut, tb: TableBuilder, width: usize, quote_depth: usi
         Line::from(spans)
     };
 
-    let emit_row = |out: &mut DocOut, cells: &[Vec<(String, Style)>], bold: bool, src_line: usize| {
-        let mut wrapped: Vec<Vec<Vec<(String, Style)>>> = Vec::with_capacity(vis_cols);
+    let emit_row = |out: &mut DocOut, cells: &[Vec<InlinePiece>], bold: bool, src_line: usize| {
+        let mut wrapped: Vec<Vec<Vec<InlinePiece>>> = Vec::with_capacity(vis_cols);
         let mut row_h = 1usize;
         for (c, &w) in col_w.iter().enumerate() {
             let empty = Vec::new();
             let pieces = cells.get(c).unwrap_or(&empty);
-            let styled: Vec<(String, Style)> = if bold {
-                pieces.iter().map(|(t, st)| (t.clone(), st.add_modifier(Modifier::BOLD))).collect()
+            let styled: Vec<InlinePiece> = if bold {
+                pieces.iter().map(|(t, st, li)| (t.clone(), st.add_modifier(Modifier::BOLD), *li)).collect()
             } else {
                 pieces.clone()
             };
@@ -1592,14 +1710,18 @@ fn emit_table(out: &mut DocOut, tb: TableBuilder, width: usize, quote_depth: usi
             if out.is_full() {
                 break;
             }
+            let row_idx = out.lines.len();
             let mut spans: Vec<Span<'static>> = Vec::with_capacity(vis_cols * 4 + 2);
+            let mut col_pos = 0usize;
             if !qprefix.is_empty() {
                 spans.push(Span::styled(qprefix.clone(), theme.dim));
+                col_pos += qprefix_w;
             }
             for (c, &w) in col_w.iter().enumerate() {
                 spans.push(Span::styled("│ ", theme.dim));
+                col_pos += 2;
                 let segs = wrapped[c].get(sub).map(Vec::as_slice).unwrap_or(&[]);
-                let used: usize = segs.iter().map(|(t, _)| text::line_width(t, 4)).sum();
+                let used: usize = segs.iter().map(|(t, _, _)| text::line_width(t, 4)).sum();
                 let pad = w.saturating_sub(used);
                 let align = tb.alignments.get(c).copied().unwrap_or(Alignment::None);
                 let (lpad, rpad) = match align {
@@ -1609,14 +1731,22 @@ fn emit_table(out: &mut DocOut, tb: TableBuilder, width: usize, quote_depth: usi
                 };
                 if lpad > 0 {
                     spans.push(Span::raw(" ".repeat(lpad)));
+                    col_pos += lpad;
                 }
-                for (t, st) in segs {
+                for (t, st, li) in segs {
+                    let sw = text::line_width(t, 4);
+                    if let Some(dest_idx) = *li {
+                        out.push_link_span(row_idx, col_pos, col_pos + sw, dest_idx);
+                    }
                     spans.push(Span::styled(t.clone(), *st));
+                    col_pos += sw;
                 }
                 if rpad > 0 {
                     spans.push(Span::raw(" ".repeat(rpad)));
+                    col_pos += rpad;
                 }
                 spans.push(Span::raw(" "));
+                col_pos += 1;
             }
             spans.push(Span::styled("│", theme.dim));
             out.push(Line::from(spans), src_line);
@@ -1655,12 +1785,12 @@ fn emit_table(out: &mut DocOut, tb: TableBuilder, width: usize, quote_depth: usi
 
 /// Word-wraps (with hard fallback) a single table cell's styled spans to `width` cells and
 /// at most `max_rows` lines.
-fn wrap_cell_spans(pieces: &[(String, Style)], width: usize, max_rows: usize) -> Vec<Vec<(String, Style)>> {
+fn wrap_cell_spans(pieces: &[InlinePiece], width: usize, max_rows: usize) -> Vec<Vec<InlinePiece>> {
     if max_rows == 0 || width == 0 {
         return Vec::new();
     }
-    let mut tokens: Vec<(String, Style, bool)> = Vec::new();
-    for (txt, st) in pieces {
+    let mut tokens: Vec<(String, Style, Option<usize>, bool)> = Vec::new();
+    for (txt, st, li) in pieces {
         let mut buf = String::new();
         let mut is_ws = None;
         for c in txt.chars() {
@@ -1669,37 +1799,38 @@ fn wrap_cell_spans(pieces: &[(String, Style)], width: usize, max_rows: usize) ->
                 buf.push(c);
             } else {
                 if !buf.is_empty() {
-                    tokens.push((std::mem::take(&mut buf), *st, is_ws.unwrap_or(false)));
+                    tokens.push((std::mem::take(&mut buf), *st, *li, is_ws.unwrap_or(false)));
                 }
                 buf.push(c);
                 is_ws = Some(ws);
             }
         }
         if !buf.is_empty() {
-            tokens.push((buf, *st, is_ws.unwrap_or(false)));
+            tokens.push((buf, *st, *li, is_ws.unwrap_or(false)));
         }
     }
-    let mut rows: Vec<Vec<(String, Style)>> = Vec::new();
-    let mut row: Vec<(String, Style)> = Vec::new();
+    let mut rows: Vec<Vec<InlinePiece>> = Vec::new();
+    let mut row: Vec<InlinePiece> = Vec::new();
     let mut col = 0usize;
-    let push_seg = |r: &mut Vec<(String, Style)>, s: &str, st: Style| {
+    let push_seg = |r: &mut Vec<InlinePiece>, s: &str, st: Style, li: Option<usize>| {
         if let Some(last) = r.last_mut()
             && last.1 == st
+            && last.2 == li
         {
             last.0.push_str(s);
         } else {
-            r.push((s.to_string(), st));
+            r.push((s.to_string(), st, li));
         }
     };
     let mut ch_buf = [0u8; 4];
-    'tok: for (tok, st, is_ws) in tokens {
+    'tok: for (tok, st, li, is_ws) in tokens {
         if rows.len() >= max_rows {
             break;
         }
         let tw = text::line_width(&tok, 4);
         if is_ws {
             if col > 0 && col + tw <= width {
-                push_seg(&mut row, &tok, st);
+                push_seg(&mut row, &tok, st, li);
                 col += tw;
             }
             continue;
@@ -1712,7 +1843,7 @@ fn wrap_cell_spans(pieces: &[(String, Style)], width: usize, max_rows: usize) ->
             col = 0;
         }
         if tw <= width {
-            push_seg(&mut row, &tok, st);
+            push_seg(&mut row, &tok, st, li);
             col += tw;
         } else {
             for c in tok.chars() {
@@ -1726,11 +1857,11 @@ fn wrap_cell_spans(pieces: &[(String, Style)], width: usize, max_rows: usize) ->
                 }
                 if cw > width {
                     // Single wide glyph wider than 1-cell column: emit ellipsis and advance.
-                    push_seg(&mut row, "…", st);
+                    push_seg(&mut row, "…", st, li);
                     col = width;
                     continue;
                 }
-                push_seg(&mut row, c.encode_utf8(&mut ch_buf), st);
+                push_seg(&mut row, c.encode_utf8(&mut ch_buf), st, li);
                 col += cw;
             }
         }
@@ -1945,7 +2076,7 @@ fn hard_wrap_spans(pieces: &[(String, Style)], width: usize, max_rows: usize) ->
 #[allow(clippy::too_many_arguments)]
 fn flush_wrapped(
     out: &mut DocOut,
-    cur: &mut Vec<(String, Style)>,
+    cur: &mut Vec<InlinePiece>,
     src_line: usize,
     width: usize,
     quote_depth: usize,
@@ -1960,6 +2091,7 @@ fn flush_wrapped(
     }
     let pieces = std::mem::take(cur);
     let qprefix = "│ ".repeat(quote_depth.min(MAX_QUOTE_DEPTH));
+    let qprefix_w = text::line_width(&qprefix, 4);
     let first_marker = pending_item_prefix.take();
     let cont_indent = if let Some((ref m, _)) = first_marker {
         " ".repeat(text::line_width(m, 4).min(MAX_LIST_DEPTH * 2 + 8))
@@ -1968,14 +2100,15 @@ fn flush_wrapped(
     } else {
         String::new()
     };
-    let first_prefix = format!("{qprefix}{}", first_marker.as_ref().map_or(cont_indent.as_str(), |(m, _)| m.as_str()));
-    let next_prefix = format!("{qprefix}{cont_indent}");
-    let first_w = width.saturating_sub(text::line_width(&first_prefix, 4)).max(8);
-    let next_w = width.saturating_sub(text::line_width(&next_prefix, 4)).max(8);
+    let cont_indent_w = text::line_width(&cont_indent, 4);
+    let first_prefix_w = qprefix_w + first_marker.as_ref().map_or(cont_indent_w, |(m, _)| text::line_width(m, 4));
+    let next_prefix_w = qprefix_w + cont_indent_w;
+    let first_w = width.saturating_sub(first_prefix_w).max(8);
+    let next_w = width.saturating_sub(next_prefix_w).max(8);
 
     // Split styled pieces into word and whitespace tokens for clean word-wrapping.
-    let mut tokens: Vec<(String, Style, bool)> = Vec::new();
-    for (txt, st) in pieces {
+    let mut tokens: Vec<(String, Style, Option<usize>, bool)> = Vec::new();
+    for (txt, st, li) in pieces {
         let mut buf = String::new();
         let mut is_ws = None;
         for c in txt.chars() {
@@ -1984,40 +2117,41 @@ fn flush_wrapped(
                 buf.push(c);
             } else {
                 if !buf.is_empty() {
-                    tokens.push((std::mem::take(&mut buf), st, is_ws.unwrap_or(false)));
+                    tokens.push((std::mem::take(&mut buf), st, li, is_ws.unwrap_or(false)));
                 }
                 buf.push(c);
                 is_ws = Some(ws);
             }
         }
         if !buf.is_empty() {
-            tokens.push((buf, st, is_ws.unwrap_or(false)));
+            tokens.push((buf, st, li, is_ws.unwrap_or(false)));
         }
     }
 
     let max_rows = out.remaining();
-    let mut rows: Vec<Vec<(String, Style)>> = Vec::new();
-    let mut row: Vec<(String, Style)> = Vec::new();
+    let mut rows: Vec<Vec<InlinePiece>> = Vec::new();
+    let mut row: Vec<InlinePiece> = Vec::new();
     let mut col = 0usize;
     let mut limit = first_w;
-    let push_seg = |r: &mut Vec<(String, Style)>, s: &str, st: Style| {
+    let push_seg = |r: &mut Vec<InlinePiece>, s: &str, st: Style, li: Option<usize>| {
         if let Some(last) = r.last_mut()
             && last.1 == st
+            && last.2 == li
         {
             last.0.push_str(s);
         } else {
-            r.push((s.to_string(), st));
+            r.push((s.to_string(), st, li));
         }
     };
 
-    'tok_loop: for (tok, st, is_ws) in tokens {
+    'tok_loop: for (tok, st, li, is_ws) in tokens {
         if rows.len() >= max_rows {
             break;
         }
         let tw = text::line_width(&tok, 4);
         if is_ws {
             if col > 0 && col + tw <= limit {
-                push_seg(&mut row, &tok, st);
+                push_seg(&mut row, &tok, st, li);
                 col += tw;
             }
             continue;
@@ -2031,7 +2165,7 @@ fn flush_wrapped(
             limit = next_w;
         }
         if tw <= limit {
-            push_seg(&mut row, &tok, st);
+            push_seg(&mut row, &tok, st, li);
             col += tw;
         } else {
             // Hard-break single word/URL longer than `limit` without per-char `String` allocs.
@@ -2046,7 +2180,7 @@ fn flush_wrapped(
                     col = 0;
                     limit = next_w;
                 }
-                push_seg(&mut row, c.encode_utf8(&mut ch_buf), st);
+                push_seg(&mut row, c.encode_utf8(&mut ch_buf), st, li);
                 col += cw;
             }
         }
@@ -2055,21 +2189,32 @@ fn flush_wrapped(
         rows.push(row);
     }
     for (idx, r) in rows.into_iter().enumerate() {
+        let row_idx = out.lines.len();
         let mut spans = Vec::with_capacity(r.len() + 2);
+        let mut col_pos = 0usize;
         if !qprefix.is_empty() {
             spans.push(Span::styled(qprefix.clone(), theme.dim));
+            col_pos += qprefix_w;
         }
         if idx == 0 {
             if let Some((ref m, mst)) = first_marker {
+                col_pos += text::line_width(m, 4);
                 spans.push(Span::styled(m.clone(), mst));
             } else if !cont_indent.is_empty() {
+                col_pos += cont_indent_w;
                 spans.push(Span::raw(cont_indent.clone()));
             }
         } else if !cont_indent.is_empty() {
+            col_pos += cont_indent_w;
             spans.push(Span::raw(cont_indent.clone()));
         }
-        for (t, st) in r {
+        for (t, st, li) in r {
+            let sw = text::line_width(&t, 4);
+            if let Some(dest_idx) = li {
+                out.push_link_span(row_idx, col_pos, col_pos + sw, dest_idx);
+            }
             spans.push(Span::styled(t, st));
+            col_pos += sw;
         }
         if !out.push(Line::from(spans), src_line) {
             break;
@@ -2494,5 +2639,66 @@ code {osc52} {bidi}
         assert_eq!(line_plain_text(&out), plain);
         assert!(out.spans.iter().any(|s| s.style.add_modifier == Modifier::REVERSED && s.content.contains("llo")));
         assert!(out.spans.iter().any(|s| s.style.add_modifier == Modifier::REVERSED && s.content.contains("wör")));
+    }
+
+    #[test]
+    fn link_spans_track_inline_wrapped_list_and_table_coordinates() {
+        let md = "\
+Intro [short](docs/a.md) end.
+
+This link wraps [across multiple words in a narrow viewport](docs/wrapped.md) cleanly.
+
+- [item link](#sec)
+
+| Name | Link |
+| :--- | ---: |
+| one | [table target](docs/tbl.md) |
+";
+        let buf = buf_from(md);
+        let theme = test_theme();
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&buf, 44, 1, &theme);
+
+        // All 4 links collected in document order.
+        let dests: Vec<&str> = cache.links().iter().map(|e| e.dest.as_str()).collect();
+        assert_eq!(dests, vec!["docs/a.md", "docs/wrapped.md", "#sec", "docs/tbl.md"]);
+
+        // 1) Inline link: find "short" column on row 0 and verify exact hit vs non-link "Intro".
+        let row0 = line_plain_text(&cache.lines()[0]);
+        let col_short = row0.find("short").unwrap();
+        assert_eq!(cache.link_at(0, 0), None, "'Intro' must not hit a link");
+        assert_eq!(cache.link_at(0, col_short), Some("docs/a.md"));
+        assert_eq!(cache.link_at(0, col_short + 4), Some("docs/a.md"));
+
+        // 2) Wrapped multi-line link: both rows containing parts of the link hit `docs/wrapped.md`.
+        let wrapped_rows: Vec<usize> = cache
+            .lines()
+            .iter()
+            .enumerate()
+            .filter_map(|(r, l)| {
+                let s = line_plain_text(l);
+                (s.contains("across") || s.contains("viewport")).then_some(r)
+            })
+            .collect();
+        assert!(wrapped_rows.len() >= 2, "expected wrapped link across >= 2 rows: {wrapped_rows:?}");
+        for r in wrapped_rows {
+            let s = line_plain_text(&cache.lines()[r]);
+            let needle = if s.contains("across") { "across" } else { "viewport" };
+            let c = text::line_width(&s[..s.find(needle).unwrap()], 4);
+            assert_eq!(cache.link_at(r, c), Some("docs/wrapped.md"), "row {r} col {c} should hit wrapped link");
+        }
+
+        // 3) List item link (after `• ` bullet).
+        let item_row = cache.lines().iter().position(|l| line_plain_text(l).contains("item link")).unwrap();
+        let item_plain = line_plain_text(&cache.lines()[item_row]);
+        let item_col = text::line_width(&item_plain[..item_plain.find("item link").unwrap()], 4);
+        assert_eq!(cache.link_at(item_row, 0), None, "bullet must not hit link");
+        assert_eq!(cache.link_at(item_row, item_col), Some("#sec"));
+
+        // 4) Table cell link (right-aligned column with border + padding).
+        let tbl_row = cache.lines().iter().position(|l| line_plain_text(l).contains("table")).unwrap();
+        let tbl_plain = line_plain_text(&cache.lines()[tbl_row]);
+        let tbl_col = text::line_width(&tbl_plain[..tbl_plain.find("table").unwrap()], 4);
+        assert_eq!(cache.link_at(tbl_row, tbl_col), Some("docs/tbl.md"));
     }
 }

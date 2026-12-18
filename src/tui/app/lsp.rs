@@ -950,6 +950,7 @@ impl App {
                 path: Some(c.path.clone()),
                 pos: Some((c.line, c.col)),
                 theme: None,
+                link_dest: None,
                 matches: Vec::new(),
             })
             .collect();

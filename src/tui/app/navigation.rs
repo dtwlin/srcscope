@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -169,6 +169,152 @@ impl App {
         self.toggle_markdown_preview(mode);
     }
 
+    /// Follows a Markdown link clicked in preview mode or selected from the `gf` Links picker.
+    ///
+    /// Strictly local & read-only:
+    /// - `#heading` jumps to the matching GitHub-style heading anchor in the current file.
+    /// - External URI schemes (`http://`, `https://`, `mailto:`, `file://`, `javascript:`, etc.)
+    ///   and protocol-relative URLs (`//...`) never spawn browsers; they toast the sanitized URL.
+    /// - Relative file paths (with optional `#heading`) are canonicalized and confined strictly
+    ///   inside `self.root` (blocking `..` traversal, absolute paths, and external symlinks).
+    pub(super) fn follow_markdown_link(&mut self, raw_dest: &str) {
+        let dest = raw_dest.trim();
+        if dest.is_empty() {
+            return;
+        }
+        let Some(buf) = self.code.buf.clone() else { return };
+
+        // 1. Same-document anchor (`#slug`).
+        if let Some(slug) = dest.strip_prefix('#') {
+            if let Some(line) = self.find_markdown_heading_line(&buf, slug) {
+                self.record_jump();
+                self.open_path(&buf.path, Some(Cursor::new(line, 0)), false);
+            } else {
+                self.toast(
+                    Level::Warn,
+                    format!("heading not found: {}", text::sanitize_inline(&crate::tui::render::clip(dest, 80))),
+                );
+            }
+            return;
+        }
+
+        // 2. External URI schemes or protocol-relative URLs — never spawn a browser.
+        if has_uri_scheme(dest) {
+            self.toast(
+                Level::Info,
+                format!("external link: {}", text::sanitize_inline(&crate::tui::render::clip(dest, 100))),
+            );
+            return;
+        }
+
+        // 3. Relative local file (with optional `?query` and `#heading`).
+        let (before_frag, frag) = match dest.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (dest, None),
+        };
+        let raw_path = before_frag.split_once('?').map_or(before_frag, |(p, _)| p);
+        if raw_path.is_empty() {
+            if let Some(slug) = frag {
+                if let Some(line) = self.find_markdown_heading_line(&buf, slug) {
+                    self.record_jump();
+                    self.open_path(&buf.path, Some(Cursor::new(line, 0)), false);
+                } else {
+                    self.toast(
+                        Level::Warn,
+                        format!("heading not found: #{}", text::sanitize_inline(&crate::tui::render::clip(slug, 80))),
+                    );
+                }
+            }
+            return;
+        }
+        let Some(decoded) = percent_decode_local(raw_path) else {
+            self.toast(Level::Warn, "invalid link path".into());
+            return;
+        };
+        if decoded.starts_with('/') || decoded.starts_with('\\') || Path::new(&decoded).is_absolute() {
+            self.toast(Level::Warn, "blocked link outside workspace".into());
+            return;
+        }
+
+        let canon_root = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        let base = buf.path.parent().unwrap_or(&canon_root);
+        let joined = base.join(&decoded);
+        if !lexical_normalize(&joined).starts_with(&canon_root) {
+            self.toast(Level::Warn, "blocked link outside workspace".into());
+            return;
+        }
+        let canon = match std::fs::canonicalize(&joined) {
+            Ok(p) => p,
+            Err(_) => {
+                self.toast(
+                    Level::Warn,
+                    format!(
+                        "link target not found: {}",
+                        text::sanitize_inline(&crate::tui::render::clip(raw_path, 80))
+                    ),
+                );
+                return;
+            }
+        };
+        if !canon.starts_with(&canon_root) {
+            self.toast(Level::Warn, "blocked link outside workspace".into());
+            return;
+        }
+        if canon.is_dir() {
+            self.toast(Level::Info, format!("link points to a directory: {}", self.rel(&canon)));
+            return;
+        }
+        self.open_path(&canon, None, true);
+        if let Some(slug) = frag.filter(|s| !s.is_empty())
+            && let Some(new_buf) = self.code.buf.clone()
+            && crate::tui::markdown::is_markdown_path(&new_buf.path)
+        {
+            if let Some(line) = self.find_markdown_heading_line(&new_buf, slug) {
+                self.code.cur = view::clamp(&new_buf, Cursor::new(line, 0));
+                if self.is_markdown_preview() {
+                    self.code.md_pending_line = Some(line);
+                } else {
+                    self.code.top = line.saturating_sub(self.code.rows / 3);
+                }
+            } else {
+                self.toast(
+                    Level::Warn,
+                    format!("heading not found: #{}", text::sanitize_inline(&crate::tui::render::clip(slug, 80))),
+                );
+            }
+        }
+    }
+
+    fn find_markdown_heading_line(&self, buf: &SourceBuffer, raw_slug: &str) -> Option<usize> {
+        let decoded = percent_decode_local(raw_slug).unwrap_or_else(|| raw_slug.to_string());
+        let want = decoded.trim().to_ascii_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        let syms_owned;
+        let syms = if let Some(syn) = self.syntax_for(buf) {
+            syn.extract.symbols.as_slice()
+        } else {
+            syms_owned = crate::tui::markdown::extract_headings(buf);
+            syms_owned.as_slice()
+        };
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for sym in syms {
+            let base = crate::tui::markdown::heading_slug(&sym.name);
+            let occ = {
+                let entry = counts.entry(base.clone()).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            let anchor = if occ == 0 { base } else { format!("{base}-{occ}") };
+            if anchor == want {
+                return Some(sym.line as usize);
+            }
+        }
+        None
+    }
+
     pub(super) fn goto_location(&mut self, loc: &Location) {
         self.open_path(&loc.path.clone(), Some(Cursor::new(loc.line, loc.col)), false);
     }
@@ -335,6 +481,7 @@ impl App {
                 path: Some(c.path.clone()),
                 pos: Some((c.line, c.col)),
                 theme: None,
+                link_dest: None,
                 matches: Vec::new(),
             })
             .collect();
@@ -441,6 +588,7 @@ impl App {
                         path: Some(p.clone()),
                         pos: None,
                         theme: None,
+                        link_dest: None,
                         matches: Vec::new(),
                     })
                     .collect::<Vec<_>>();
@@ -515,4 +663,63 @@ pub(super) fn local_label_at(line: &str, col: usize) -> Option<(usize, usize)> {
         && tok[..tok.len() - 1].bytes().all(|b| b.is_ascii_digit())
         && matches!(tok.as_bytes()[tok.len() - 1], b'f' | b'b'))
     .then_some((s, e))
+}
+
+/// True when `dest` carries an external/non-local URI scheme (`http://`, `https://`, `mailto:`,
+/// `file://`, `javascript:`, `data:`, `C:`, etc.) or a protocol-relative URL (`//host/...`).
+fn has_uri_scheme(dest: &str) -> bool {
+    if dest.starts_with("//") {
+        return true;
+    }
+    let prefix = dest.split(['/', '?', '#']).next().unwrap_or("");
+    prefix.contains(':')
+}
+
+/// Decodes `%XX` UTF-8 sequences in a local Markdown link path or anchor, rejecting NUL and
+/// control characters.
+fn percent_decode_local(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Lexically resolves `.` and `..` components without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }

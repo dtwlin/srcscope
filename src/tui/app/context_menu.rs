@@ -176,6 +176,7 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 "Markdown",
                 vec![
                     act("Show raw Markdown", "Space M", Action::ToggleMarkdownPreview),
+                    act("Open link (links picker)", "gf", Action::OpenReference),
                     MenuEntry::Separator,
                     act("AI explain file", "Space A", Action::AiExplainFile),
                     act("Ask AI", "Space q", Action::AiAsk),

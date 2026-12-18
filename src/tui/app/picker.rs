@@ -17,6 +17,7 @@ pub struct PickItem {
     pub path: Option<PathBuf>,
     pub pos: Option<(usize, usize)>,
     pub theme: Option<String>,
+    pub link_dest: Option<String>,
     pub matches: Vec<usize>,
 }
 
@@ -27,6 +28,7 @@ pub enum PickerKind {
     Outline,
     Definitions,
     Themes,
+    MarkdownLinks,
 }
 
 pub struct Picker {
@@ -142,6 +144,7 @@ impl App {
                         path: self.code.buf.as_ref().map(|b| b.path.clone()),
                         pos: Some((s.line as usize, s.col as usize)),
                         theme: None,
+                        link_dest: None,
                         matches: Vec::new(),
                     })
                     .collect();
@@ -159,11 +162,42 @@ impl App {
                             path: None,
                             pos: None,
                             theme: Some(t),
+                            link_dest: None,
                             matches: Vec::new(),
                         }
                     })
                     .collect();
                 ("Theme".to_string(), items)
+            }
+            PickerKind::MarkdownLinks => {
+                if let Some(buf) = self.code.buf.clone()
+                    && self.code.md_cache.rev() != buf.rev
+                {
+                    let theme = self.theme.clone();
+                    let w = self.code.cols.max(8);
+                    self.code.md_cache.update(&buf, w, self.theme_gen, &theme);
+                }
+                let links = self.code.md_cache.links();
+                if links.is_empty() {
+                    self.toast(Level::Info, "no links in this document".into());
+                    return;
+                }
+                let items: Vec<PickItem> = links
+                    .iter()
+                    .map(|e| {
+                        let dest_clean = crate::text::sanitize_inline(&e.dest);
+                        PickItem {
+                            label: e.label.clone(),
+                            detail: format!("{dest_clean}  L{}", e.source_line + 1),
+                            path: None,
+                            pos: None,
+                            theme: None,
+                            link_dest: Some(e.dest.clone()),
+                            matches: Vec::new(),
+                        }
+                    })
+                    .collect();
+                (format!("Links ({})", items.len()), items)
             }
             PickerKind::Definitions => return,
         };
@@ -202,6 +236,7 @@ impl App {
                     path: Some(loc.path.clone()),
                     pos: None,
                     theme: None,
+                    link_dest: None,
                     matches: Vec::new(),
                 });
             }
@@ -246,6 +281,7 @@ impl App {
                                     path: Some(root.join(rel.as_ref())),
                                     pos: None,
                                     theme: None,
+                                    link_dest: None,
                                 }
                             })
                             .collect();
@@ -273,6 +309,7 @@ impl App {
                                     path: Some(root.join(file.rel_path.as_ref())),
                                     pos: Some((e.line as usize, e.col as usize)),
                                     theme: None,
+                                    link_dest: None,
                                 })
                             })
                             .collect();
@@ -386,6 +423,11 @@ impl App {
         };
         if let Some(t) = item.theme {
             self.set_theme(&t);
+            return;
+        }
+        if let Some(dest) = item.link_dest {
+            self.follow_markdown_link(&dest);
+            self.focus = Focus::Code;
             return;
         }
         if let Some(path) = item.path {

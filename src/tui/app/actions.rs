@@ -80,7 +80,6 @@ impl App {
                     | Action::Declaration
                     | Action::TypeDefinition
                     | Action::Implementation
-                    | Action::OpenReference
                     | Action::References
                     | Action::Hover
                     | Action::SearchWord(_)
@@ -118,7 +117,13 @@ impl App {
             Action::TypeDefinition => self.goto_type_definition(),
             Action::Implementation => self.goto_implementations(),
             Action::Alternates => self.show_alternates(),
-            Action::OpenReference => self.open_reference(),
+            Action::OpenReference => {
+                if self.is_markdown_preview() {
+                    self.open_picker(PickerKind::MarkdownLinks);
+                } else {
+                    self.open_reference();
+                }
+            }
             Action::ToggleHeader => self.toggle_header(),
             Action::References => self.find_references(),
             Action::CallGraph => self.open_call_graph(None),

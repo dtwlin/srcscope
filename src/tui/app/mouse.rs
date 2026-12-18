@@ -386,8 +386,16 @@ impl App {
                 self.focus = Focus::Code;
                 self.toggle_markdown_preview(None);
             }
-            HitTarget::MarkdownBody { .. } => {
+            HitTarget::MarkdownBody { margin_x, .. } => {
                 self.focus = Focus::Code;
+                let rel_x = x.saturating_sub(r.rect.x);
+                if rel_x >= margin_x {
+                    let col = usize::from(rel_x - margin_x);
+                    let row = self.code.md_scroll.saturating_add(r.row(y));
+                    if let Some(dest) = self.code.md_cache.link_at(row, col).map(str::to_string) {
+                        self.follow_markdown_link(&dest);
+                    }
+                }
             }
             HitTarget::CodeText { gutter } => {
                 self.focus = Focus::Code;

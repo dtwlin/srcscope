@@ -53,9 +53,12 @@ repository.
   `:model [id]` (paginated from `/v1beta/models` with manual model ID fallback;
   precedence `--ai-model` > `SRCSCOPE_AI_MODEL` > `[ai].model`). Open the unified
   Settings modal with `:settings`, `:options`, or `:ai-config` (or `S` in the AI panel).
-- **Reading aids**: sticky scope headers, a definition preview that follows the cursor
-  (`Space p`), hover with doc comments (`K`), an outline, a file tree, and highlighting
-  of other uses of the word under the cursor.
+- **Reading aids**: default rendered Markdown preview for `.md`/`.markdown`/`.mdown`/`.mkd`
+  files (GFM tables, task lists, YAML frontmatter summary, heading hierarchy, framed syntax-highlighted
+  code blocks, headings outline in `Space t`/`Space o`/`[[`/`]]`, rendered-row search, clickable
+  local links and `gf` links picker, toggle with `Space M`, `:markdown`, or clicking `[MD Preview]`),
+  sticky scope headers, a definition preview that follows the cursor (`Space p`), hover with doc
+  comments (`K`), an outline, a file tree, and highlighting of other uses of the word under the cursor.
 - **Search**: fuzzy file and symbol pickers, and workspace grep built on ripgrep's
   search engine, with live filtering of results.
 - **Terminal friendly**: works over SSH and inside tmux, copy via OSC 52, `NO_COLOR`
@@ -104,7 +107,8 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `gr` | references (`[R]`/`[W]`/`[C]` badges; `w` filters writes/reads, `/` filters, `!text` excludes) |
 | `gc`, `gu`, `Space g`, `Space G` | call graph, UML for type, UML for file, full-screen 2D graph canvas (`v` toggles tree/canvas, `Tab` cycles nodes) |
 | `gb`, `gB` | toggle read-only `git blame` gutter, show commit diff for cursor line |
-| `gf`, `ga` | open include/import, header ↔ source |
+| `gf`, `ga` | open include/import (or Markdown links picker in preview), header ↔ source |
+| `Space M`, `:markdown [preview\|raw]` | toggle rendered Markdown preview vs. raw source |
 | `Ctrl-o`, `Ctrl-i` (`Tab`) | back, forward |
 | `K` | hover; press again to scroll it |
 | `Space f` / `Ctrl-p`, `Space s`, `Space o` | find file, symbol, symbol in file |
@@ -130,6 +134,7 @@ Mouse support is on by default. Every mouse action has a keyboard equivalent.
 | Ctrl+click or Alt+click | go to definition (`gd`), or jump straight to a clicked 2D canvas node; `Ctrl-o` comes back |
 | Drag | select text in code (`y` copies, `Esc` clears), or pan the 2D graph canvas |
 | Click a sticky header | jump to that scope |
+| Click a Markdown badge or link | toggle `[MD Preview]`/`[MD Raw]`, or follow local relative / `#heading` links |
 
 While srcscope uses the mouse, your terminal's own click-and-drag selection needs a
 modifier, usually `Shift` (`Option` in iTerm2). Turn mouse support off with `:mouse`, or
@@ -165,6 +170,7 @@ color_mode = "auto"         # auto, truecolor, 256, ansi16
 tab_width = 4
 sticky_headers = true
 relative_line_numbers = false
+markdown_preview = true     # render .md/.markdown/.mdown/.mkd files in preview by default
 mouse = true                # wheel, click, right-click, drag; false keeps the terminal's own selection
 # [ui.theme_overrides]      # optional per-slot overrides (e.g. "#RRGGBB [bold|italic|dim|underline] [bg:#RRGGBB]")
 # keyword = "#ff79c6 bold"
