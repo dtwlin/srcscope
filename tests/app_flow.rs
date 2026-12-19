@@ -103,8 +103,8 @@ fn sticky_headers_show_enclosing_scopes() {
     f.keys("40G");
     let screen = f.render(100, 30);
     let content: Vec<&str> = screen.lines().collect();
-    assert!(content[1].contains("fn long_function"), "{screen}");
-    assert!(content[2].contains("for x in v"), "{screen}");
+    assert!(content[2].contains("fn long_function"), "{screen}");
+    assert!(content[3].contains("for x in v"), "{screen}");
 }
 
 #[test]

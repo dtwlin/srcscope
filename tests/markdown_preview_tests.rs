@@ -468,7 +468,7 @@ fn right_click_markdown_preview_focuses_code_before_copy_path() {
     // Activate "Copy file path" in the context menu.
     let copy_idx = match &app.overlay {
         Some(Overlay::ContextMenu(m)) => {
-            m.entries.iter().position(|e| matches!(e, MenuEntry::Item { label, .. } if *label == "Copy file path"))
+            m.entries.iter().position(|e| matches!(e, MenuEntry::Item { label, .. } if label == "Copy file path"))
         }
         _ => None,
     }

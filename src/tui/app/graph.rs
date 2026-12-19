@@ -509,9 +509,18 @@ impl App {
     }
 
     pub(super) fn graph_cycle_dir(&mut self) {
+        if let Some(GraphRequest::CallGraph { dir, .. }) = self.drawer.call_graph.request {
+            self.graph_set_dir(dir.next());
+        }
+    }
+
+    pub(super) fn graph_set_dir(&mut self, next_dir: CallDir) {
         if let Some(GraphRequest::CallGraph { name, rel_path, line, col, lang, symbol_id, dir, depth, .. }) =
             self.drawer.call_graph.request.clone()
         {
+            if dir == next_dir {
+                return;
+            }
             self.drawer.call_graph.expanded.clear();
             self.start_graph(
                 Tab::CallGraph,
@@ -522,7 +531,7 @@ impl App {
                     col,
                     lang,
                     symbol_id,
-                    dir: dir.next(),
+                    dir: next_dir,
                     depth,
                     expanded: HashSet::new(),
                 },
@@ -531,11 +540,23 @@ impl App {
     }
 
     pub(super) fn graph_cycle_uml_detail(&mut self) {
+        let next = match self.drawer.uml.graph.as_ref().map(|g| g.kind) {
+            Some(GraphKind::Uml { detail, .. }) => Some(detail.next()),
+            _ => None,
+        };
+        if let Some(d) = next {
+            self.graph_set_uml_detail(d);
+        }
+    }
+
+    pub(super) fn graph_set_uml_detail(&mut self, next: UmlDetail) {
         let pane = self.drawer.graph_mut(Tab::Uml);
         if let Some(g) = &mut pane.graph
             && let GraphKind::Uml { detail, file_scope } = g.kind
         {
-            let next = detail.next();
+            if detail == next {
+                return;
+            }
             g.kind = GraphKind::Uml { detail: next, file_scope };
             if let Some(GraphRequest::UmlSymbol { detail: rd, .. } | GraphRequest::UmlFile { detail: rd, .. }) =
                 &mut pane.request
@@ -844,7 +865,7 @@ impl App {
         true
     }
 
-    fn adjust_graph_depth(&mut self, tab: Tab, delta: isize) {
+    pub(super) fn adjust_graph_depth(&mut self, tab: Tab, delta: isize) {
         let Some(mut req) = self.drawer.graph(tab).request.clone() else { return };
         let (depth_ref, expanded_ref) = match &mut req {
             GraphRequest::CallGraph { depth, expanded, .. }
@@ -922,24 +943,30 @@ impl App {
         }
     }
 
+    pub(super) fn confirm_export_accept(&mut self) {
+        let Some(Overlay::ConfirmExport(p)) = self.overlay.take() else { return };
+        self.overlay = p.prior_canvas.map(Overlay::GraphCanvas);
+        match export::write_export_file(&p.dest, &p.content, p.force) {
+            Ok(()) => self.toast(Level::Info, format!("wrote {} diagram to {}", p.format_label, p.dest.display())),
+            Err(e) => self.toast(Level::Error, format!("export-graph: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn confirm_export_cancel(&mut self) {
+        let Some(Overlay::ConfirmExport(p)) = self.overlay.take() else { return };
+        self.overlay = p.prior_canvas.map(Overlay::GraphCanvas);
+        self.toast(Level::Info, "export cancelled".into());
+        self.dirty = true;
+    }
+
     pub(super) fn confirm_export_key(&mut self, key: KeyEvent) {
-        let Some(Overlay::ConfirmExport(pending)) = &self.overlay else { return };
+        if !matches!(self.overlay, Some(Overlay::ConfirmExport(_))) {
+            return;
+        }
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let p = pending.clone();
-                self.overlay = p.prior_canvas.map(Overlay::GraphCanvas);
-                match export::write_export_file(&p.dest, &p.content, p.force) {
-                    Ok(()) => {
-                        self.toast(Level::Info, format!("wrote {} diagram to {}", p.format_label, p.dest.display()))
-                    }
-                    Err(e) => self.toast(Level::Error, format!("export-graph: {e}")),
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
-                let prior = pending.prior_canvas;
-                self.overlay = prior.map(Overlay::GraphCanvas);
-                self.toast(Level::Info, "export cancelled".into());
-            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.confirm_export_accept(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => self.confirm_export_cancel(),
             _ => {}
         }
     }

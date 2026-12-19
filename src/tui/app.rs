@@ -46,6 +46,7 @@ mod drawer;
 mod graph;
 mod index;
 mod lsp;
+pub mod menu_bar;
 mod mouse;
 mod navigation;
 mod picker;
@@ -58,7 +59,8 @@ pub use self::blame::{BlameState, CommitView};
 pub use self::context_menu::{ContextMenuState, MenuCommand, MenuEntry};
 pub use self::drawer::{Drawer, RefFilter, ResultList, Tab};
 pub use self::graph::{DRAWER_CANVAS_MIN_HEIGHT, GraphCanvasState, GraphPaneState, GraphViewMode, PendingExport};
-pub use self::mouse::{HitTarget, Region};
+pub use self::menu_bar::MenuBarItem;
+pub use self::mouse::{Edge, HitTarget, Region};
 pub use self::navigation::{Alternates, Hover, PreviewState, PreviewTarget};
 pub use self::picker::{PickItem, Picker, PickerKind, PickerPreview, PreviewFile, preview_window};
 pub use self::search::SearchState;
@@ -284,6 +286,7 @@ pub enum PromptKind {
     Search(bool),
     Grep,
     Filter,
+    GotoLine,
 }
 
 pub struct Prompt {
@@ -668,6 +671,22 @@ impl App {
     pub fn current_location(&self) -> Option<Location> {
         let buf = self.code.buf.as_ref()?;
         Some(Location { path: buf.path.clone(), line: self.code.cur.line, col: self.code.cur.col, top: self.code.top })
+    }
+
+    /// True when any background task (drawer search/graph/commit, blame, AI, LSP) or visual
+    /// selection can be cancelled via `Ctrl-c` / `File → Cancel running tasks`.
+    pub fn has_cancellable_work(&self) -> bool {
+        self.drawer.any_busy()
+            || self.fuzzy_cancel.is_some()
+            || self.search_cancel.is_some()
+            || self.blame.busy
+            || self.ai.is_busy()
+            || self.lsp_nav.is_some()
+            || self.lsp_refs_req.is_some()
+            || self.lsp_hover.is_some()
+            || self.lsp_preview.is_some()
+            || self.local_impl_req.is_some()
+            || self.code.visual.is_some()
     }
 
     // ----- events ----------------------------------------------------------------------

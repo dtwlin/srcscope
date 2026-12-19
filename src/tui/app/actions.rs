@@ -238,6 +238,9 @@ impl App {
                 self.cancel_cursor_lsp_requests();
                 self.prompt = Some(Prompt::new(PromptKind::Command));
             }
+            Action::OpenMenu => {
+                self.open_bar_menu(super::MenuBarItem::File, None);
+            }
             Action::Help => {
                 self.cancel_cursor_lsp_requests();
                 self.overlay = Some(Overlay::Help { scroll: 0 });
@@ -605,6 +608,9 @@ impl App {
         self.layout.sidebar_before_ai = None;
         if self.layout.sidebar && self.layout.side_tab == tab {
             self.layout.sidebar = false;
+            if self.layout.zoom && self.focus == Focus::Sidebar {
+                self.layout.zoom = false;
+            }
             if self.focus == Focus::Sidebar {
                 self.focus = Focus::Code;
             }
@@ -750,7 +756,7 @@ fn repeat_until_fixed<T: Copy + PartialEq>(mut v: T, n: usize, mut step: impl Fn
 }
 
 /// Actions that operate on the code view and therefore move focus there.
-fn is_code_action(a: &Action) -> bool {
+pub(super) fn is_code_action(a: &Action) -> bool {
     matches!(
         a,
         Action::Move(_)

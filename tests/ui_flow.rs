@@ -101,9 +101,17 @@ fn row<'a>(screen: &'a str, needle: &str) -> &'a str {
     screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{screen}"))
 }
 
-/// Column of the code pane's left border on the top screen row (thick when focused).
+/// The top pane-border row (row 1 when the top menu bar is shown, row 0 when hidden).
+fn pane_top_row(screen: &str) -> &str {
+    screen
+        .lines()
+        .find(|l| l.starts_with('┌') || l.starts_with('┏'))
+        .unwrap_or_default()
+}
+
+/// Column of the code pane's left border on the top pane row (thick when focused).
 fn code_pane_x(screen: &str) -> usize {
-    let top = screen.lines().next().unwrap_or_default();
+    let top = pane_top_row(screen);
     top.chars()
         .enumerate()
         .filter(|&(_, c)| c == '┌' || c == '┏')
@@ -218,15 +226,15 @@ fn option_commands_toggle_sticky_headers_line_numbers_and_highlights() {
     f.wait_parsed();
     f.keys("40G");
     let screen = f.render(100, 30);
-    assert!(screen.lines().nth(1).unwrap().contains("fn long_function"), "sticky headers are on:\n{screen}");
+    assert!(screen.lines().nth(2).unwrap().contains("fn long_function"), "sticky headers are on:\n{screen}");
     command(&mut f, "sticky");
     assert!(!f.app.cfg.ui.sticky_headers);
     assert_eq!(toast(&f), "sticky scope headers off");
     let screen = f.render(100, 30);
-    assert!(!screen.lines().nth(1).unwrap().contains("fn long_function"), "{screen}");
+    assert!(!screen.lines().nth(2).unwrap().contains("fn long_function"), "{screen}");
     command(&mut f, "sticky");
     assert_eq!(toast(&f), "sticky scope headers on");
-    assert!(f.render(100, 30).lines().nth(1).unwrap().contains("fn long_function"));
+    assert!(f.render(100, 30).lines().nth(2).unwrap().contains("fn long_function"));
 
     // Relative line numbers count from the cursor line, which keeps its own number.
     let mut f = fixture("src/main.c");
@@ -495,8 +503,8 @@ fn bracket_paragraph_and_definition_motions() {
 #[test]
 fn page_motions_scroll_by_half_and_full_screens() {
     let mut f = fixture("lib/long.rs");
-    // 16 rows leave 13 code rows: too few for sticky headers, so the window is fixed.
-    f.render(100, 16);
+    // 17 rows (1 menu bar + 2 borders + 1 status) leave 13 code rows: too few for sticky headers.
+    f.render(100, 17);
     assert_eq!(f.app.code.rows, 13);
     let view = |f: &Fixture| (f.app.code.top, f.app.code.cur.line);
     f.ctrl('d');
@@ -525,7 +533,7 @@ fn page_motions_scroll_by_half_and_full_screens() {
 #[test]
 fn z_commands_align_the_cursor_line_and_the_view_follows_the_cursor() {
     let mut f = fixture("lib/long.rs");
-    f.render(100, 16); // 13 code rows
+    f.render(100, 17); // 13 code rows
     f.keys("30G");
     f.keys("zt");
     assert_eq!(f.app.code.top, 29);
@@ -533,12 +541,12 @@ fn z_commands_align_the_cursor_line_and_the_view_follows_the_cursor() {
     assert_eq!(f.app.code.top, 17);
     f.keys("zz");
     assert_eq!(f.app.code.top, 23);
-    let screen = f.render(100, 16);
-    assert!(screen.lines().nth(1).unwrap().contains("acc += x * 20;"), "line 24 on top:\n{screen}");
+    let screen = f.render(100, 17);
+    assert!(screen.lines().nth(2).unwrap().contains("acc += x * 20;"), "line 24 on top:\n{screen}");
     // Moving above the window scrolls it up on the next frame.
     f.keys("zt");
     f.keys("k");
-    f.render(100, 16);
+    f.render(100, 17);
     assert_eq!(f.app.code.top, 28);
 
     // Horizontal scrolling follows the cursor along a long line and back.
@@ -546,11 +554,11 @@ fn z_commands_align_the_cursor_line_and_the_view_follows_the_cursor() {
     write(&f.root, "gen/wide.c", &wide);
     open(&mut f, "gen/wide.c");
     f.keys("$");
-    let screen = f.render(100, 16);
+    let screen = f.render(100, 17);
     assert!(f.app.code.left > 0);
     assert!(!screen.contains("int wide"), "{screen}");
     f.keys("0");
-    let screen = f.render(100, 16);
+    let screen = f.render(100, 17);
     assert_eq!(f.app.code.left, 0);
     assert!(screen.contains("int wide"), "{screen}");
 }
@@ -668,8 +676,8 @@ fn pane_focus_moves_between_tree_code_and_drawer() {
     assert_eq!(f.app.focus, Focus::Sidebar);
     // The focused pane has the thick border.
     let screen = f.render(W, H);
-    assert!(screen.starts_with("┏ Files "), "{screen}");
-    assert_eq!(screen.lines().next().unwrap().chars().nth(code_pane_x(&screen)), Some('┌'));
+    assert!(pane_top_row(&screen).starts_with("┏ Files "), "{screen}");
+    assert_eq!(pane_top_row(&screen).chars().nth(code_pane_x(&screen)), Some('┌'));
     f.keys(" 4");
     assert!(f.app.layout.ai && f.app.focus == Focus::Ai);
     f.keys("q");
@@ -686,18 +694,18 @@ fn pane_focus_moves_between_tree_code_and_drawer() {
 fn zoom_and_resize_change_the_pane_layout() {
     let mut f = fixture("src/main.c");
     let screen = f.render(W, H);
-    assert!(screen.lines().next().unwrap().contains(" Files "));
+    assert!(pane_top_row(&screen).contains(" Files "));
     assert_eq!(code_pane_x(&screen), 30);
     f.ctrl('w');
     f.keys("z");
     assert!(f.app.layout.zoom);
     let screen = f.render(W, H);
-    assert!(screen.starts_with("┏ src/main.c "), "the focused code pane fills the screen:\n{screen}");
+    assert!(pane_top_row(&screen).starts_with("┏ src/main.c "), "the focused code pane fills the screen:\n{screen}");
     assert!(!screen.contains(" Files "));
     // Zoom shows whichever pane has focus.
     f.keys(" 1");
     let screen = f.render(W, H);
-    assert!(screen.starts_with("┏ Files "), "{screen}");
+    assert!(pane_top_row(&screen).starts_with("┏ Files "), "{screen}");
     assert!(!screen.contains("int main(void)"));
     f.ctrl('w');
     f.keys("z");

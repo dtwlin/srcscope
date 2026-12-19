@@ -217,7 +217,7 @@ pub fn sink() {}
     send_mouse(&mut app, MouseEventKind::Up(MouseButton::Right), 20, 10, KeyModifiers::NONE);
     assert!(matches!(app.overlay, Some(Overlay::ContextMenu(_))));
     let menu_screen = draw(&mut app, 140, 40);
-    assert!(menu_screen.contains("Copy Mermaid"), "{menu_screen}");
+    assert!(menu_screen.contains("Copy as"), "{menu_screen}");
     send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(_))));
     send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);

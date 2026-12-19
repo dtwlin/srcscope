@@ -59,6 +59,8 @@ pub struct UiConfig {
     /// Render Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`) as formatted preview by
     /// default in the main code pane. Toggle at runtime: `Space M` or `:markdown`.
     pub markdown_preview: bool,
+    /// Show the 1-row top application menu bar (`:menubar`).
+    pub menu_bar: bool,
     /// Per-token/slot color overrides (e.g. `keyword = "#ff79c6 bold"`, `bg = "#101018"`).
     pub theme_overrides: HashMap<String, String>,
 }
@@ -73,6 +75,7 @@ impl Default for UiConfig {
             sticky_headers: true,
             mouse: true,
             markdown_preview: true,
+            menu_bar: true,
             theme_overrides: HashMap::new(),
         }
     }

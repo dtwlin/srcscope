@@ -87,6 +87,15 @@ impl App {
                         }
                     }
                     PromptKind::Filter => self.apply_filter(p.text),
+                    PromptKind::GotoLine => {
+                        let raw = p.text.trim();
+                        if !raw.is_empty() {
+                            match raw.parse::<usize>() {
+                                Ok(line) => self.goto_line_1based(line),
+                                Err(_) => self.toast(Level::Warn, format!("invalid line number: {raw}")),
+                            }
+                        }
+                    }
                 }
             }
             KeyCode::Char(c) if !ctrl => {
@@ -102,19 +111,24 @@ impl App {
         }
     }
 
+    fn goto_line_1based(&mut self, line: usize) {
+        if let Some(buf) = self.code.buf.clone() {
+            self.record_jump();
+            let l = line.saturating_sub(1).min(buf.line_count().saturating_sub(1));
+            self.code.cur = Cursor::new(l, view::first_non_blank(&buf, l));
+            self.focus = super::Focus::Code;
+            if self.is_markdown_preview() {
+                self.code.md_pending_line = Some(l);
+            } else {
+                self.center_if_offscreen();
+            }
+        }
+    }
+
     fn run_command(&mut self, cmd: &str) {
         let (name, arg) = cmd.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((cmd, ""));
         if let Ok(line) = name.parse::<usize>() {
-            if let Some(buf) = self.code.buf.clone() {
-                self.record_jump();
-                let l = line.saturating_sub(1).min(buf.line_count() - 1);
-                self.code.cur = Cursor::new(l, view::first_non_blank(&buf, l));
-                if self.is_markdown_preview() {
-                    self.code.md_pending_line = Some(l);
-                } else {
-                    self.center_if_offscreen();
-                }
-            }
+            self.goto_line_1based(line);
             return;
         }
         match name {
@@ -128,6 +142,7 @@ impl App {
             "theme" if arg.is_empty() => self.open_picker(PickerKind::Themes),
             "theme" => self.set_theme(arg),
             "mouse" => self.set_mouse_mode(arg),
+            "menubar" => self.set_menu_bar_mode(arg),
             "markdown" | "md" => self.set_markdown_mode(arg),
             "sticky" => {
                 self.cfg.ui.sticky_headers = !self.cfg.ui.sticky_headers;

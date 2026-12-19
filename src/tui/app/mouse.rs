@@ -10,8 +10,10 @@ use ratatui::layout::Rect;
 
 use super::context_menu::{ContextMenuState, build_menu};
 use super::graph::{GraphCanvasState, GraphViewMode};
+use super::menu_bar::MenuBarItem;
 use super::picker::scroll_preview;
 use super::{App, Focus, Level, Overlay, PromptKind, SideTab, Tab};
+use crate::tui::keys::Action;
 use crate::tui::view::{self, Cursor};
 
 /// Lines (or list rows) per wheel notch.
@@ -19,12 +21,26 @@ const WHEEL_LINES: isize = 3;
 /// Columns per horizontal wheel notch (touchpads, or Shift+wheel).
 const WHEEL_COLS: isize = 6;
 
+/// Resizable border between two adjacent panes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Sidebar,
+    Drawer,
+    Ai,
+}
+
 /// What a screen region shows. The renderer records one `Region` per clickable area
 /// each frame; later regions (overlays) are on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitTarget {
+    /// One top-level item in the 1-row application menu bar.
+    MenuBar(MenuBarItem),
     /// Code pane border, title, or the welcome screen.
     CodeFrame,
+    /// Clickable `[←N` back badge in the code pane top border.
+    JumpBack,
+    /// Clickable `→M]` forward badge in the code pane top border.
+    JumpForward,
     /// Clickable `[MD Preview]` / `[MD Raw]` badge in the code pane top border.
     CodeModeBadge,
     /// Rendered Markdown document body (main code pane in preview mode).
@@ -74,6 +90,14 @@ pub enum HitTarget {
         max_scroll: usize,
     },
     ConfirmExport,
+    ConfirmExportWrite,
+    ConfirmExportCancel,
+    /// Clickable LSP badge in the bottom status bar.
+    StatusLsp,
+    /// Clickable `F1 help` badge in the bottom status bar.
+    StatusHelp,
+    /// Draggable seam between two adjacent panes (left-drag resizes; wheel/right-click pass through).
+    Divider(Edge),
     AiFrame,
     AiModelBadge,
     AiBody {
@@ -105,6 +129,7 @@ pub enum HitTarget {
     },
     ContextMenuFrame,
     ContextMenuList {
+        depth: usize,
         first: usize,
     },
 }
@@ -134,11 +159,12 @@ impl Region {
     }
 }
 
-/// An active left-button drag (either text selection in code view or panning a 2D canvas).
+/// An active left-button drag (text selection, 2D canvas pan, or pane border resize).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DragState {
     Code { anchor: Cursor, rect: Rect, gutter: u16, rev: u64 },
     Canvas { tab: Tab, last_x: u16, last_y: u16 },
+    Resize { edge: Edge },
 }
 
 fn step(sel: usize, delta: isize, len: usize) -> usize {
@@ -149,6 +175,11 @@ impl App {
     /// Topmost region under `(x, y)`.
     fn hit(&self, x: u16, y: u16) -> Option<Region> {
         self.hits.iter().rev().find(|r| r.contains(x, y)).copied()
+    }
+
+    /// Topmost non-divider region under `(x, y)` so wheel scrolling passes through pane borders.
+    fn hit_non_divider(&self, x: u16, y: u16) -> Option<Region> {
+        self.hits.iter().rev().find(|r| r.contains(x, y) && !matches!(r.target, HitTarget::Divider(_))).copied()
     }
 
     /// Turns mouse support on or off (`:mouse [on|off]`); the run loop applies it.
@@ -199,16 +230,16 @@ impl App {
             Some(Overlay::Help { .. }) => return self.help_mouse(ev, hit),
             Some(Overlay::LspStatus { .. }) => return self.lsp_status_mouse(ev, hit),
             Some(Overlay::ConfirmExport(_)) => {
-                if down && hit.map(|r| r.target) != Some(HitTarget::ConfirmExport) {
-                    let prior = match self.overlay.take() {
-                        Some(Overlay::ConfirmExport(p)) => p.prior_canvas,
-                        other => {
-                            self.overlay = other;
-                            None
-                        }
-                    };
-                    self.overlay = prior.map(Overlay::GraphCanvas);
-                    self.toast(Level::Info, "export cancelled".into());
+                if down {
+                    let left = matches!(ev.kind, MouseEventKind::Down(MouseButton::Left));
+                    match hit.map(|r| r.target) {
+                        Some(HitTarget::ConfirmExportWrite) if left => self.confirm_export_accept(),
+                        Some(HitTarget::ConfirmExportCancel) if left => self.confirm_export_cancel(),
+                        Some(
+                            HitTarget::ConfirmExport | HitTarget::ConfirmExportWrite | HitTarget::ConfirmExportCancel,
+                        ) => {}
+                        _ => self.confirm_export_cancel(),
+                    }
                 }
                 return;
             }
@@ -231,12 +262,12 @@ impl App {
         }
         let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         match ev.kind {
-            MouseEventKind::ScrollDown if shift => self.wheel_cols(hit, WHEEL_COLS),
-            MouseEventKind::ScrollUp if shift => self.wheel_cols(hit, -WHEEL_COLS),
-            MouseEventKind::ScrollDown => self.wheel(hit, WHEEL_LINES),
-            MouseEventKind::ScrollUp => self.wheel(hit, -WHEEL_LINES),
-            MouseEventKind::ScrollRight => self.wheel_cols(hit, WHEEL_COLS),
-            MouseEventKind::ScrollLeft => self.wheel_cols(hit, -WHEEL_COLS),
+            MouseEventKind::ScrollDown if shift => self.wheel_cols(self.hit_non_divider(x, y), WHEEL_COLS),
+            MouseEventKind::ScrollUp if shift => self.wheel_cols(self.hit_non_divider(x, y), -WHEEL_COLS),
+            MouseEventKind::ScrollDown => self.wheel(self.hit_non_divider(x, y), WHEEL_LINES),
+            MouseEventKind::ScrollUp => self.wheel(self.hit_non_divider(x, y), -WHEEL_LINES),
+            MouseEventKind::ScrollRight => self.wheel_cols(self.hit_non_divider(x, y), WHEEL_COLS),
+            MouseEventKind::ScrollLeft => self.wheel_cols(self.hit_non_divider(x, y), -WHEEL_COLS),
             MouseEventKind::Down(MouseButton::Left) => self.click(hit, x, y, ev.modifiers),
             MouseEventKind::Down(MouseButton::Right) => self.open_context_menu_at(x, y, None),
             _ => {}
@@ -262,7 +293,8 @@ impl App {
             {
                 self.scroll_markdown_lines(max_scroll, delta)
             }
-            HitTarget::CodeFrame | HitTarget::CodeModeBadge if self.is_markdown_preview() => {
+            HitTarget::CodeFrame | HitTarget::CodeModeBadge | HitTarget::JumpBack | HitTarget::JumpForward
+                if self.is_markdown_preview() => {
                 if self.code.md_pending_line.is_some() {
                     return;
                 }
@@ -287,7 +319,7 @@ impl App {
                     self.scroll_code_lines(delta);
                 }
             }
-            HitTarget::CodeFrame | HitTarget::CodeModeBadge => {
+            HitTarget::CodeFrame | HitTarget::CodeModeBadge | HitTarget::JumpBack | HitTarget::JumpForward => {
                 if self.code.buf.as_ref().is_some_and(|b| !b.binary && !b.too_large) {
                     self.scroll_code_lines(delta);
                 }
@@ -410,9 +442,27 @@ impl App {
         if r.target != HitTarget::AiInput {
             self.ai.input_focused = false;
         }
-        self.cancel_cursor_lsp_requests();
+        if !matches!(r.target, HitTarget::MenuBar(_) | HitTarget::Divider(_) | HitTarget::StatusLsp) {
+            self.cancel_cursor_lsp_requests();
+        }
         match r.target {
+            HitTarget::MenuBar(which) => self.open_bar_menu(which, None),
             HitTarget::CodeFrame => self.focus = Focus::Code,
+            HitTarget::JumpBack => {
+                self.focus = Focus::Code;
+                self.do_action(Action::JumpBack, None);
+            }
+            HitTarget::JumpForward => {
+                self.focus = Focus::Code;
+                self.do_action(Action::JumpForward, None);
+            }
+            HitTarget::StatusLsp => self.open_lsp_badge_menu(r.rect.x, r.rect.y),
+            HitTarget::StatusHelp => self.do_action(Action::Help, None),
+            HitTarget::Divider(edge) => {
+                if !self.layout.zoom {
+                    self.drag = Some(DragState::Resize { edge });
+                }
+            }
             HitTarget::CodeModeBadge => {
                 self.focus = Focus::Code;
                 self.toggle_markdown_preview(None);
@@ -531,6 +581,8 @@ impl App {
             | HitTarget::Help { .. }
             | HitTarget::LspStatus { .. }
             | HitTarget::ConfirmExport
+            | HitTarget::ConfirmExportWrite
+            | HitTarget::ConfirmExportCancel
             | HitTarget::ModelPickerFrame
             | HitTarget::ModelPickerRefresh
             | HitTarget::ModelPickerList { .. }
@@ -626,6 +678,36 @@ impl App {
                 if dx != 0 || dy != 0 {
                     self.drawer.graph_mut(tab).pan_by(dx, dy);
                     self.dirty = true;
+                }
+            }
+            DragState::Resize { edge } => {
+                if self.overlay.is_some() || self.layout.zoom {
+                    self.drag = None;
+                    return;
+                }
+                match edge {
+                    Edge::Sidebar => {
+                        let next = x.clamp(16, 80);
+                        if self.layout.sidebar_width != next {
+                            self.layout.sidebar_width = next;
+                            self.dirty = true;
+                        }
+                    }
+                    Edge::Drawer => {
+                        let status_y = self.last_height.saturating_sub(1);
+                        let next = status_y.saturating_sub(y).clamp(5, 60);
+                        if self.layout.drawer_height != next {
+                            self.layout.drawer_height = next;
+                            self.dirty = true;
+                        }
+                    }
+                    Edge::Ai => {
+                        let next = self.last_width.saturating_sub(x).clamp(36, 100);
+                        if self.layout.ai_width != next {
+                            self.layout.ai_width = next;
+                            self.dirty = true;
+                        }
+                    }
                 }
             }
         }
@@ -733,13 +815,18 @@ impl App {
 
     pub(super) fn open_context_menu_at(&mut self, x: u16, y: u16, prior_canvas: Option<GraphCanvasState>) {
         self.drag = None;
-        // Skip any stale context-menu regions so right-clicking while open targets what is beneath.
+        // Skip stale context-menu regions and pane resize dividers so right-clicking always
+        // targets the pane beneath.
         let hit = self
             .hits
             .iter()
             .rev()
             .find(|r| {
-                r.contains(x, y) && !matches!(r.target, HitTarget::ContextMenuFrame | HitTarget::ContextMenuList { .. })
+                r.contains(x, y)
+                    && !matches!(
+                        r.target,
+                        HitTarget::ContextMenuFrame | HitTarget::ContextMenuList { .. } | HitTarget::Divider(_)
+                    )
             })
             .copied();
         let Some(r) = hit else {
@@ -767,6 +854,8 @@ impl App {
             }
             HitTarget::CodeFrame
             | HitTarget::CodeModeBadge
+            | HitTarget::JumpBack
+            | HitTarget::JumpForward
             | HitTarget::MarkdownBody { .. }
             | HitTarget::Sticky { .. } => self.focus = Focus::Code,
             HitTarget::SidebarFrame | HitTarget::SidebarTab(_) => self.focus = Focus::Sidebar,
@@ -819,7 +908,9 @@ impl App {
             _ => {}
         }
         let target_for_menu = match r.target {
-            HitTarget::DrawerList { .. } | HitTarget::DrawerFrame if prior_canvas.is_some() => {
+            HitTarget::DrawerList { .. } | HitTarget::DrawerFrame | HitTarget::GraphCanvasFrame
+                if prior_canvas.is_some() =>
+            {
                 let tab = prior_canvas.unwrap().tab;
                 HitTarget::GraphCanvas { tab, full_screen: true, pan_x: 0, pan_y: 0 }
             }
@@ -831,8 +922,7 @@ impl App {
             }
             return;
         };
-        let mut menu = ContextMenuState { title, anchor_x: x, anchor_y: y, entries, sel: 0, scroll: 0, prior_canvas };
-        menu.sel = menu.first_item();
+        let menu = ContextMenuState::new(title, None, x, y, entries, prior_canvas);
         self.overlay = Some(Overlay::ContextMenu(menu));
         self.dirty = true;
     }

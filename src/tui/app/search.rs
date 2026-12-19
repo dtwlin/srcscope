@@ -208,6 +208,43 @@ impl App {
         self.set_search(&word, forward, true);
     }
 
+    /// Searches literally for the active single-line visual selection (clearing visual mode),
+    /// falling back to the identifier under the cursor for multi-line or empty selections.
+    pub(super) fn search_selection(&mut self) {
+        let selected = match (self.code.buf.as_ref(), self.code.visual) {
+            (Some(buf), Some((anchor, linewise))) => {
+                let anchor = view::clamp(buf, anchor);
+                let cur = view::clamp(buf, self.code.cur);
+                let (a, b) = if anchor <= cur { (anchor, cur) } else { (cur, anchor) };
+                if a.line == b.line {
+                    let line = buf.line(a.line);
+                    let (start, slice) = if linewise {
+                        (Cursor::new(a.line, view::first_non_blank(buf, a.line)), line.trim())
+                    } else {
+                        let s = crate::text::clamp_to_boundary(line, a.col);
+                        let bc = crate::text::clamp_to_boundary(line, b.col);
+                        let e = (bc + line[bc..].chars().next().map(char::len_utf8).unwrap_or(0)).min(line.len());
+                        (a, if s < e { &line[s..e] } else { "" })
+                    };
+                    let trimmed = crate::util::truncate_on_char_boundary(slice, 256);
+                    (!trimmed.is_empty()).then(|| (start, trimmed.to_string()))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        self.code.visual = None;
+        self.drag = None;
+        if let Some((start, text)) = selected {
+            self.code.cur = start;
+            let escaped = regex::escape(&text);
+            self.set_search(&escaped, true, false);
+        } else {
+            self.search_word(true);
+        }
+    }
+
     /// 1-based index of the match under the cursor (or active preview match) and total, for the status bar.
     pub fn search_position(&self) -> Option<(usize, usize)> {
         let buf = self.code.buf.as_ref()?;
