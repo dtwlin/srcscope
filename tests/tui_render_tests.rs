@@ -339,3 +339,52 @@ fn layout_and_picker_survive_extreme_dimensions_without_overflow() {
     f.key(KeyCode::Esc);
     f.app.shutdown();
 }
+
+#[test]
+fn hit_preview_wide_cjk_right_edge_clip_narrow_status_and_binary_preview() {
+    let mut f = common::fixture("src/main.c");
+    f.wait_parsed();
+
+    // 1. `draw_hit_preview` renders selected grep/ref result preview when drawer + preview are open at width >= 100,
+    //    and clicking `HitPreview` jumps to the hit and focuses Code.
+    f.keys("5G");
+    f.app.code.cur.col = 14; // `helper`
+    f.keys("gr");
+    assert!(f.pump(|a| !a.drawer.refs.busy && !a.drawer.refs.view.is_empty(), 10));
+    f.app.layout.preview = true;
+    let screen = f.render(160, 40);
+    let (hp_r, _) = f.region(|t| *t == HitTarget::HitPreview);
+    assert!(hp_r.width > 10 && hp_r.height > 3);
+    assert!(screen.contains("helper"), "HitPreview must render preview context");
+    // Right-click on HitPreview opens Preview context menu.
+    f.right_click(hp_r.x + 2, hp_r.y + 1);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Preview"));
+    f.key(KeyCode::Esc);
+    // Left-click on HitPreview opens selected hit and focuses Code.
+    f.click(hp_r.x + 2, hp_r.y + 1);
+    assert_eq!(f.app.focus, Focus::Code);
+    f.app.layout.drawer = false;
+    f.app.layout.preview = false;
+
+    // 2. Right-edge wide CJK glyph clip in `styled_line` (`visible < w` branch at narrow widths)
+    //    and narrow status bar truncation at 20x12 and 40x12.
+    common::write(&f.root, "src/cjk_clip.c", "/* a日本語漢字テスト日本語漢字 */\nint x = 1;\n");
+    f.app.open_path(&f.root.join("src/cjk_clip.c"), None, false);
+    f.wait_parsed();
+    for w in [20u16, 21, 22, 23, 24, 40] {
+        let out = f.render(w, 12);
+        assert_eq!(out.lines().count(), 12, "render at width {w} must keep exact row count");
+    }
+
+    // 3. Binary file rendering in both Code pane and Picker preview.
+    std::fs::write(f.root.join("src/blob.bin"), b"\x00\x01\x02binary\x00data\xff").unwrap();
+    f.app.open_path(&f.root.join("src/blob.bin"), None, false);
+    let bin_screen = f.render(100, 24);
+    assert!(bin_screen.contains("binary") || bin_screen.contains("Binary"), "binary notice missing:\n{bin_screen}");
+    f.keys(" f");
+    f.keys("blob.bin");
+    assert!(f.pump(|a| matches!(&a.overlay, Some(Overlay::Picker(p)) if !p.busy), 10));
+    let _ = f.render(120, 24);
+    f.key(KeyCode::Esc);
+    f.app.shutdown();
+}

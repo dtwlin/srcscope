@@ -3042,6 +3042,20 @@ fn demo() -> usize { 42 }
             out.contains("columns hidden") && out.contains("rows capped at 512"),
             "table truncation notice missing"
         );
+
+        // Single huge cell (> MAX_TABLE_CELL_BYTES = 2 KiB) wrapping beyond MAX_CELL_LINES = 8.
+        let big_cell = format!("{}TAILMARKER", "word ".repeat(600));
+        let md_cell = format!("| Col |\n| --- |\n| {big_cell} |\n");
+        let buf_cell = buf_from(&md_cell);
+        cache.update(&buf_cell, 24, 1, &theme);
+        let out_cell = rendered_text(cache.lines());
+        assert!(!out_cell.contains("TAILMARKER"), "cell bytes past MAX_TABLE_CELL_BYTES must be dropped");
+        let body_word_rows = cache
+            .lines()
+            .iter()
+            .filter(|l| l.spans.iter().any(|s| s.content.contains("word")))
+            .count();
+        assert_eq!(body_word_rows, MAX_CELL_LINES, "wrapped cell must cap strictly at MAX_CELL_LINES");
     }
 
     #[test]
@@ -3579,5 +3593,103 @@ This link wraps [across multiple words in a narrow viewport](docs/wrapped.md) cl
         let mut ai = MarkdownCache::default();
         ai.update(&bomb, 80, 1, &theme, false);
         assert!(t0.elapsed() < Duration::from_secs(3), "bare-CR code fence bomb stalled: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn markdown_dos_caps_frontmatter_incremental_fences_cjk_and_blockquotes() {
+        let theme = test_theme();
+
+        // 1. Wide CJK glyph in a 1-cell table column emits ellipsis instead of overflowing or panicking.
+        let pieces = vec![("中".to_string(), Style::default(), None)];
+        let wrapped = wrap_cell_spans(&pieces, 1, MAX_CELL_LINES);
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0][0].0, "…");
+
+        // 2. Oversized paragraph triggers `cur_overflow` truncation cleanly.
+        let huge_para = format!("{}ENDMARK", "x".repeat(12_000));
+        let mut hl_budget = HighlightBudget::new();
+        let doc_out = render_markdown_core(
+            &huge_para,
+            None,
+            40,
+            &theme,
+            false,
+            &mut hl_budget,
+            RenderOptions { max_rows: 20, max_prose_width: Some(40), compact: false, show_link_urls: false },
+        );
+        let out = rendered_text(&doc_out.lines);
+        assert!(doc_out.truncated && !out.contains("ENDMARK"), "cur_overflow must truncate cleanly");
+
+        // 3. MAX_EXTRACTED_HEADINGS (4096) caps heading extraction.
+        let many_h: String = (0..4200).map(|i| format!("# H{i}\n")).collect();
+        let headings = extract_headings(&buf_from(&many_h));
+        assert_eq!(headings.len(), MAX_EXTRACTED_HEADINGS);
+
+        // 4. MAX_MD_LINK_SPANS (16,384) caps recorded link spans.
+        let mut cache = MarkdownDocCache::default();
+        let many_links: String = (0..17_000).map(|i| format!("[a{i}](f{i}.md) ")).collect();
+        cache.update(&buf_from(&many_links), 120, 1, &theme);
+        assert!(cache.links().len() <= MAX_MD_LINK_SPANS);
+
+        // 5. Frontmatter edge cases: BOM, CRLF, `...` terminator, and > MAX_FRONTMATTER_LINES (1024).
+        let fm_bom_crlf = "\u{feff}---\r\ntitle: Doc\r\n...\r\n# Heading\r\n";
+        cache.update(&buf_from(fm_bom_crlf), 80, 1, &theme);
+        let fm_out = rendered_text(cache.lines());
+        assert!(fm_out.contains("frontmatter (1 line)") && fm_out.contains("Heading"), "{fm_out}");
+
+        let huge_fm = format!("---\n{}---\n# After\n", "k: v\n".repeat(1030));
+        assert!(split_yaml_frontmatter(&huge_fm).is_none(), ">1024 frontmatter lines must not be parsed");
+
+        // 6. Incremental MarkdownCache: prefix divergence & chunked fence close.
+        let mut ai = MarkdownCache::default();
+        ai.update("Intro\n\n```rust\nfn a() {}\n", 60, 1, &theme, true);
+        let open_len = ai.total_lines();
+        assert!(open_len > 0);
+        ai.update("Intro\n\n```rust\nfn a() {}\n```\n\nDone.\n", 60, 1, &theme, false);
+        let mut lines = Vec::new();
+        ai.slice_into(0, ai.total_lines(), &mut lines);
+        let closed_out = rendered_text(&lines);
+        assert!(closed_out.contains("Done."), "{closed_out}");
+        // Prefix divergence forces clean rebuild.
+        ai.update("Replaced\n\nBody.\n", 60, 1, &theme, false);
+        lines.clear();
+        ai.slice_into(0, ai.total_lines(), &mut lines);
+        let div_out = rendered_text(&lines);
+        assert!(div_out.contains("Replaced") && !div_out.contains("Intro"), "{div_out}");
+
+        // 7. Tilde fences, 4-backtick fences, blockquote tables/code, and CJK `link_at`.
+        let rich = "\
+~~~bash
+echo hi
+~~~
+
+````markdown
+```rust
+fn nested() {}
+```
+````
+
+> | A | B |
+> | - | - |
+> | 1 | 2 |
+>
+> ```rust
+> fn q() {}
+> ```
+
+中文 [文档](doc.md) 结束
+";
+        cache.update(&buf_from(rich), 80, 1, &theme);
+        let rich_out = rendered_text(cache.lines());
+        assert!(rich_out.contains("echo hi") && rich_out.contains("fn nested()") && rich_out.contains("fn q()"));
+        assert!(rich_out.contains("│ 1"));
+        let link_row = cache
+            .lines()
+            .iter()
+            .position(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>().contains("文档"))
+            .expect("CJK link row");
+        // "中文 " takes 5 terminal cells (2+2+1), so "文档" spans cols 5..9.
+        assert!(cache.link_at(link_row, 6).is_some(), "CJK display column link hit failed");
+        assert!(cache.link_at(link_row, 0).is_none());
     }
 }

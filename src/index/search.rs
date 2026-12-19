@@ -685,4 +685,133 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn classifies_asm_and_extended_go_bash_ts_cpp_rust_constructs() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("boot.S"),
+            ".globl target\n// target in comment\n.asciz \"target\"\ncall target\nbl target\nmov target, %eax\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.go"),
+            "package p\nfunc f(val int) {\n\tval := 1\n\tval++\n\tmutate(&val)\n\t_ = val\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("run.sh"), "#!/bin/bash\nval=1\nval arg\necho $val\n").unwrap();
+        std::fs::write(
+            root.join("app.ts"),
+            "class val {}\nfunction f(arr: any, obj: any) {\n  arr[0] = 1;\n  obj.val = 2;\n  new val();\n  obj.val();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("ptr.rs"),
+            "fn f(p: *mut i32, arr: &mut [i32]) {\n    *p = 1;\n    arr[0] = 2;\n    val!(1);\n    m::val();\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("multi.py"), "def f():\n    val, other = 1, 2\n    return val\n").unwrap();
+
+        // Assembly classification: comments/strings marked in_comment_or_string, call/bl -> Call, mov -> Read.
+        let mut asm_res = search(&req(&root, SearchKind::Word("target".into())), &AtomicBool::new(false)).unwrap();
+        classify_hits(&root, &mut asm_res.hits, 10, 1 << 20, std::time::Duration::from_secs(5), &AtomicBool::new(false));
+        let asm_verdicts: Vec<(u32, Option<bool>, Option<RefKind>)> =
+            asm_res.hits.iter().map(|h| (h.line, h.in_comment_or_string, h.ref_kind)).collect();
+        assert_eq!(
+            asm_verdicts,
+            vec![
+                (0, Some(false), Some(RefKind::Read)),
+                (1, Some(true), None),
+                (2, Some(true), None),
+                (3, Some(false), Some(RefKind::Call)),
+                (4, Some(false), Some(RefKind::Call)),
+                (5, Some(false), Some(RefKind::Read)),
+            ]
+        );
+
+        let mut res = search(&req(&root, SearchKind::Word("val".into())), &AtomicBool::new(false)).unwrap();
+        classify_hits(&root, &mut res.hits, 20, 1 << 20, std::time::Duration::from_secs(5), &AtomicBool::new(false));
+        let by = |file: &str| -> Vec<(u32, Option<RefKind>)> {
+            res.hits.iter().filter(|h| h.rel_path.as_ref() == file).map(|h| (h.line, h.ref_kind)).collect()
+        };
+        assert_eq!(
+            by("main.go"),
+            vec![
+                (1, Some(RefKind::Read)),
+                (2, Some(RefKind::Write)),
+                (3, Some(RefKind::Write)),
+                (4, Some(RefKind::Write)),
+                (5, Some(RefKind::Read)),
+            ]
+        );
+        assert_eq!(by("run.sh"), vec![(1, Some(RefKind::Write)), (2, Some(RefKind::Call)), (3, Some(RefKind::Read))]);
+        assert_eq!(
+            by("app.ts"),
+            vec![
+                (0, Some(RefKind::Read)),
+                (3, Some(RefKind::Write)),
+                (4, Some(RefKind::Call)),
+                (5, Some(RefKind::Call)),
+            ]
+        );
+        assert_eq!(by("ptr.rs"), vec![(3, Some(RefKind::Call)), (4, Some(RefKind::Call))]);
+        assert_eq!(by("multi.py"), vec![(1, Some(RefKind::Write)), (2, Some(RefKind::Read))]);
+
+        // Dereference `*p = 1` and subscript `arr[0] = 2` climb to Write.
+        let mut p_res = search(&req(&root, SearchKind::Word("p".into())), &AtomicBool::new(false)).unwrap();
+        classify_hits(&root, &mut p_res.hits, 20, 1 << 20, std::time::Duration::from_secs(5), &AtomicBool::new(false));
+        assert!(p_res.hits.iter().any(|h| h.rel_path.as_ref() == "ptr.rs" && h.line == 1 && h.ref_kind == Some(RefKind::Write)));
+        let mut arr_res = search(&req(&root, SearchKind::Word("arr".into())), &AtomicBool::new(false)).unwrap();
+        classify_hits(&root, &mut arr_res.hits, 20, 1 << 20, std::time::Duration::from_secs(5), &AtomicBool::new(false));
+        assert!(
+            arr_res.hits.iter().any(|h| h.rel_path.as_ref() == "ptr.rs" && h.line == 2 && h.ref_kind == Some(RefKind::Write))
+        );
+        assert!(
+            arr_res.hits.iter().any(|h| h.rel_path.as_ref() == "app.ts" && h.line == 2 && h.ref_kind == Some(RefKind::Write))
+        );
+
+        // Search cancellation, max_per_file cap, and classify_hits max_files cap.
+        assert_eq!(search(&req(&root, SearchKind::Word("val".into())), &AtomicBool::new(true)).unwrap_err(), "cancelled");
+        let mut cap_req = req(&root, SearchKind::Word("val".into()));
+        cap_req.max_per_file = 1;
+        let capped = search(&cap_req, &AtomicBool::new(false)).unwrap();
+        assert!(capped.hits.iter().filter(|h| h.rel_path.as_ref() == "main.go").count() == 1);
+
+        let mut two_files = search(&req(&root, SearchKind::Word("val".into())), &AtomicBool::new(false)).unwrap();
+        classify_hits(&root, &mut two_files.hits, 1, 1 << 20, std::time::Duration::from_secs(5), &AtomicBool::new(false));
+        assert!(two_files.hits.iter().any(|h| h.in_comment_or_string.is_some()));
+        assert!(two_files.hits.iter().any(|h| h.in_comment_or_string.is_none()), "max_files=1 leaves remaining files None");
+    }
+
+    #[test]
+    fn hits_from_lsp_locations_hydrates_classifies_and_flags_truncation() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let f = root.join("src.rs");
+        std::fs::write(&f, "fn foo() {}\nfn bar() { foo(); }\n").unwrap();
+        let mut locs = Vec::new();
+        for _ in 0..2001 {
+            locs.push(crate::lsp::proto::LspLocation {
+                path: f.clone(),
+                line: 1,
+                lsp_col: 11,
+                end_line: 1,
+                end_lsp_col: 14,
+            });
+        }
+        let res = hits_from_lsp_locations(
+            &root,
+            &locs,
+            crate::lsp::proto::PositionEncoding::Utf16,
+            "rust-analyzer",
+            1 << 20,
+            &AtomicBool::new(false),
+        );
+        assert!(res.truncated);
+        assert_eq!(res.hits.len(), 2000);
+        assert_eq!(res.exact_server, Some("rust-analyzer"));
+        assert_eq!(res.hits[0].in_comment_or_string, Some(false));
+        assert_eq!(res.hits[0].ref_kind, Some(RefKind::Call));
+    }
 }

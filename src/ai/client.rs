@@ -451,3 +451,113 @@ fn clip_err(s: &str) -> String {
     let clean = text::sanitize_inline(s);
     if clean.len() > 200 { format!("{}…", crate::util::truncate_on_char_boundary(&clean, 200)) } else { clean }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn sanitize_transport_err_scrubs_query_key_and_clips_long_messages() {
+        let e = ureq::Error::Other(Box::new(std::io::Error::other(
+            "connect failed to https://generativelanguage.googleapis.com/v1beta/models?key=AIzaSuperSecret12345",
+        )));
+        let safe = sanitize_transport_err(&e);
+        assert!(!safe.contains("AIzaSuperSecret12345"), "{safe}");
+        assert!(safe.contains("?[redacted]"), "{safe}");
+
+        let long_msg = "x".repeat(400);
+        let e_long = ureq::Error::Other(Box::new(std::io::Error::other(long_msg)));
+        let clipped = sanitize_transport_err(&e_long);
+        assert!(clipped.ends_with('…') && clipped.len() <= 204, "{clipped}");
+
+        assert!(format_http_error(403, Some("m"), "").contains("HTTP 403"));
+        assert!(format_http_error(404, None, "").contains("/v1beta/models"));
+        assert!(format_http_error(404, Some("gemini-x"), "").contains("gemini-x"));
+        assert!(format_http_error(429, Some("m"), "").contains("HTTP 429"));
+        assert!(format_http_error(302, Some("m"), "").contains("redirects are disabled"));
+        assert!(format_http_error(500, Some("m"), r#"{"error":{"message":"boom"}}"#).contains("boom"));
+        assert!(format_http_error(503, Some("m"), "plain error").contains("HTTP 503"));
+    }
+
+    #[test]
+    fn sse_dos_caps_and_error_and_callback_stop_paths() {
+        let never = AtomicBool::new(false);
+
+        // 1. > 4 MiB newline-free SSE line fails cleanly.
+        let huge_line = vec![b'a'; MAX_SSE_LINE_BYTES + 16];
+        let err = read_sse_stream(Cursor::new(huge_line), &never, &mut |_| true).unwrap_err();
+        assert!(err.contains("4 MiB"), "{err}");
+
+        // 2. > MAX_SSE_TOTAL_EVENTS (100k) fails cleanly before exceeding wire cap.
+        let mut many = Vec::with_capacity((MAX_SSE_TOTAL_EVENTS + 2) * 11);
+        for _ in 0..=MAX_SSE_TOTAL_EVENTS {
+            many.extend_from_slice(b"data: {}\n\n");
+        }
+        let err = read_sse_stream(Cursor::new(many), &never, &mut |_| true).unwrap_err();
+        assert!(err.contains("maximum event count"), "{err}");
+
+        // 3. Partial UTF-8 clip at MAX_STREAM_REPLY_BYTES (512 KiB) stops cleanly with MaxTokens.
+        let near_cap = "a".repeat(MAX_STREAM_REPLY_BYTES - 2);
+        let ev1 = format!("data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"text\":\"{near_cap}\"}}]}}}}]}}\n\n");
+        let ev2 = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ééé\"}]}}]}\n\n";
+        let mut events = Vec::new();
+        read_sse_stream(Cursor::new(format!("{ev1}{ev2}")), &never, &mut |ev| {
+            events.push(ev);
+            true
+        })
+        .unwrap();
+        let total_text: usize = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Delta(s) => Some(s.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(total_text, MAX_STREAM_REPLY_BYTES);
+        assert!(matches!(events.last(), Some(StreamEvent::Done(FinishReason::MaxTokens))), "{events:?}");
+
+        // 4. Embedded JSON error and malformed JSON return Err.
+        let err = read_sse_stream(
+            Cursor::new("data: {\"error\":{\"message\":\"quota gone\"}}\n\n"),
+            &never,
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(err.contains("quota gone"), "{err}");
+        let err = read_sse_stream(Cursor::new("data: {not-json}\n\n"), &never, &mut |_| true).unwrap_err();
+        assert!(err.contains("invalid Gemini SSE JSON"), "{err}");
+
+        // 5. Mid-stream cancellation and StopCallback return Ok(()) immediately without Done.
+        let cancel = AtomicBool::new(false);
+        let two = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true},{\"text\":\"hi\"}]}}]}\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"second\"}]}}]}\n\n";
+        let mut seen = Vec::new();
+        read_sse_stream(Cursor::new(two), &cancel, &mut |ev| {
+            seen.push(ev);
+            cancel.store(true, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(seen[0], StreamEvent::Thinking));
+        assert!(matches!(&seen[1], StreamEvent::Delta(s) if s == "hi"));
+
+        let mut stop_seen = Vec::new();
+        read_sse_stream(Cursor::new(two), &never, &mut |ev| {
+            stop_seen.push(ev);
+            false
+        })
+        .unwrap();
+        assert_eq!(stop_seen.len(), 1);
+
+        // Trailing data at EOF without blank line also respects StopCallback.
+        let eof_data = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"tail\"}]}}]}";
+        let mut eof_seen = Vec::new();
+        read_sse_stream(Cursor::new(eof_data), &never, &mut |ev| {
+            eof_seen.push(ev);
+            false
+        })
+        .unwrap();
+        assert_eq!(eof_seen.len(), 1);
+    }
+}

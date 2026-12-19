@@ -374,3 +374,124 @@ fn pty_hangup_with_sighup_ignored_exits_cleanly() {
     };
     assert!(status.success(), "expected clean exit on PTY hangup with SIGHUP ignored, got {status:?}");
 }
+
+#[test]
+fn sigquit_restores_terminal_and_exits_with_128_plus_sigquit() {
+    let mut s = spawn(&[]);
+    assert!(s.wait_for(ALT_ON, 0, 20), "srcscope did not start");
+    assert!(s.wait_for(b"NORMAL", 0, 20), "no frame drawn");
+    let mark = s.len();
+    // SAFETY: plain kill(2).
+    unsafe { libc::kill(s.child.id() as i32, libc::SIGQUIT) };
+    let status = s.wait_exit(10).expect("srcscope did not exit on SIGQUIT");
+    std::thread::sleep(Duration::from_millis(100));
+    let t = s.termios();
+    let tail = s.since(mark);
+    assert_eq!(status.code(), Some(128 + libc::SIGQUIT), "unexpected exit status: {status:?}");
+    assert!(t.c_lflag & libc::ICANON != 0 && t.c_lflag & libc::ECHO != 0, "SIGQUIT left raw mode on");
+    assert!(find(&tail, ALT_OFF), "SIGQUIT left alt-screen active");
+    assert!(find(&tail, MOUSE_OFF), "SIGQUIT left mouse reporting on");
+}
+
+#[test]
+fn mouse_toggle_emits_ansi_without_1003_and_detached_editor_stays_in_tui() {
+    use std::os::unix::fs::PermissionsExt;
+    const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+
+    // A script named `code` triggers detached GUI editor mode in `editor::build`.
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_code = bin_dir.path().join("code");
+    std::fs::write(&fake_code, "#!/bin/sh\n: > \"$MARKERS/gui_opened\"\n").unwrap();
+    std::fs::set_permissions(&fake_code, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut s = spawn(&["--editor".into(), fake_code.to_str().unwrap().into()]);
+    assert!(s.wait_for(ALT_ON, 0, 20), "srcscope did not start");
+    assert!(s.wait_for(b"NORMAL", 0, 20), "no frame drawn");
+
+    // `:mouse off` emits DisableMouseCapture (`\x1b[?1000l`).
+    let m1 = s.len();
+    s.send(b":mouse off\r");
+    assert!(s.wait_for(MOUSE_OFF, m1, 10), "expected MOUSE_OFF on `:mouse off`");
+
+    // `:mouse on` emits EnableMouse (1000/1002/1006) and NEVER xterm mode 1003.
+    let m2 = s.len();
+    s.send(b":mouse on\r");
+    assert!(s.wait_for(MOUSE_ON, m2, 10), "expected MOUSE_ON on `:mouse on`");
+    assert!(!find(&s.since(m2), b"1003"), "all-motion mode 1003 must never be enabled");
+
+    // Detached GUI editor launches without leaving alt-screen or cooked-mode switching.
+    let m3 = s.len();
+    s.send(b":e\r");
+    assert!(s.wait_file(&s.data.join("gui_opened"), 10), "detached GUI editor did not run");
+    assert!(s.wait_for(b"opened in", m3, 10), "expected detached-editor toast");
+    assert!(!find(&s.since(m3), ALT_OFF), "detached editor must not leave alt-screen");
+    let raw = s.termios();
+    assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO), 0, "detached editor must keep raw mode");
+
+    s.send(b":q\r");
+    let status = s.wait_exit(10).expect("srcscope did not quit");
+    assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn osc52_yank_over_64kib_truncates_and_warns_over_ssh() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let big: String = (0..1500).map(|i| format!("int var_{i:04} = 0x12345678; /* padding_text_padding_text */\n")).collect();
+    assert!(big.len() > 70 * 1024);
+    std::fs::write(root.join("big.c"), &big).unwrap();
+
+    let home = data.path().canonicalize().unwrap();
+    let (master, slave) = openpty(140, 40);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_srcscope"));
+    cmd.arg(root.join("big.c"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("TERM", "xterm-256color")
+        // Remote SSH indicator forces OSC 52 instead of local xclip/wl-copy.
+        .env("SSH_TTY", "/dev/pts/0")
+        .envs(coverage_env())
+        .stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave.try_clone().unwrap()));
+    // SAFETY: async-signal-safe calls only between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().expect("spawn srcscope");
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let mut reader = master.try_clone().unwrap();
+    let o = out.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            o.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    let mut s = Session { master, slave, child, out, data: home, _dirs: (ws, data) };
+    assert!(s.wait_for(ALT_ON, 0, 20), "srcscope did not start");
+    assert!(s.wait_for(b"NORMAL", 0, 20), "no frame drawn");
+
+    let mark = s.len();
+    s.send(b"ggVGy");
+    assert!(s.wait_for(b"\x1b]52;c;", mark, 10), "expected OSC 52 escape sequence");
+    assert!(s.wait_for(b"64 KiB", mark, 10), "expected 64 KiB truncation warning toast");
+
+    s.send(b":q\r");
+    let status = s.wait_exit(10).expect("srcscope did not quit");
+    assert!(status.success(), "{status:?}");
+}

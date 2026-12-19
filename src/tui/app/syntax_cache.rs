@@ -198,3 +198,41 @@ fn import_reference(imp: &ExtractedImport, lang: LanguageId) -> Option<Reference
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn imp(raw: &str) -> ExtractedImport {
+        ExtractedImport { raw_path: raw.into(), imported_name: None, line: 0, system: false }
+    }
+
+    #[test]
+    fn import_reference_maps_every_language_correctly() {
+        for lang in [LanguageId::C, LanguageId::Cpp, LanguageId::Assembly] {
+            assert_eq!(import_reference(&imp("boot.h"), lang), Some(Reference::Include("boot.h".into())));
+        }
+        assert_eq!(import_reference(&imp("util"), LanguageId::Rust), Some(Reference::RustMod("util".into())));
+        assert_eq!(
+            import_reference(&imp("crate::nav::files"), LanguageId::Rust),
+            Some(Reference::RustUse(vec!["crate".into(), "nav".into(), "files".into()]))
+        );
+        assert_eq!(
+            import_reference(&imp("example.com/pkg"), LanguageId::Go),
+            Some(Reference::GoImport("example.com/pkg".into()))
+        );
+        assert_eq!(
+            import_reference(&imp("com.acme.Foo"), LanguageId::Java),
+            Some(Reference::JavaImport("com.acme.Foo".into()))
+        );
+        assert_eq!(
+            import_reference(&imp(".helpers"), LanguageId::Python),
+            Some(Reference::PythonModule(".helpers".into()))
+        );
+        for lang in [LanguageId::JavaScript, LanguageId::TypeScript, LanguageId::Tsx] {
+            assert_eq!(import_reference(&imp("./util"), lang), Some(Reference::JsModule("./util".into())));
+        }
+        assert_eq!(import_reference(&imp("./env.sh"), LanguageId::Bash), None);
+        assert_eq!(import_reference(&imp("foo"), LanguageId::PlainText), None);
+    }
+}

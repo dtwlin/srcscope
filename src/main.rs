@@ -289,5 +289,35 @@ mod tests {
             }
             _ => panic!("expected eval subcommand"),
         }
+
+        // `--no-lsp` and `--trust-lsp` conflict.
+        assert!(Cli::try_parse_from(["srcscope", "--no-lsp", "--trust-lsp"]).is_err());
+
+        // Top-level args conflict with the `eval` subcommand.
+        assert!(Cli::try_parse_from(["srcscope", "--no-lsp", "eval", "/tmp/repo"]).is_err());
+
+        // `eval` parses optional numeric/config flags.
+        let cli = Cli::try_parse_from([
+            "srcscope",
+            "eval",
+            "--refs-samples",
+            "5",
+            "--seed",
+            "42",
+            "--lsp-timeout",
+            "100",
+            "--config",
+            "/tmp/cfg.toml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Eval(e)) => {
+                assert_eq!(e.refs_samples, 5);
+                assert_eq!(e.seed, 42);
+                assert_eq!(e.lsp_timeout, 100);
+                assert_eq!(e.config.as_deref(), Some(std::path::Path::new("/tmp/cfg.toml")));
+            }
+            _ => panic!("expected eval subcommand"),
+        }
     }
 }

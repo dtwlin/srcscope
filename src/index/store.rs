@@ -1655,4 +1655,165 @@ mod tests {
         assert!(!store.ephemeral && !store.read_only);
         assert!(store.load_files().unwrap().is_empty());
     }
+
+    #[test]
+    fn m2_reader_queries_skip_bad_kinds_break_enclosing_ties_and_include_out_of_line_relations() {
+        use crate::model::{ExtractedTypeRelation, RelationKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        let mut w = store.writer().unwrap();
+
+        let mut outer = sym("Outer", 1, None);
+        outer.kind = SymbolKind::Struct;
+        outer.start_line = 1;
+        outer.end_line = 20;
+
+        let mut inner = sym("method", 5, Some(0));
+        inner.kind = SymbolKind::Method;
+        inner.owner_type = Some("Outer".into());
+        inner.start_line = 5;
+        inner.end_line = 10;
+
+        let mut decl = sym("helper", 12, None);
+        decl.is_declaration = true;
+        decl.start_line = 12;
+        decl.end_line = 12;
+
+        let mut def = sym("helper", 14, None);
+        def.is_declaration = false;
+        def.start_line = 14;
+        def.end_line = 18;
+
+        let mut f = file("a.rs", vec![outer, inner, decl, def]);
+        f.extract.calls = vec![
+            ExtractedCall {
+                callee: "helper".into(),
+                qualifier: Some("self".into()),
+                line: 7,
+                col: 4,
+                kind: EdgeKind::Call,
+                enclosing: Some(1),
+            },
+            ExtractedCall {
+                callee: "Outer".into(),
+                qualifier: None,
+                line: 8,
+                col: 4,
+                kind: EdgeKind::TypeRef,
+                enclosing: Some(1),
+            },
+        ];
+        f.extract.type_relations = vec![
+            ExtractedTypeRelation {
+                source_type: "Outer".into(),
+                source_qualifier: None,
+                target_type: "Inner".into(),
+                target_qualifier: None,
+                field_name: Some("item".into()),
+                kind: RelationKind::Composes,
+                source_sym: Some(0),
+                line: 2,
+            },
+            // Out-of-line impl (`source_sym = None`) must still be returned by `type_relations_from`.
+            ExtractedTypeRelation {
+                source_type: "Outer".into(),
+                source_qualifier: None,
+                target_type: "Display".into(),
+                target_qualifier: None,
+                field_name: None,
+                kind: RelationKind::Implements,
+                source_sym: None,
+                line: 22,
+            },
+        ];
+        let ids = w.write_batch(&[f]).unwrap();
+        // Inject unknown symbol/relation/edge kind codes directly into SQLite to verify filtering.
+        w.conn
+            .execute(
+                "INSERT INTO symbols(id, file_id, name, qualified_name, kind, visibility, is_declaration, line, col, start_line, end_line, signature) \
+                 VALUES (99999, ?1, 'helper', 'helper', 250, 1, 0, 30, 0, 30, 31, 'bad')",
+                params![ids[0]],
+            )
+            .unwrap();
+        w.conn
+            .execute(
+                "INSERT INTO type_relations(file_id, lang, source_type, target_type, relation_kind, line) \
+                 VALUES (?1, 1, 'Outer', 'Ghost', 250, 3)",
+                params![ids[0]],
+            )
+            .unwrap();
+        w.finish().unwrap();
+
+        let reader = store.reader();
+        assert!(reader.symbol_by_id(99999).unwrap().is_none(), "unknown SymbolKind must be skipped");
+
+        let helpers = reader.symbols_by_name("helper", Some(LanguageId::Rust), 10).unwrap();
+        assert_eq!(helpers.len(), 2, "unknown kind symbol filtered out");
+        assert!(!helpers[0].is_declaration && helpers[1].is_declaration, "definitions sort before declarations");
+        assert_eq!(reader.symbols_by_name("helper", None, 10).unwrap().len(), 2);
+
+        let in_file = reader.symbols_in_file("a.rs").unwrap();
+        assert_eq!(in_file.len(), 4);
+        let outer_id = in_file.iter().find(|s| s.name == "Outer").unwrap().id;
+        let method_id = in_file.iter().find(|s| s.name == "method").unwrap().id;
+        assert_eq!(reader.symbol_by_id(outer_id).unwrap().unwrap().name, "Outer");
+
+        // Line 7 is inside both Outer (1..=20) and method (5..=10); innermost wins.
+        assert_eq!(reader.enclosing_symbol("a.rs", 7).unwrap().unwrap().id, method_id);
+        assert_eq!(reader.enclosing_symbol("a.rs", 2).unwrap().unwrap().id, outer_id);
+
+        // Outgoing excludes TypeRef (only Call/Branch) and incoming matches caller symbol.
+        let out_calls = reader.outgoing_calls(method_id, 10).unwrap();
+        assert_eq!(out_calls.len(), 1);
+        assert_eq!(out_calls[0].callee, "helper");
+        let in_calls = reader.incoming_calls("helper", LanguageId::Rust, 10).unwrap();
+        assert_eq!(in_calls.len(), 1);
+        assert_eq!(in_calls[0].caller.as_ref().unwrap().id, method_id);
+
+        let members = reader.type_members("Outer", Some(outer_id), LanguageId::Rust, 10).unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].name, "method");
+
+        // `type_relations_from` returns both direct (source_sym_id = outer_id) and out-of-line (NULL) rows,
+        // and skips the unknown relation_kind=250 row.
+        let rels_from = reader.type_relations_from("Outer", Some(outer_id), LanguageId::Rust, 10).unwrap();
+        let targets: Vec<&str> = rels_from.iter().map(|r| r.target_type.as_str()).collect();
+        assert_eq!(targets, vec!["Display", "Inner"]);
+
+        let rels_to = reader.type_relations_to("Display", LanguageId::Rust, 10).unwrap();
+        assert_eq!(rels_to.len(), 1);
+        assert_eq!(rels_to[0].source_type, "Outer");
+    }
+
+    #[test]
+    fn reader_pool_blocks_when_saturated_and_read_only_refuses_reset_and_writer_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 1).unwrap();
+        let ro = Store::open_in(dir.path(), 1).unwrap();
+        assert!(ro.read_only);
+        assert!(ro.reset_corrupt().is_err(), "read-only store must refuse reset_corrupt");
+
+        // Pre-cancelled writer aborts cleanly.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut w = store.writer_cancellable(cancel).unwrap();
+        assert!(w.write_batch(&[file("a.rs", vec![sym("f", 0, None)])]).is_err());
+        drop(w);
+
+        // Pool saturation: max=1 blocks second borrower until first drops.
+        let pool = store.readers();
+        let first = pool.get().unwrap().unwrap();
+        let pool2 = pool.clone();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired2 = acquired.clone();
+        let t = std::thread::spawn(move || {
+            let _conn = pool2.get().unwrap().unwrap();
+            acquired2.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!acquired.load(Ordering::SeqCst), "second reader must wait while max=1 pool is saturated");
+        drop(first);
+        t.join().unwrap();
+        assert!(acquired.load(Ordering::SeqCst));
+    }
 }

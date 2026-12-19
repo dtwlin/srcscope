@@ -354,4 +354,66 @@ mod tests {
         assert_eq!(opts["cargo"]["buildScripts"]["enable"], json!(false));
         assert_eq!(opts["procMacro"]["enable"], json!(true));
     }
+
+    #[test]
+    fn registry_guards_relative_override_disabled_path_shadowing_default_ra_jdtls_and_pyright() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("repo-a");
+        let root_b = dir.path().join("repo-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        // 1. Relative override, empty command, unclosed quote, and disabled=true.
+        let mut cfg = LspConfig::default();
+        cfg.servers.insert(
+            "clangd".into(),
+            LspServerOverride { command: Some("./evil-lsp".into()), disabled: false, initialization_options: None },
+        );
+        assert!(matches!(resolve_server(LspServerId::Clangd, &cfg, &root_a, None), ServerResolution::InvalidConfig(_)));
+
+        cfg.servers.get_mut("clangd").unwrap().command = Some("   ".into());
+        assert!(matches!(resolve_server(LspServerId::Clangd, &cfg, &root_a, None), ServerResolution::InvalidConfig(_)));
+
+        cfg.servers.get_mut("clangd").unwrap().command = Some("/usr/bin/clangd 'unclosed".into());
+        assert!(matches!(resolve_server(LspServerId::Clangd, &cfg, &root_a, None), ServerResolution::InvalidConfig(_)));
+
+        cfg.servers.get_mut("clangd").unwrap().disabled = true;
+        assert!(matches!(resolve_server(LspServerId::Clangd, &cfg, &root_a, None), ServerResolution::Disabled));
+
+        // 2. Non-executable file and directory in earlier PATH entry must be skipped for real executable later in PATH.
+        let d_bad = dir.path().join("p_bad");
+        let d_good = dir.path().join("p_good");
+        std::fs::create_dir_all(d_bad.join("tool_dir")).unwrap();
+        std::fs::write(d_bad.join("tool_noexec"), "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(&d_good).unwrap();
+        let good_bin = d_good.join("tool_noexec");
+        let good_dir_bin = d_good.join("tool_dir");
+        std::fs::write(&good_bin, "#!/bin/sh\n").unwrap();
+        std::fs::write(&good_dir_bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(d_bad.join("tool_noexec"), std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(&good_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&good_dir_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let joined = std::env::join_paths([&d_bad, &d_good]).unwrap();
+        assert_eq!(find_executable_in("tool_noexec", Some(&joined)).unwrap().as_deref(), Some(good_bin.as_path()));
+        assert_eq!(find_executable_in("tool_dir", Some(&joined)).unwrap().as_deref(), Some(good_dir_bin.as_path()));
+
+        // 3. Default rust-analyzer keeps both buildScripts and procMacro disabled.
+        let ra_opts = default_init_options(LspServerId::RustAnalyzer).unwrap();
+        assert_eq!(ra_opts["cargo"]["buildScripts"]["enable"], json!(false));
+        assert_eq!(ra_opts["procMacro"]["enable"], json!(false));
+
+        // 4. `jdtls` isolates `-data` per workspace root hash; `Pyright` prefers `basedpyright-langserver` first.
+        let jdt_a = default_candidates(LspServerId::Jdtls, &root_a, Some(dir.path()));
+        let jdt_b = default_candidates(LspServerId::Jdtls, &root_b, Some(dir.path()));
+        assert_eq!(jdt_a[0].1[0], "-data");
+        assert_ne!(jdt_a[0].1[1], jdt_b[0].1[1], "distinct workspaces must get isolated jdtls -data dirs");
+
+        let py_cands = default_candidates(LspServerId::Pyright, &root_a, None);
+        assert_eq!(py_cands[0].0, "basedpyright-langserver");
+        assert_eq!(py_cands[1].0, "pyright-langserver");
+    }
 }

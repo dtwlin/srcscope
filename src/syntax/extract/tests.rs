@@ -8,7 +8,18 @@ use std::time::{Duration, Instant};
 use SymbolKind::*;
 use Visibility::{Internal, Private, Protected, Public, Unknown};
 
-const INDEXED: [LanguageId; 5] = [LanguageId::Rust, LanguageId::C, LanguageId::Cpp, LanguageId::Java, LanguageId::Go];
+const INDEXED: [LanguageId; 10] = [
+    LanguageId::Rust,
+    LanguageId::C,
+    LanguageId::Cpp,
+    LanguageId::Java,
+    LanguageId::Go,
+    LanguageId::Python,
+    LanguageId::TypeScript,
+    LanguageId::Tsx,
+    LanguageId::JavaScript,
+    LanguageId::Bash,
+];
 
 /// (qualified name, kind, visibility, is_declaration, owner type).
 type Expect<'a> = (&'a str, SymbolKind, Visibility, bool, Option<&'a str>);
@@ -1138,6 +1149,11 @@ fn syntax_errors_do_not_panic() {
         (LanguageId::Cpp, "namespace { class A : public { void f() const = ; };\ntemplate <typename> struct ;\n"),
         (LanguageId::Java, "class A { void f( { int x = ; } interface { enum E { A, B( } record R( }\n"),
         (LanguageId::Go, "package p\nfunc (s *) M( {\n}\ntype T struct { a, b }\nimport ( \"x\" y )\nvar = 1\n"),
+        (LanguageId::Python, "def broken(:\n    class Bad(:\n        x = [1,\nfrom import\n"),
+        (LanguageId::TypeScript, "interface Bad { x: ; }\nclass Bad2 extends { m(a: ) {} }\nimport { from ;\n"),
+        (LanguageId::Tsx, "export interface Bad { x: ; }\nclass Bad2 extends { render() { return <div a= />; } }\n"),
+        (LanguageId::JavaScript, "function broken(a, ) { const x = ; }\nclass Bad extends { m( ) {} }\nimport { from ;\n"),
+        (LanguageId::Bash, "broken() { if then fi; }\nfor in ; do done\n"),
     ];
     let tails = [
         "fn ok() {}\n",
@@ -1145,6 +1161,11 @@ fn syntax_errors_do_not_panic() {
         "Foo::~ () {}\n}\nint ok() { return 0; }\n",
         "class Ok { void ok() {} }\n",
         "func ok() {}\n",
+        "\ndef ok():\n    return 1\n",
+        "\nfunction ok(): number { return 1; }\n",
+        "\nexport function ok() { return <div />; }\n",
+        "\nfunction ok() { return 1; }\n",
+        "\nok() { echo hi; }\n",
     ];
     for ((lang, head), tail) in broken.into_iter().zip(tails) {
         let fx = run(lang, &format!("{head}{tail}"));
@@ -1156,15 +1177,41 @@ fn syntax_errors_do_not_panic() {
 fn deep_nesting_does_not_overflow() {
     const DEPTH: usize = 2000;
     for lang in INDEXED {
-        let (head, tail) = match lang {
-            LanguageId::Rust => ("fn f() {", "}\nfn after() {}\n"),
-            LanguageId::Java => ("class A { void f() {", "} void after() {} }\n"),
-            LanguageId::Go => ("package p\nfunc f() {", "}\nfunc after() {}\n"),
-            _ => ("void f(void) {", "}\nvoid after(void) {}\n"),
+        let (src, expect_calls) = match lang {
+            LanguageId::Rust => (
+                format!("fn f() {{{}{}}}\nfn after() {{}}\n", "{ g(); ".repeat(DEPTH), "}".repeat(DEPTH)),
+                Some(DEPTH),
+            ),
+            LanguageId::Java => (
+                format!("class A {{ void f() {{{}{}}} void after() {{}} }}\n", "{ g(); ".repeat(DEPTH), "}".repeat(DEPTH)),
+                Some(DEPTH),
+            ),
+            LanguageId::Go => (
+                format!("package p\nfunc f() {{{}{}}}\nfunc after() {{}}\n", "{ g(); ".repeat(DEPTH), "}".repeat(DEPTH)),
+                Some(DEPTH),
+            ),
+            LanguageId::Python => (
+                format!("def f():\n    x = {}g(){}\ndef after():\n    pass\n", "(".repeat(DEPTH), ")".repeat(DEPTH)),
+                Some(1),
+            ),
+            LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript => (
+                format!("function f() {{{}{}}}\nfunction after() {{}}\n", "{ g(); ".repeat(DEPTH), "}".repeat(DEPTH)),
+                Some(DEPTH),
+            ),
+            LanguageId::Bash => (
+                format!("f() {{{}{}}}\nafter() {{ echo ok; }}\n", "{ g; ".repeat(DEPTH), "} ".repeat(DEPTH)),
+                None,
+            ),
+            _ => (
+                format!("void f(void) {{{}{}}}\nvoid after(void) {{}}\n", "{ g(); ".repeat(DEPTH), "}".repeat(DEPTH)),
+                Some(DEPTH),
+            ),
         };
-        let fx = run(lang, &format!("{head}{}{}{tail}", "{ g(); ".repeat(DEPTH), "}".repeat(DEPTH)));
+        let fx = run(lang, &src);
         assert!(fx.symbols.iter().any(|s| s.name == "after"), "{}", lang.name());
-        assert_eq!(fx.calls.len(), DEPTH, "{}", lang.name());
+        if let Some(n) = expect_calls {
+            assert_eq!(fx.calls.len(), n, "{}", lang.name());
+        }
     }
     for (lang, open) in
         [(LanguageId::Rust, "mod m { "), (LanguageId::Cpp, "namespace n { "), (LanguageId::Java, "class C { ")]
@@ -1243,6 +1290,16 @@ fn random_input_does_not_panic() {
         "@Ann",
         "macro_rules!",
         "where",
+        "def",
+        "function",
+        "export",
+        "extends",
+        "implements",
+        "source",
+        "<div>",
+        "</div>",
+        "=>",
+        "pass",
     ];
     // xorshift64: deterministic and dependency-free.
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -1541,4 +1598,93 @@ fn bash_nested_command_substitution_and_source_stay_linear_and_bounded() {
         let dt = t0.elapsed();
         assert!(dt < limit, "Bash nested command substitution took {dt:?}");
     }
+}
+
+#[test]
+fn tsx_extracts_components_classes_interfaces_relations_calls_and_imports() {
+    let src = r#"
+import React, { useState } from 'react';
+import { ApiClient } from './api';
+
+export interface PanelProps {
+    client: ApiClient;
+    title: string;
+}
+
+export class BasePanel {}
+
+export class CodePanel extends BasePanel {
+    client: ApiClient | null = null;
+    renderHeader(): void {
+        formatTitle(this.client);
+    }
+}
+
+export function AppView(props: PanelProps) {
+    const [open, setOpen] = useState(false);
+    return <CodePanel title={props.title} />;
+}
+"#;
+    let fx = run(LanguageId::Tsx, src);
+    expect_symbols(
+        &fx,
+        &[
+            ("PanelProps", Interface, Public, false, None),
+            ("BasePanel", Class, Public, false, None),
+            ("CodePanel", Class, Public, false, None),
+            ("CodePanel.renderHeader", Method, Public, false, Some("CodePanel")),
+            ("AppView", Function, Public, false, None),
+        ],
+    );
+    expect_calls(
+        &fx,
+        &[
+            ("formatTitle", None, CALL, Some("CodePanel.renderHeader")),
+            ("useState", None, CALL, Some("AppView")),
+        ],
+    );
+    assert!(fx.imports.iter().any(|i| i.raw_path == "./api"));
+    let rels: Vec<(&str, &str, RelationKind)> =
+        fx.type_relations.iter().map(|r| (r.source_type.as_str(), r.target_type.as_str(), r.kind)).collect();
+    assert!(rels.contains(&("CodePanel", "BasePanel", RelationKind::Extends)), "{rels:?}");
+    assert!(rels.contains(&("CodePanel", "ApiClient", RelationKind::Aggregates)), "{rels:?}");
+}
+
+#[test]
+fn unwrap_type_targets_covers_wrappers_pointers_unions_maps_slices_and_caps() {
+    use RelationKind::{Aggregates, Composes};
+
+    // Owning wrappers stay Composes; aggregating wrappers/pointers/unions/channels become Aggregates.
+    assert_eq!(unwrap_type_targets("Box<Engine>", false), vec![("Engine".into(), None, Composes)]);
+    assert_eq!(unwrap_type_targets("std::sync::Arc<pkg::Worker>", false), vec![("Worker".into(), Some("pkg".into()), Aggregates)]);
+    assert_eq!(unwrap_type_targets("&'static mut Engine", false), vec![("Engine".into(), None, Aggregates)]);
+    assert_eq!(unwrap_type_targets("const struct Node *", false), vec![("Node".into(), None, Aggregates)]);
+    assert_eq!(unwrap_type_targets("Node const*", false), vec![("Node".into(), None, Aggregates)]);
+    assert_eq!(unwrap_type_targets("readonly Item[]", false), vec![("Item".into(), None, Aggregates)]);
+    assert_eq!(unwrap_type_targets("Item?", false), vec![("Item".into(), None, Aggregates)]);
+    assert_eq!(unwrap_type_targets("<-chan Event", false), vec![("Event".into(), None, Aggregates)]);
+    assert_eq!(unwrap_type_targets("[4]Slot", false), vec![("Slot".into(), None, Composes)]);
+    assert_eq!(unwrap_type_targets("[Slot; 4]", false), vec![("Slot".into(), None, Aggregates)]);
+    assert_eq!(unwrap_type_targets("MyContainer<Item>", false), vec![("MyContainer".into(), None, Composes)]);
+
+    let map = unwrap_type_targets("map[KeyType]*ValType", false);
+    assert!(map.contains(&("KeyType".into(), None, Aggregates)), "{map:?}");
+    assert!(map.contains(&("ValType".into(), None, Aggregates)), "{map:?}");
+
+    let union = unwrap_type_targets("(Alpha | Beta, Gamma)", false);
+    for name in ["Alpha", "Beta", "Gamma"] {
+        assert!(union.iter().any(|(t, _, _)| t == name), "missing {name} in {union:?}");
+    }
+
+    // Noise types and single-letter generic parameters are filtered out.
+    assert!(unwrap_type_targets("Option<T>", false).is_empty());
+    assert!(unwrap_type_targets("Vec<u32>", false).is_empty());
+
+    // Bounded at 8 targets and depth 12, and oversized multi-byte input does not panic.
+    let many = (0..20).map(|i| format!("Type{i}")).collect::<Vec<_>>().join(" | ");
+    assert_eq!(unwrap_type_targets(&many, false).len(), 8);
+    let deep = format!("{}Leaf{}", "Box<".repeat(15), ">".repeat(15));
+    assert!(unwrap_type_targets(&deep, false).is_empty());
+    let huge = format!("{}é", " ".repeat(MAX_SCAN - 1));
+    assert!(unwrap_type_targets(&huge, false).is_empty());
 }

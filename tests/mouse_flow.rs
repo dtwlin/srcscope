@@ -302,3 +302,85 @@ fn stale_drag_across_file_switch_does_not_panic_on_yank() {
     f.keys("y");
     f.render(W, H);
 }
+
+#[test]
+fn horizontal_wheel_shift_wheel_top_edge_drag_and_divider_clamps_and_abort() {
+    use srcscope::tui::app::Edge;
+
+    let mut f = fixture("lib/long.rs");
+    common::write(&f.root, "src/wide.c", &format!("const char *s = \"{}\";\n", "x".repeat(140)));
+    f.app.open_path(&f.root.join("src/wide.c"), None, false);
+    f.wait_parsed();
+    f.render(80, 24);
+    let (r, _) = f.region(|t| matches!(t, HitTarget::CodeText { .. }));
+    let (x, y) = (r.x + 10, r.y);
+
+    // 1. Horizontal wheel (`ScrollRight`/`ScrollLeft`) & `Shift+ScrollDown/Up` pan `code.left`.
+    assert_eq!(f.app.code.left, 0);
+    f.mouse(MouseEventKind::ScrollRight, x, y, KeyModifiers::NONE);
+    assert_eq!(f.app.code.left, 6);
+    f.mouse(MouseEventKind::ScrollLeft, x, y, KeyModifiers::NONE);
+    assert_eq!(f.app.code.left, 0);
+    f.mouse(MouseEventKind::ScrollDown, x, y, KeyModifiers::SHIFT);
+    assert_eq!(f.app.code.left, 6);
+    f.mouse(MouseEventKind::ScrollUp, x, y, KeyModifiers::SHIFT);
+    assert_eq!(f.app.code.left, 0);
+
+    // 2. Top-edge drag auto-scrolls upward one line per move while extending visual selection.
+    f.app.open_path(&f.root.join("lib/long.rs"), None, false);
+    f.wait_parsed();
+    f.app.code.top = 10;
+    f.app.code.cur.line = 12;
+    f.render(W, H);
+    let (r, _) = f.region(|t| matches!(t, HitTarget::CodeText { .. }));
+    let (ax, ay) = f.code_cell(12, 4);
+    f.mouse(MouseEventKind::Down(MouseButton::Left), ax, ay, KeyModifiers::NONE);
+    for _ in 0..3 {
+        f.mouse(MouseEventKind::Drag(MouseButton::Left), ax, r.y.saturating_sub(1), KeyModifiers::NONE);
+    }
+    f.mouse(MouseEventKind::Up(MouseButton::Left), ax, r.y.saturating_sub(1), KeyModifiers::NONE);
+    assert_eq!(f.app.code.top, 7, "dragging above top edge must scroll up 1 line per move");
+    assert!(f.app.code.visual.is_some());
+    f.key(KeyCode::Esc);
+
+    // 3. Divider drag clamps for Sidebar (16..=80), Drawer (5..=60), and AI (36..=100), plus overlay abort.
+    f.app.layout.sidebar = true;
+    f.app.layout.drawer = true;
+    f.app.layout.ai = true;
+    f.render(W, H);
+
+    let (s_div, _) = f.region(|t| *t == HitTarget::Divider(Edge::Sidebar));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), s_div.x, s_div.y + 1, KeyModifiers::NONE);
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 2, s_div.y + 1, KeyModifiers::NONE);
+    assert_eq!(f.app.layout.sidebar_width, 16);
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 150, s_div.y + 1, KeyModifiers::NONE);
+    assert_eq!(f.app.layout.sidebar_width, 80);
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 150, s_div.y + 1, KeyModifiers::NONE);
+
+    f.render(W, H);
+    let (d_div, _) = f.region(|t| *t == HitTarget::Divider(Edge::Drawer));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), d_div.x + d_div.width - 2, d_div.y, KeyModifiers::NONE);
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), d_div.x + d_div.width - 2, H - 1, KeyModifiers::NONE);
+    assert_eq!(f.app.layout.drawer_height, 5);
+    f.mouse(MouseEventKind::Up(MouseButton::Left), d_div.x + d_div.width - 2, H - 1, KeyModifiers::NONE);
+
+    f.render(W, H);
+    let (a_div, _) = f.region(|t| *t == HitTarget::Divider(Edge::Ai));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), a_div.x, a_div.y + 1, KeyModifiers::NONE);
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), W - 5, a_div.y + 1, KeyModifiers::NONE);
+    assert_eq!(f.app.layout.ai_width, 36);
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 5, a_div.y + 1, KeyModifiers::NONE);
+    assert_eq!(f.app.layout.ai_width, 100);
+    f.mouse(MouseEventKind::Up(MouseButton::Left), 5, a_div.y + 1, KeyModifiers::NONE);
+
+    // Opening an overlay mid-resize aborts the active divider drag cleanly.
+    f.app.layout.sidebar_width = 30;
+    f.render(W, H);
+    let (s_div, _) = f.region(|t| *t == HitTarget::Divider(Edge::Sidebar));
+    f.mouse(MouseEventKind::Down(MouseButton::Left), s_div.x, s_div.y + 1, KeyModifiers::NONE);
+    f.key(KeyCode::F(1)); // Help overlay opens mid-drag
+    assert!(matches!(f.app.overlay, Some(Overlay::Help { .. })));
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), 50, s_div.y + 1, KeyModifiers::NONE);
+    assert_eq!(f.app.layout.sidebar_width, 30, "overlay mid-drag must abort divider resize");
+    f.key(KeyCode::Esc);
+}

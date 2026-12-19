@@ -802,4 +802,193 @@ mod tests {
             "no unnormalized or escaped paths allowed: {got:?}"
         );
     }
+
+    #[test]
+    fn parses_polyglot_references_for_bash_js_python_java_rust_and_go() {
+        assert_eq!(
+            parse_reference("source ./scripts/lib.sh", LanguageId::Bash, None),
+            Some(Reference::Include("./scripts/lib.sh".into()))
+        );
+        assert_eq!(
+            parse_reference(". -f \"helper/util.sh\";", LanguageId::Bash, None),
+            Some(Reference::Include("helper/util.sh".into()))
+        );
+        assert_eq!(parse_reference("source \"$HOME/env.sh\"", LanguageId::Bash, None), None);
+        assert_eq!(
+            parse_reference("const m = require('./mod/a');", LanguageId::JavaScript, None),
+            Some(Reference::JsModule("./mod/a".into()))
+        );
+        assert_eq!(
+            parse_reference("const lazy = import(\"./views/Home\");", LanguageId::Tsx, None),
+            Some(Reference::JsModule("./views/Home".into()))
+        );
+        assert_eq!(
+            parse_reference("import './polyfill';", LanguageId::TypeScript, None),
+            Some(Reference::JsModule("./polyfill".into()))
+        );
+        assert_eq!(
+            parse_reference("import pkg.sub, other", LanguageId::Python, None),
+            Some(Reference::PythonModule("pkg.sub".into()))
+        );
+        assert_eq!(
+            parse_reference("import static com.example.Util.*;", LanguageId::Java, None),
+            Some(Reference::JavaImport("com.example.Util.*".into()))
+        );
+        assert_eq!(
+            parse_reference("pub use super::super::core as c;", LanguageId::Rust, None),
+            Some(Reference::RustUse(vec!["super".into(), "super".into(), "core".into()]))
+        );
+        assert_eq!(parse_reference("plain_ident", LanguageId::C, Some("ident")), None);
+    }
+
+    #[test]
+    fn resolves_polyglot_imports_in_single_and_batch_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let all = [
+            "Cargo.toml",
+            "src/lib.rs",
+            "src/a/mod.rs",
+            "src/a/b/c.rs",
+            "src/a/sibling.rs",
+            "src/a/b/sub.rs",
+            "pkg/srv/main.go",
+            "pkg/srv/main_test.go",
+            "java/com/ex/App.java",
+            "java/com/ex/util/Helper.java",
+            "java/com/ex/util/Extra.java",
+            "py/pkg/__init__.py",
+            "py/pkg/sub/mod.py",
+            "py/pkg/sub/peer.py",
+            "py/pkg/top.py",
+            "web/src/index.ts",
+            "web/src/comp/index.tsx",
+            "web/src/util.d.ts",
+            "inc/foo.h",
+            "src/foo.c",
+        ];
+        for f in all {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "").unwrap();
+        }
+        let list = files(&all);
+
+        // Rust `self::`, `super::`, `super::super::`, and non-keyword crate-relative use.
+        let c_rs = root.join("src/a/b/c.rs");
+        assert_eq!(
+            resolve(&Reference::RustUse(vec!["super".into(), "sub".into()]), &c_rs, &root, &list),
+            vec![root.join("src/a/b/sub.rs")]
+        );
+        assert_eq!(
+            resolve(&Reference::RustUse(vec!["super".into(), "super".into(), "sibling".into()]), &c_rs, &root, &list),
+            vec![root.join("src/a/sibling.rs")]
+        );
+        let a_mod = root.join("src/a/mod.rs");
+        assert_eq!(
+            resolve(&Reference::RustUse(vec!["self".into(), "sibling".into(), "Item".into()]), &a_mod, &root, &list),
+            vec![root.join("src/a/sibling.rs")]
+        );
+        assert_eq!(
+            resolve(&Reference::RustUse(vec!["a".into(), "sibling".into()]), &c_rs, &root, &list).first(),
+            Some(&root.join("src/a/sibling.rs"))
+        );
+
+        // Go prefers non-test file over `_test.go`.
+        let go_got = resolve(&Reference::GoImport("example.com/x/pkg/srv".into()), &c_rs, &root, &list);
+        assert_eq!(go_got, vec![root.join("pkg/srv/main.go"), root.join("pkg/srv/main_test.go")]);
+
+        // Java single class and wildcard directory import.
+        let java_app = root.join("java/com/ex/App.java");
+        assert_eq!(
+            resolve(&Reference::JavaImport("com.ex.util.Helper".into()), &java_app, &root, &list),
+            vec![root.join("java/com/ex/util/Helper.java")]
+        );
+        let wildcard = resolve(&Reference::JavaImport("com.ex.util.*".into()), &java_app, &root, &list);
+        assert_eq!(wildcard.len(), 2);
+        assert!(wildcard.contains(&root.join("java/com/ex/util/Helper.java")));
+        assert!(wildcard.contains(&root.join("java/com/ex/util/Extra.java")));
+
+        // Python relative (`.peer`, `..top`) and absolute (`pkg` -> `__init__.py`).
+        let py_mod = root.join("py/pkg/sub/mod.py");
+        assert_eq!(
+            resolve(&Reference::PythonModule(".peer".into()), &py_mod, &root, &list),
+            vec![root.join("py/pkg/sub/peer.py")]
+        );
+        assert_eq!(
+            resolve(&Reference::PythonModule("..top".into()), &py_mod, &root, &list),
+            vec![root.join("py/pkg/top.py")]
+        );
+        assert_eq!(
+            resolve(&Reference::PythonModule("pkg".into()), &py_mod, &root, &list),
+            vec![root.join("py/pkg/__init__.py")]
+        );
+
+        // JS/TS relative extension and directory index resolution; bare specifier ignored.
+        let web_idx = root.join("web/src/index.ts");
+        assert_eq!(
+            resolve(&Reference::JsModule("./comp".into()), &web_idx, &root, &list),
+            vec![root.join("web/src/comp/index.tsx")]
+        );
+        assert_eq!(
+            resolve(&Reference::JsModule("./util".into()), &web_idx, &root, &list),
+            vec![root.join("web/src/util.d.ts")]
+        );
+        assert!(resolve(&Reference::JsModule("react".into()), &web_idx, &root, &list).is_empty());
+
+        // Batch resolution covers Rust self/super, Java wildcard + class, Python relative, and MAX_BATCH_IMPORTS cap.
+        let batch_rust = resolve_imports_batch(
+            &[
+                Reference::RustMod("sibling".into()),
+                Reference::RustUse(vec!["self".into(), "sibling".into()]),
+                Reference::RustUse(vec!["crate".into(), "a".into(), "b".into(), "sub".into()]),
+                Reference::RustUse(vec!["a".into(), "sibling".into()]),
+            ],
+            &a_mod,
+            &root,
+            &list,
+        );
+        assert!(batch_rust.contains("src/a/sibling.rs"));
+        assert!(batch_rust.contains("src/a/b/sub.rs"));
+
+        let batch_super = resolve_imports_batch(
+            &[Reference::RustUse(vec!["super".into(), "super".into(), "sibling".into()])],
+            &c_rs,
+            &root,
+            &list,
+        );
+        assert!(batch_super.contains("src/a/sibling.rs"));
+
+        let batch_java = resolve_imports_batch(
+            &[
+                Reference::JavaImport("com.ex.util.*".into()),
+                Reference::JavaImport("com.ex.util.Helper".into()),
+            ],
+            &java_app,
+            &root,
+            &list,
+        );
+        assert!(batch_java.contains("java/com/ex/util/Helper.java") || batch_java.contains("java/com/ex/util/Extra.java"));
+
+        let batch_py = resolve_imports_batch(
+            &[Reference::PythonModule(".peer".into()), Reference::PythonModule("..top".into())],
+            &py_mod,
+            &root,
+            &list,
+        );
+        assert!(batch_py.contains("py/pkg/sub/peer.py"));
+        assert!(batch_py.contains("py/pkg/top.py"));
+
+        // Over MAX_BATCH_IMPORTS unique references: only the first MAX_BATCH_IMPORTS are processed.
+        let mut capped: Vec<Reference> =
+            (0..MAX_BATCH_IMPORTS).map(|i| Reference::Include(format!("no_such_{i}.h"))).collect();
+        capped.push(Reference::Include("foo.h".into()));
+        let got_capped = resolve_imports_batch(&capped, &root.join("src/foo.c"), &root, &list);
+        assert!(got_capped.is_empty(), "reference beyond MAX_BATCH_IMPORTS cap must not be processed: {got_capped:?}");
+
+        // Counterparts maps `/inc/` <-> `/src/` and returns empty for non-C/C++ files.
+        assert_eq!(counterparts(&root.join("src/foo.c"), &root, &list), vec![root.join("inc/foo.h")]);
+        assert!(counterparts(&c_rs, &root, &list).is_empty());
+        assert_eq!(normalize_lexical(Path::new("../a/./b/../c")), PathBuf::from("../a/c"));
+    }
 }

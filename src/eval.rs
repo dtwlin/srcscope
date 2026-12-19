@@ -872,4 +872,171 @@ mod tests {
         let sites = collect_sites_in_buffer(&buf, Path::new("/r/many.js"), "many.js", &arena, &[], &mut parsers);
         assert_eq!(sites.len(), MAX_SITES_PER_FILE);
     }
+
+    #[test]
+    fn parse_lang_filter_covers_all_aliases_and_rejects_unknown() {
+        let cases = [
+            ("rust", Some(LanguageId::Rust)),
+            ("RS", Some(LanguageId::Rust)),
+            ("c", Some(LanguageId::C)),
+            ("cpp", Some(LanguageId::Cpp)),
+            ("c++", Some(LanguageId::Cpp)),
+            ("cxx", Some(LanguageId::Cpp)),
+            ("java", Some(LanguageId::Java)),
+            ("go", Some(LanguageId::Go)),
+            ("golang", Some(LanguageId::Go)),
+            ("python", Some(LanguageId::Python)),
+            ("py", Some(LanguageId::Python)),
+            ("ts", Some(LanguageId::TypeScript)),
+            ("typescript", Some(LanguageId::TypeScript)),
+            ("tsx", Some(LanguageId::Tsx)),
+            ("js", Some(LanguageId::JavaScript)),
+            ("javascript", Some(LanguageId::JavaScript)),
+            ("bash", Some(LanguageId::Bash)),
+            ("sh", Some(LanguageId::Bash)),
+            ("  haskell  ", None),
+            ("", None),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(parse_lang_filter(raw), want, "input={raw:?}");
+        }
+    }
+
+    #[test]
+    fn collect_sites_fallback_scanner_picks_arena_identifiers_and_skips_keywords_and_defs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("lib.rs"), "pub struct Widget;\nlet x: Widget = Widget;\n").unwrap();
+        let store = Store::open_in(dir.path(), 1).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut svc = IndexService::start(
+            IndexSettings {
+                root: root.clone(),
+                max_file_size: 1 << 20,
+                excludes: Vec::new(),
+                macro_rules: Vec::new(),
+                threads: 1,
+            },
+            store,
+            Arc::new(move |e| {
+                let _ = tx.send(e);
+            }),
+        );
+        let (arena, _) = collect_index_events(&rx, Duration::from_secs(10), &AtomicBool::new(false)).unwrap();
+        svc.shutdown_and_join();
+
+        let src = "pub struct Widget;\n// comment Widget\nlet a: Widget = return;\n";
+        let buf = SourceBuffer::from_bytes(
+            Path::new("lib.rs"),
+            LanguageId::Rust,
+            src.as_bytes(),
+            DiskStamp { mtime_ns: 0, size: src.len() as u64 },
+        );
+        let mut parsers = Parsers::default();
+        let sites = collect_sites_in_buffer(&buf, &root.join("lib.rs"), "lib.rs", &arena, &[], &mut parsers);
+        assert!(sites.iter().any(|s| s.name == "Widget" && s.line == 2), "fallback scanner missed Widget: {:?}", sites.iter().map(|s| (&s.name, s.line)).collect::<Vec<_>>());
+        assert!(sites.iter().all(|s| s.name != "return"), "keywords must be skipped");
+        assert!(sites.iter().all(|s| s.line != 0 && s.line != 1), "def lines and comments must be skipped");
+    }
+
+    #[test]
+    fn format_report_covers_empty_skipped_ready_warning_and_mismatches() {
+        let empty = EvalReport { root: "/r".into(), indexed_files: 0, languages: Vec::new() };
+        assert!(format_report(&empty).contains("No indexable LSP-backed files"));
+
+        let report = EvalReport {
+            root: "/r".into(),
+            indexed_files: 12,
+            languages: vec![
+                LangEvalReport {
+                    language: "Go".into(),
+                    server: "gopls".into(),
+                    server_ready: false,
+                    server_error: Some("not installed".into()),
+                    sampled: 5,
+                    lsp_resolved: 0,
+                    rank1_matches: 0,
+                    top5_matches: 0,
+                    rank1_pct: 0.0,
+                    top5_pct: 0.0,
+                    by_role: Vec::new(),
+                    refs_checked: 0,
+                    refs_lsp_total: 0,
+                    refs_local_total: 0,
+                    refs_matched: 0,
+                    refs_missed: 0,
+                    refs_extra: 0,
+                    sample_mismatches: Vec::new(),
+                },
+                LangEvalReport {
+                    language: "Rust".into(),
+                    server: "rust-analyzer".into(),
+                    server_ready: true,
+                    server_error: Some("broken pipe".into()),
+                    sampled: 10,
+                    lsp_resolved: 8,
+                    rank1_matches: 7,
+                    top5_matches: 8,
+                    rank1_pct: 87.5,
+                    top5_pct: 100.0,
+                    by_role: Vec::new(),
+                    refs_checked: 2,
+                    refs_lsp_total: 4,
+                    refs_local_total: 5,
+                    refs_matched: 4,
+                    refs_missed: 0,
+                    refs_extra: 1,
+                    sample_mismatches: vec![MismatchSample {
+                        file: "src/a.rs".into(),
+                        line: 9,
+                        name: "foo".into(),
+                        role: "call".into(),
+                        lsp_target: "src/b.rs:3".into(),
+                        local_top1: None,
+                    }],
+                },
+            ],
+        };
+        let txt = format_report(&report);
+        assert!(txt.contains("skipped (not installed)"), "{txt}");
+        assert!(txt.contains("2 sites: 4/0/1"), "{txt}");
+        assert!(txt.contains("warning: LSP interrupted/failed mid-eval: broken pipe"), "{txt}");
+        assert!(txt.contains("src/a.rs:9 'foo' (call) -> LSP src/b.rs:3 vs Local <none>"), "{txt}");
+    }
+
+    #[test]
+    fn eval_errors_when_untrusted_and_handles_missing_server_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn helper() {}\nfn main() { helper(); }\n").unwrap();
+
+        let mut opts = EvalOptions {
+            root: root.clone(),
+            lang: Some(LanguageId::Rust),
+            samples: 5,
+            refs_samples: 2,
+            seed: 1,
+            trust_lsp: false,
+            lsp_timeout: Duration::from_millis(500),
+            cfg: Config::default(),
+            data_dir: Some(dir.path().join("state")),
+        };
+        let err = run_eval_cancellable(&opts, &AtomicBool::new(false)).unwrap_err();
+        assert!(err.to_string().contains("untrusted"), "{err:#}");
+
+        // Trusted with nonexistent server binary records server_error without panicking.
+        opts.trust_lsp = true;
+        opts.cfg.lsp.servers.insert(
+            "rust-analyzer".into(),
+            crate::config::LspServerOverride {
+                command: Some("/nonexistent/srcscope-fake-ra".into()),
+                disabled: false,
+                initialization_options: None,
+            },
+        );
+        let report = run_eval_cancellable(&opts, &AtomicBool::new(false)).unwrap();
+        assert_eq!(report.languages.len(), 1);
+        assert!(!report.languages[0].server_ready);
+        assert!(report.languages[0].server_error.is_some());
+    }
 }

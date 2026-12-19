@@ -179,8 +179,35 @@ fn config_patching_is_targeted_and_private_and_preserves_key() {
 fn api_key_cmd_executes_without_shell_and_rejects_errors() {
     let key = run_api_key_cmd("printf 'my-secret-token\\nignored-second-line'").unwrap();
     assert_eq!(key.expose_secret(), "my-secret-token");
+    // Shell metacharacters must be passed literally (no shell interpolation / chaining).
+    let no_shell = run_api_key_cmd("printf '%s' 'key; echo pwned $(id)'").unwrap();
+    assert_eq!(no_shell.expose_secret(), "key; echo pwned $(id)");
     assert!(run_api_key_cmd("printf ''").is_err());
     assert!(run_api_key_cmd("printf 'unterminated").is_err());
+    assert!(run_api_key_cmd("/nonexistent/srcscope-no-such-helper").unwrap_err().contains("failed to start"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        let big = dir.path().join("over-4k.sh");
+        std::fs::write(&big, "#!/bin/sh\nhead -c 5000 /dev/zero | tr '\\0' 'K'\n").unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run_api_key_cmd(big.to_str().unwrap()).unwrap_err().contains("4 KiB"));
+
+        let fail = dir.path().join("nonzero.sh");
+        std::fs::write(&fail, "#!/bin/sh\necho secret\nexit 3\n").unwrap();
+        std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = run_api_key_cmd(fail.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("exited with status 3") && !err.contains("secret"), "{err}");
+
+        let non_utf8 = dir.path().join("non-utf8.sh");
+        std::fs::write(&non_utf8, "#!/bin/sh\nprintf '\\377\\376'\n").unwrap();
+        std::fs::set_permissions(&non_utf8, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run_api_key_cmd(non_utf8.to_str().unwrap()).unwrap_err().contains("UTF-8"));
+    }
+
     assert_eq!(
         AiConfig { api_key: Some(SecretString::from("saved")), ..AiConfig::default() }.key_source_with_env(Some("env")),
         ApiKeySource::Env
@@ -1567,20 +1594,96 @@ fn ai_panel_scroll_input_isolation_overlay_guard_and_model_fetch_dedup() {
         "async AiContextBuilt must not overwrite an active Settings overlay"
     );
 
-    // 4. Consent revocation cancels in-flight key resolution; `AiKeyResolved` after revocation does NOT spawn HTTP.
+    // 4. Consent TOCTOU re-check in `handle_ai_key_resolved` (`pending_stream` MUST be `Some`):
+    //    revoking consent or changing `base_url` while `api_key_cmd` resolves aborts with 0 HTTP calls.
+    struct CountingProvider(Arc<std::sync::atomic::AtomicUsize>);
+    impl AiProviderClient for CountingProvider {
+        fn list_models(
+            &self,
+            _: &str,
+            _: bool,
+            _: &SecretString,
+            _: &Arc<CancelToken>,
+        ) -> Result<Vec<srcscope::ai::ModelInfo>, String> {
+            Ok(Vec::new())
+        }
+        fn stream_generate(
+            &self,
+            _: &StreamRequest<'_>,
+            _: &Arc<CancelToken>,
+            _: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let http_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    app.ai.provider = Arc::new(CountingProvider(http_calls.clone()));
+    app.overlay = None;
     app.ai.consent.allow_session();
-    app.ai.busy = true;
+    let built_toctou = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/main.rs".into(),
+            buf: app.code.buf.clone().unwrap(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: None,
+            lsp: None,
+            target: ContextTarget::File,
+            budget_chars: 4_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let req_toctou = app.ai.req_id;
+    app.handle_event(AppEvent::AiContextBuilt { req: req_toctou, result: Ok(built_toctou) });
+    assert!(app.ai.pending_stream.is_some(), "dispatch_prepared must populate pending_stream before TOCTOU test");
+    assert!(app.ai.busy);
     let inflight_req = app.ai.req_id;
-    // Revoke consent -> `AiKeyResolved` for `inflight_req` must abort cleanly without starting HTTP.
+    // Revoke consent in-flight (without calling ai_cancel) so `handle_ai_key_resolved` hits the TOCTOU guard.
     let _ = app.ai.consent.revoke(&root, None);
     app.handle_event(AppEvent::AiKeyResolved {
         req: inflight_req,
         result: Ok(Some((
             SecretString::from(test_token("AIza", "RevokedTestKey1234567890abcdef")),
-            ApiKeySource::Config,
+            ApiKeySource::Command,
         ))),
     });
     assert!(!app.ai.busy, "AiKeyResolved must abort when repo consent was revoked");
+    assert!(app.ai.pending_stream.is_none(), "TOCTOU guard must clear pending_stream");
+    assert_eq!(http_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "revoked TOCTOU must make 0 HTTP calls");
+
+    // Also test TOCTOU when consent exists only for another origin (`base_url` mismatch).
+    app.ai.consent.allow_session_for("https://other-proxy.example.com");
+    let prep_mismatch = srcscope::tui::app::ai::PreparedRequest {
+        context: app.ai.thread.as_ref().unwrap().context.clone(),
+        history: Vec::new(),
+        pending_user: Some("stale".into()),
+        model: "gemini-2.5-flash".into(),
+        base_url: "https://generativelanguage.googleapis.com".into(),
+        allow_insecure_http: false,
+        temperature: 0.2,
+        max_output_tokens: None,
+        cache_key: CacheKey::build("https://generativelanguage.googleapis.com", "gemini-2.5-flash", AiMode::ExplainFile, 0.2, None, "x", None, &[]),
+        bypass_cache: true,
+        is_followup: false,
+        is_regenerate: false,
+    };
+    app.ai.pending_stream = Some(prep_mismatch);
+    app.ai.pending_user_turn = Some("stale".into());
+    app.ai.busy = true;
+    let mismatch_req = app.ai.req_id;
+    app.handle_event(AppEvent::AiKeyResolved {
+        req: mismatch_req,
+        result: Ok(Some((
+            SecretString::from(test_token("AIza", "MismatchTestKey1234567890abcde")),
+            ApiKeySource::Command,
+        ))),
+    });
+    assert!(!app.ai.busy && app.ai.pending_stream.is_none() && app.ai.pending_user_turn.is_none());
+    assert_eq!(http_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "origin mismatch TOCTOU must make 0 HTTP calls");
 
     // 5. `fetch_models` deduplicates while `models_busy == true` (Ctrl-r spam does not spawn unbounded threads).
     app.overlay = None;
@@ -2981,4 +3084,1093 @@ fn unterminated_pem_in_rust_doc_and_multi_char_comments_is_redacted() {
     .unwrap();
     assert!(!built.canonical_text.contains(body_enc), "selection leaked /// encrypted PEM:\n{}", built.canonical_text);
     assert!(built.canonical_text.contains("[REDACTED:PRIVATE_KEY]"));
+}
+
+// ----- 13. Comprehensive Coverage Closure (AI, Consent, Redact, Context, Settings) -----
+
+#[test]
+fn consent_store_v1_fail_closed_permissions_scheme_port_and_multi_repo_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_a = tempfile::tempdir().unwrap();
+    let ws_b = tempfile::tempdir().unwrap();
+    let root_a = ws_a.path().canonicalize().unwrap();
+    let root_b = ws_b.path().canonicalize().unwrap();
+    let file = ConsentStore::path_for(Some(dir.path())).unwrap();
+
+    // 1. Legacy version 1 file fails closed to empty.
+    std::fs::write(&file, format!(r#"{{"version": 1, "entries": [{{"root": "{}", "origin": "https://generativelanguage.googleapis.com"}}]}}"#, root_a.display())).unwrap();
+    assert_eq!(ConsentStore::load(&file).status(&root_a), ConsentStatus::None);
+
+    // 2. Relative root & blank origin are filtered out on load; valid entries are normalized.
+    std::fs::write(
+        &file,
+        format!(
+            r#"{{"version": 2, "entries": [
+                {{"root": "relative/path", "origin": "https://generativelanguage.googleapis.com"}},
+                {{"root": "{}", "origin": "   "}},
+                {{"root": "{}", "origin": "HTTPS://PROXY.INTERNAL:8443/v1/"}}
+            ]}}"#,
+            root_a.display(),
+            root_a.display(),
+        ),
+    )
+    .unwrap();
+    let loaded = ConsentStore::load(&file);
+    assert_eq!(loaded.status_for(&root_a, "https://proxy.internal:8443"), ConsentStatus::Persisted);
+    // Scheme and port isolation on the same host.
+    assert_eq!(loaded.status_for(&root_a, "http://proxy.internal:8443"), ConsentStatus::None);
+    assert_eq!(loaded.status_for(&root_a, "https://proxy.internal:9443"), ConsentStatus::None);
+
+    // 3. Atomic 0o600 persistence & selective multi-repo revoke.
+    let mut store = ConsentStore::default();
+    store.allow_always_for(&root_a, "https://proxy.internal:8443", Some(&file)).unwrap();
+    store.allow_always_for(&root_b, "https://proxy.internal:8443", Some(&file)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(store.revoke(&root_a, Some(&file)).unwrap());
+    let reloaded = ConsentStore::load(&file);
+    assert_eq!(reloaded.status_for(&root_a, "https://proxy.internal:8443"), ConsentStatus::None);
+    assert_eq!(reloaded.status_for(&root_b, "https://proxy.internal:8443"), ConsentStatus::Persisted);
+
+    // 4. Write failure in `allow_always_for` preserves in-memory state; `revoke` fails closed in memory.
+    let blocker = dir.path().join("blocker-file");
+    std::fs::write(&blocker, "x").unwrap();
+    let bad = blocker.join("ai_consent.json");
+    let mut s2 = ConsentStore::default();
+    assert!(s2.allow_always(&root_a, Some(&bad)).is_err());
+    assert_eq!(s2.status(&root_a), ConsentStatus::None);
+    s2.allow_always(&root_a, None).unwrap();
+    assert!(s2.revoke(&root_a, Some(&bad)).is_err());
+    assert_eq!(s2.status(&root_a), ConsentStatus::None, "revoke must fail closed in memory even on disk error");
+}
+
+#[test]
+fn redactor_and_denylist_extended_tokens_assignments_idempotency_and_aiignore_fail_closed() {
+    let sk_proj = test_token("sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+    let sk_ant = test_token("sk-ant-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345");
+    let slack_b = test_token("xoxb-", "1234567890-abcdef123456");
+    let slack_p = test_token("xoxp-", "9876543210-zyxwvu654321");
+    let gh_pat = test_token("github_pat_", "11AAAAAA0123456789abcdef0123456789");
+    let gh_o = test_token("gho_", "0123456789abcdef0123456789");
+    let gh_u = test_token("ghu_", "0123456789abcdef0123456789");
+    let gh_s = test_token("ghs_", "0123456789abcdef0123456789");
+    let gh_r = test_token("ghr_", "0123456789abcdef0123456789");
+    let aws_asia = test_token("ASIA", "IOSFODNN7EXAMPLE");
+    let aws_aida = test_token("AIDA", "IOSFODNN7EXAMPLE");
+    let aws_aroa = test_token("AROA", "IOSFODNN7EXAMPLE");
+    let one_line_pem = format!(
+        "-----{}-----MIIEowIBAAKCAQEA-----{}-----",
+        "BEGIN EC PRIVATE KEY", "END EC PRIVATE KEY"
+    );
+
+    let text = format!(
+        "\
+const A = \"{sk_proj}\";
+const B = \"{sk_ant}\";
+const C = \"{slack_b}\";
+const D = \"{slack_p}\";
+const E = \"{gh_pat}\";
+const F = \"{gh_o} {gh_u} {gh_s} {gh_r}\";
+const G = \"{aws_asia} {aws_aida} {aws_aroa}\";
+{{\"api_key\": \"9aK#mP2$vL8!qR5&xZ3*nB7@\"}}
+secret = '8zJ!nQ4$wM7%pT2&yK6*cF9^'
+token = `7yH@mR3#xN8&qS5!zL4*dG2%`
+{one_line_pem}
+"
+    );
+    let r = redact_text(&text);
+    for tok in [
+        &sk_proj, &sk_ant, &slack_b, &slack_p, &gh_pat, &gh_o, &gh_u, &gh_s, &gh_r, &aws_asia, &aws_aida, &aws_aroa,
+        "9aK#mP2$vL8!qR5&xZ3*nB7@", "8zJ!nQ4$wM7%pT2&yK6*cF9^", "7yH@mR3#xN8&qS5!zL4*dG2%", "MIIEowIBAAKCAQEA",
+    ] {
+        assert!(!r.text.contains(tok), "secret leaked: {tok}\n{}", r.text);
+    }
+    assert!(r.count >= 16, "got {}", r.count);
+    // Redaction must be strictly idempotent.
+    let r2 = redact_text(&r.text);
+    assert_eq!(r2.count, 0, "redaction not idempotent: {}", r2.text);
+    assert_eq!(r2.text, r.text);
+
+    // MAX_PEM_SEARCH_LINES (200) cutoff: unclosed PEM header followed by >200 non-base64 lines closes before later code.
+    let pem_hdr = format!("-----{}-----", "BEGIN RSA PRIVATE KEY");
+    let mut long_pem = format!("{pem_hdr}\n");
+    for i in 0..210 {
+        long_pem.push_str(&format!("// normal code line {i}\n"));
+    }
+    let ranges = srcscope::ai::redact::pem_block_line_ranges(&long_pem);
+    assert_eq!(ranges, vec![(0, 0)], "unterminated PEM header must stop searching at 200 lines");
+
+    // `.srcscopeaiignore` as directory and binary fails closed.
+    let ws_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(ws_dir.path().join(".srcscopeaiignore")).unwrap();
+    let dl_dir = Denylist::for_workspace(ws_dir.path());
+    assert!(dl_dir.load_error().is_some());
+    assert!(dl_dir.is_blocked(&ws_dir.path().join("src/main.rs")));
+
+    let ws_bin = tempfile::tempdir().unwrap();
+    std::fs::write(ws_bin.path().join(".srcscopeaiignore"), b"foo\0bar").unwrap();
+    let dl_bin = Denylist::for_workspace(ws_bin.path());
+    assert!(dl_bin.load_error().is_some());
+    assert!(dl_bin.is_blocked(&ws_bin.path().join("src/main.rs")));
+}
+
+#[test]
+fn ai_context_lsp_exact_callees_confinement_denylist_header_fallback_and_hover_gates() {
+    use std::net::TcpStream;
+
+    use serde_json::json;
+    use srcscope::lsp::client::{LspClient, ServerState};
+    use srcscope::lsp::proto::{path_to_uri, read_message, write_message};
+    use srcscope::lsp::registry::LspServerId;
+
+    let ws = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    let outside_file = outside_dir.path().canonicalize().unwrap().join("outside.c");
+    std::fs::write(&outside_file, "void ext_fn(void) { /* OUTSIDE_SECRET_MARKER */ }\n").unwrap();
+
+    let pem_hdr = test_token("-----BEGIN ", "RSA PRIVATE KEY-----");
+    let pem_end = test_token("-----END ", "RSA PRIVATE KEY-----");
+    common::write(&root, ".srcscopeaiignore", "private/\n");
+    common::write(&root, "private/secret.c", "void secret_callee(void) { /* PRIVATE_CALLEE_BODY */ }\n");
+    common::write(
+        &root,
+        "src/callees.c",
+        &format!(
+            "\
+void good_callee(void) {{
+    /* {pem_hdr}
+     * CALLEEPEMBODYSECRET0123456789ABCDEFGH
+     * {pem_end} */
+    return;
+}}
+void hdr_callee(void) {{
+    int impl_body = 42;
+}}
+"
+        ),
+    );
+    common::write(&root, "include/callees.h", "void hdr_callee(void);\n");
+    common::write(
+        &root,
+        "src/caller.c",
+        "\
+void entry_fn(void) {
+    good_callee();
+    secret_callee();
+    ext_fn();
+    hdr_callee();
+}
+",
+    );
+
+    // Index the workspace into a real SQLite Store so `input.reader` supplies `outgoing_calls`!
+    let idx_dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in(idx_dir.path(), 2).unwrap();
+    let (itx, irx) = mpsc::channel();
+    let mut svc = IndexService::start(
+        IndexSettings {
+            root: root.clone(),
+            max_file_size: 1 << 20,
+            excludes: Vec::new(),
+            macro_rules: Vec::new(),
+            threads: 2,
+        },
+        store,
+        Arc::new(move |e| {
+            let _ = itx.send(e);
+        }),
+    );
+    while let Ok(ev) = irx.recv_timeout(Duration::from_secs(10)) {
+        if matches!(ev, srcscope::index::walker::IndexEvent::Done { .. }) {
+            break;
+        }
+    }
+    let reader = svc.reader();
+
+    let good_uri = path_to_uri(&root.join("src/callees.c"));
+    let secret_uri = path_to_uri(&root.join("private/secret.c"));
+    let outside_uri = path_to_uri(&outside_file);
+    let hdr_uri = path_to_uri(&root.join("include/callees.h"));
+    let missing_uri = path_to_uri(&root.join("src/does_not_exist.c"));
+
+    // Server 1: full definition + hover; serves exact callees on lines 1..=4, plus hover tests on line 0/5.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut w = stream;
+        while let Ok(Some(msg)) = read_message(&mut r) {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").cloned();
+            match method {
+                "initialize" => {
+                    write_message(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "capabilities": {
+                                    "hoverProvider": true,
+                                    "definitionProvider": true
+                                }
+                            }
+                        }),
+                    )
+                    .unwrap();
+                }
+                "textDocument/definition" => {
+                    let line = msg["params"]["position"]["line"].as_u64().unwrap_or(0);
+                    let res = match line {
+                        // Line 0: `entry_fn` declaration -> empty `[]` (self-decl allowed when cursor on `entry_fn`)
+                        0 => json!([]),
+                        // Line 1: `good_callee()` -> exact in-repo callee with PEM block
+                        1 => json!({"uri": good_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}}),
+                        // Line 2: `secret_callee()` -> denylisted file (must block & increment denylisted_skipped)
+                        2 => json!({"uri": secret_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}}),
+                        // Line 3: `ext_fn()` -> outside workspace (must block)
+                        3 => json!({"uri": outside_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}}),
+                        // Line 4: `hdr_callee()` -> `.h` header (must skip header & fall back to `.c` implementation)
+                        4 => json!({"uri": hdr_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}}),
+                        // Line 5: uncanonicalizable missing file target (hover must fail closed)
+                        _ => json!({"uri": missing_uri, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 4}}}),
+                    };
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": res})).unwrap();
+                }
+                "textDocument/hover" => {
+                    write_message(
+                        &mut w,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "contents": { "kind": "plaintext", "value": "void entry_fn(void)" } }
+                        }),
+                    )
+                    .unwrap();
+                }
+                "shutdown" => {
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": null})).unwrap();
+                }
+                "exit" => break,
+                _ => {}
+            }
+        }
+    });
+
+    let cli_stream = TcpStream::connect(addr).unwrap();
+    let cli_r = cli_stream.try_clone().unwrap();
+    let client = Arc::new(LspClient::start_with_io(
+        LspServerId::Clangd,
+        1,
+        Box::new(cli_r),
+        Box::new(cli_stream),
+        None,
+        None,
+        &root,
+        None,
+        Arc::new(|_, _, _, _| {}),
+    ));
+    assert_eq!(client.wait_until_ready(Duration::from_secs(3)), ServerState::Ready);
+
+    let buf = Arc::new(SourceBuffer::load(&root.join("src/caller.c")).unwrap());
+    // 1. Cursor on `entry_fn` (line 0, col 5): own-decl empty definition allows hover;
+    //    callees exercise exact LSP resolution, PEM redaction, denylist skip+count, outside confinement, and .h -> .c fallback!
+    let built = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/caller.c".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: Some(client.clone()),
+            target: ContextTarget::Symbol { line: 0, col: 5 },
+            budget_chars: 16_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(built.canonical_text.contains("[LSP_HOVER]"), "own-decl empty def should allow hover:\n{}", built.canonical_text);
+    assert!(built.canonical_text.contains("(exact)"), "good_callee must use exact LSP provenance:\n{}", built.canonical_text);
+    assert!(built.canonical_text.contains("[REDACTED:PRIVATE_KEY]"), "PEM inside LSP callee must be redacted");
+    assert!(!built.canonical_text.contains("CALLEEPEMBODYSECRET"), "PEM body leaked in LSP callee");
+    assert!(!built.canonical_text.contains("PRIVATE_CALLEE_BODY"), "denylisted LSP callee leaked");
+    assert!(!built.canonical_text.contains("OUTSIDE_SECRET_MARKER"), "out-of-repo LSP callee leaked");
+    assert!(built.canonical_text.contains("impl_body = 42"), "C header callee must fall back to .c impl:\n{}", built.canonical_text);
+    assert!(built.manifest.denylisted_skipped >= 1, "denylisted LSP callee must increment denylisted_skipped");
+
+    // 2. Cursor on line 0 col 0 (`void`, NOT on `entry_fn` ident) with empty `definition` `[]`: hover fails closed.
+    let built_not_self = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/caller.c".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: Some(client.clone()),
+            target: ContextTarget::Symbol { line: 0, col: 0 },
+            budget_chars: 16_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(!built_not_self.canonical_text.contains("[LSP_HOVER]"), "empty def away from self ident must block hover");
+
+    // 3. Cursor on line 5 where definition points to uncanonicalizable missing file: hover fails closed.
+    let built_missing = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/caller.c".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: Some(client.clone()),
+            target: ContextTarget::Symbol { line: 5, col: 0 },
+            budget_chars: 16_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(!built_missing.canonical_text.contains("[LSP_HOVER]"), "uncanonicalizable target must block hover");
+    assert!(built_missing.manifest.denylisted_skipped >= 1);
+
+    client.shutdown();
+    let _ = srv.join();
+
+    // 4. Server 2: `hoverProvider: true`, `definitionProvider: false` -> hover MUST be refused fail-closed.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let srv2 = thread::spawn(move || {
+        let (stream, _) = l2.accept().unwrap();
+        let mut r = BufReader::new(stream.try_clone().unwrap());
+        let mut w = stream;
+        while let Ok(Some(msg)) = read_message(&mut r) {
+            let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+            let id = msg.get("id").cloned();
+            match method {
+                "initialize" => {
+                    write_message(
+                        &mut w,
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"capabilities": {"hoverProvider": true, "definitionProvider": false}}}),
+                    )
+                    .unwrap();
+                }
+                "textDocument/hover" => {
+                    write_message(
+                        &mut w,
+                        &json!({"jsonrpc": "2.0", "id": id, "result": {"contents": {"kind": "plaintext", "value": "SHOULD_NEVER_SEND"}}}),
+                    )
+                    .unwrap();
+                }
+                "shutdown" => {
+                    write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": null})).unwrap();
+                }
+                "exit" => break,
+                _ => {}
+            }
+        }
+    });
+    let s2 = TcpStream::connect(a2).unwrap();
+    let c2 = Arc::new(LspClient::start_with_io(
+        LspServerId::Clangd,
+        2,
+        Box::new(s2.try_clone().unwrap()),
+        Box::new(s2),
+        None,
+        None,
+        &root,
+        None,
+        Arc::new(|_, _, _, _| {}),
+    ));
+    assert_eq!(c2.wait_until_ready(Duration::from_secs(3)), ServerState::Ready);
+    let b_no_def = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/caller.c".into(),
+            buf: buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader),
+            lsp: Some(c2.clone()),
+            target: ContextTarget::Symbol { line: 0, col: 5 },
+            budget_chars: 16_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(!b_no_def.canonical_text.contains("SHOULD_NEVER_SEND"), "hover without definitionProvider must fail closed");
+    c2.shutdown();
+    let _ = srv2.join();
+    svc.shutdown_and_join();
+}
+
+#[test]
+fn ai_context_indexed_selection_question_assembly_giant_symbol_and_ambiguity() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "include/boot.h", "void boot_asm(int flags);\n");
+    common::write(
+        &root,
+        "arch/boot.S",
+        ".equ MAGIC_CONST, 0x1234\n.globl boot_asm\nboot_asm:\n    mov $MAGIC_CONST, %eax\n    ret\n",
+    );
+    common::write(&root, "src/dup1.rs", "pub fn ambiguous_fn() { let a = 1; }\n");
+    common::write(&root, "src/dup2.rs", "pub fn ambiguous_fn() { let b = 2; }\n");
+    let mut giant = String::from("pub struct Boxed { pub v: i32 }\nimpl Boxed {\n    pub fn huge(&self) {\n        ambiguous_fn();\n");
+    for i in 0..190 {
+        giant.push_str(&format!("        let v_{i} = {i};\n"));
+    }
+    giant.push_str("    }\n}\n");
+    common::write(&root, "src/giant.rs", &giant);
+
+    let idx_dir = tempfile::tempdir().unwrap();
+    let store = Store::open_in(idx_dir.path(), 2).unwrap();
+    let (itx, irx) = mpsc::channel();
+    let mut svc = IndexService::start(
+        IndexSettings {
+            root: root.clone(),
+            max_file_size: 1 << 20,
+            excludes: Vec::new(),
+            macro_rules: Vec::new(),
+            threads: 2,
+        },
+        store,
+        Arc::new(move |e| {
+            let _ = itx.send(e);
+        }),
+    );
+    while let Ok(ev) = irx.recv_timeout(Duration::from_secs(10)) {
+        if matches!(ev, srcscope::index::walker::IndexEvent::Done { .. }) {
+            break;
+        }
+    }
+    let reader = svc.reader();
+
+    // 1. Assembly mode attaches [C_DECLARATION] and [LOCAL_ASM_CONSTANTS].
+    let asm_buf = Arc::new(SourceBuffer::load(&root.join("arch/boot.S")).unwrap());
+    let asm_ctx = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "arch/boot.S".into(),
+            buf: asm_buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: None,
+            target: ContextTarget::Symbol { line: 3, col: 4 },
+            budget_chars: 12_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(asm_ctx.canonical_text.contains("[C_DECLARATION: boot_asm"), "{}", asm_ctx.canonical_text);
+    assert!(asm_ctx.canonical_text.contains("[LOCAL_ASM_CONSTANTS]") && asm_ctx.canonical_text.contains("MAGIC_CONST"), "{}", asm_ctx.canonical_text);
+
+    // 2. Giant (>160 line) symbol truncates with explicit omission marker & refuses ambiguous callee.
+    let giant_buf = Arc::new(SourceBuffer::load(&root.join("src/giant.rs")).unwrap());
+    let giant_ctx = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/giant.rs".into(),
+            buf: giant_buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: None,
+            target: ContextTarget::Symbol { line: 100, col: 8 },
+            budget_chars: 28_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(giant_ctx.canonical_text.contains("omitted"), "giant symbol must emit omission markers:\n{}", giant_ctx.canonical_text);
+    assert!(giant_ctx.canonical_text.contains("ENCLOSING_TYPE") || giant_ctx.canonical_text.contains("struct Boxed"), "{}", giant_ctx.canonical_text);
+    assert!(!giant_ctx.canonical_text.contains("let a = 1;") && !giant_ctx.canonical_text.contains("let b = 2;"), "ambiguous callee must be refused");
+
+    // 3. Indexed Selection and Question + Selection modes.
+    let sel_ctx = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/giant.rs".into(),
+            buf: giant_buf.clone(),
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader.clone()),
+            lsp: None,
+            target: ContextTarget::Selection { start_line: 3, start_col: 0, end_line: 6, end_col: 0, linewise: true },
+            budget_chars: 12_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(sel_ctx.mode, AiMode::ExplainSelection);
+    assert!(sel_ctx.canonical_text.contains("[ENCLOSING_SIGNATURE]") && sel_ctx.canonical_text.contains("[TARGET_SELECTION"));
+
+    let q_ctx = build_context(
+        &ContextInput {
+            root: root.clone(),
+            rel_path: "src/giant.rs".into(),
+            buf: giant_buf,
+            imported: HashSet::new(),
+            local_symbols: Vec::new(),
+            local_imports: Vec::new(),
+            reader: Some(reader),
+            lsp: None,
+            target: ContextTarget::Question {
+                text: "What does this loop do?".into(),
+                line: 4,
+                col: 4,
+                selection: Some((3, 0, 6, 0, true)),
+            },
+            budget_chars: 12_000,
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(q_ctx.mode, AiMode::AskQuestion);
+    assert_eq!(q_ctx.initial_question.as_deref(), Some("What does this loop do?"));
+    assert!(q_ctx.canonical_text.contains("[TARGET_SELECTION"));
+
+    svc.shutdown_and_join();
+}
+
+#[test]
+fn ai_prompts_all_modes_trim_malformed_history_synthetic_bridge_and_cache_bounds() {
+    let nonce = generate_nonce(&["existing"]).unwrap();
+    assert_eq!(nonce.len(), 32);
+    assert!(system_instruction(&nonce).contains(&format!("<untrusted_code_{nonce}>")));
+
+    for mode in [
+        AiMode::ExplainSymbol,
+        AiMode::ExplainType,
+        AiMode::ExplainSelection,
+        AiMode::ExplainFile,
+        AiMode::AskQuestion,
+    ] {
+        let p = format_turn1(mode, "fn f() {}", Some("why?"), &nonce);
+        assert!(p.contains(&format!("<untrusted_code_{nonce}>")) && p.contains(&format!("</untrusted_code_{nonce}>")));
+    }
+
+    // Malformed history (leading User, blank turns, consecutive roles) is normalized and trimmed.
+    let malformed = vec![
+        ChatTurn { role: TurnRole::User, text: "unexpected leading user".into() },
+        ChatTurn { role: TurnRole::Model, text: "   ".into() },
+        ChatTurn { role: TurnRole::Model, text: "m1".into() },
+        ChatTurn { role: TurnRole::User, text: "u2".into() },
+        ChatTurn { role: TurnRole::Model, text: "x".repeat(500) },
+        ChatTurn { role: TurnRole::User, text: "trailing user".into() },
+    ];
+    // Tight budget (200) drops [m1, u2] and truncates oversized single Model reply cleanly.
+    let trimmed = trim_followup_turns(&malformed, Some("new q"), 200);
+    assert_eq!(trimmed.len(), 1);
+    assert_eq!(trimmed[0].role, TurnRole::Model);
+    assert!(trimmed[0].text.contains("earlier reply truncated"));
+
+    // Tiny budget (<128) empties history -> `build_gemini_payload` inserts synthetic model bridge before pending user.
+    let huge_q = "q".repeat(8_000);
+    let payload_str = build_gemini_payload(
+        AiMode::ExplainSymbol,
+        "ctx",
+        None,
+        &[ChatTurn { role: TurnRole::Model, text: "m".repeat(400) }],
+        Some(&huge_q),
+        0.2,
+        Some(1024),
+        &nonce,
+    );
+    let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+    let contents = payload["contents"].as_array().unwrap();
+    assert_eq!(contents[0]["role"], "user");
+    assert_eq!(contents[1]["role"], "model");
+    assert!(contents[1]["parts"][0]["text"].as_str().unwrap().contains("omitted for budget"));
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(payload["generationConfig"]["maxOutputTokens"], 1024);
+
+    // AiCache rejects empty & >256 KiB replies, updates in place, promotes on get, and handles NaN temp.
+    let k1 = CacheKey::build("https://g", "m", AiMode::ExplainFile, f32::NAN, None, "a", None, &[]);
+    let k2 = CacheKey::build("https://g", "m", AiMode::ExplainFile, 0.2, None, "b", None, &[]);
+    let k3 = CacheKey::build("https://g", "m", AiMode::ExplainFile, 0.2, None, "c", None, &[]);
+    let mut cache = AiCache::new(2);
+    cache.insert(k1.clone(), String::new());
+    cache.insert(k1.clone(), "z".repeat(256 * 1024 + 1));
+    assert!(cache.is_empty());
+
+    cache.insert(k1.clone(), "v1".into());
+    cache.insert(k1.clone(), "v1-updated".into());
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.get(&k1), Some("v1-updated"));
+
+    cache.insert(k2.clone(), "v2".into());
+    // Touch k1 so k2 becomes LRU and is evicted on inserting k3.
+    assert_eq!(cache.get(&k1), Some("v1-updated"));
+    cache.insert(k3.clone(), "v3".into());
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.get(&k2), None);
+    assert_eq!(cache.get(&k1), Some("v1-updated"));
+}
+
+#[test]
+fn ai_list_models_five_page_cap_and_http_error_statuses() {
+    let key = SecretString::from(test_token("AIza", "ModelsCapKey1234567890abcdefghij"));
+    // 1. 6+ pages: client must stop at MAX_MODEL_PAGES = 5.
+    let (base, handle) = spawn_mock_server(5, |idx, _, stream| {
+        let body = format!(
+            r#"{{"models":[{{"name":"models/gemini-p{idx}","displayName":"P{idx}","supportedGenerationMethods":["generateContent"]}}],"nextPageToken":"tok-{}"}}"#,
+            idx + 1
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+    let models = GeminiClient.list_models(&base, false, &key, &CancelToken::new()).unwrap();
+    let reqs = handle.join().unwrap();
+    assert_eq!(reqs.len(), 5, "must cap pagination at 5 pages");
+    assert_eq!(models.len(), 5);
+
+    // 2. HTTP 403 / 404 / 429 / 500 error handling.
+    for (status, needle) in [(403, "HTTP 403"), (404, "HTTP 404"), (429, "HTTP 429"), (500, "internal boom")] {
+        let (b, h) = spawn_mock_server(1, move |_, _, stream| {
+            let body = r#"{"error":{"message":"internal boom"}}"#;
+            let resp = format!(
+                "HTTP/1.1 {status} Err\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let err = GeminiClient.list_models(&b, false, &key, &CancelToken::new()).unwrap_err();
+        assert!(err.contains(needle), "status={status} err={err}");
+        let _ = h.join().unwrap();
+    }
+}
+
+#[test]
+fn ai_tui_key_scrubbing_512k_cap_onboarding_regenerate_cache_hit_thread_cap_and_pickers() {
+    struct EchoSecretProvider {
+        fail_with_secret: Arc<AtomicBool>,
+        reply: Arc<std::sync::Mutex<String>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl AiProviderClient for EchoSecretProvider {
+        fn list_models(
+            &self,
+            _: &str,
+            _: bool,
+            api_key: &SecretString,
+            _: &Arc<CancelToken>,
+        ) -> Result<Vec<srcscope::ai::ModelInfo>, String> {
+            if self.fail_with_secret.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(format!("upstream echoed key {}", api_key.expose_secret()));
+            }
+            Ok(vec![srcscope::ai::ModelInfo {
+                id: "gemini-2.5-pro".into(),
+                display_name: "Gemini 2.5 Pro".into(),
+                input_token_limit: Some(1_000_000),
+                output_token_limit: Some(65_536),
+            }])
+        }
+        fn stream_generate(
+            &self,
+            req: &StreamRequest<'_>,
+            _: &Arc<CancelToken>,
+            on_event: &mut dyn FnMut(StreamEvent) -> bool,
+        ) -> Result<(), String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_with_secret.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(format!("provider leaked {}", req.api_key.expose_secret()));
+            }
+            let text = self.reply.lock().unwrap().clone();
+            let _ = on_event(StreamEvent::Delta(text));
+            let _ = on_event(StreamEvent::Done(FinishReason::Stop));
+            Ok(())
+        }
+    }
+
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "src/lib.rs", "pub fn alpha() -> i32 { 42 }\n");
+    let cfg_path = data.path().join("config.toml");
+
+    let secret_key = test_token("AIza", "ScrubMeCompletely1234567890abcde");
+    let mut cfg = Config::default();
+    cfg.ai.api_key = Some(SecretString::from(secret_key.clone()));
+    cfg.ai.model = Some("gemini-2.5-flash".into());
+    let target = resolve_target(Some(root.join("src/lib.rs").to_str().unwrap()), &root).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut app = App::new(
+        AppOptions {
+            target,
+            cfg,
+            config_path: Some(cfg_path.clone()),
+            config_error: None,
+            editor: Some("true".into()),
+            theme: Some("ansi".into()),
+            ai_model: None,
+            reindex: false,
+            width: 140,
+            data_dir: Some(data.path().to_path_buf()),
+            no_lsp: true,
+            trust_lsp: false,
+        },
+        tx,
+    );
+    let fail_flag = Arc::new(AtomicBool::new(true));
+    let reply_box = Arc::new(std::sync::Mutex::new("First cached answer.".to_string()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    app.ai.provider = Arc::new(EchoSecretProvider {
+        fail_with_secret: fail_flag.clone(),
+        reply: reply_box.clone(),
+        calls: calls.clone(),
+    });
+    app.ai.consent.allow_session();
+
+    let pump_until = |app: &mut App, pred: &dyn Fn(&App) -> bool| {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            if pred(app) {
+                return true;
+            }
+            if let Ok(ev) = rx.recv_timeout(Duration::from_millis(20)) {
+                app.handle_event(ev);
+            }
+        }
+        pred(app)
+    };
+
+    // 1. Key scrubbing in both `stream_generate` and `list_models` error paths.
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(pump_until(&mut app, &|a| !a.ai.busy && a.ai.streaming_error.is_some()));
+    let err = app.ai.streaming_error.as_deref().unwrap();
+    assert!(!err.contains(&secret_key) && err.contains("[REDACTED]"), "stream error leaked key: {err}");
+
+    send_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE);
+    assert!(pump_until(&mut app, &|a| !a.ai.models_busy && a.ai.models_error.is_some()));
+    let merr = app.ai.models_error.as_deref().unwrap();
+    assert!(!merr.contains(&secret_key) && merr.contains("[REDACTED]"), "models error leaked key: {merr}");
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    // 2. Normal completion populates cache; repeating hits cache (0 extra provider calls); `r` regenerates (bypasses cache).
+    fail_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+    let before_calls = calls.load(std::sync::atomic::Ordering::SeqCst);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.focus = Focus::Code;
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(pump_until(&mut app, &|a| !a.ai.busy && a.ai.thread.as_ref().is_some_and(|t| !t.turns.is_empty())));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before_calls + 1);
+    assert!(!app.ai.last_from_cache);
+
+    // Repeat `ge` -> instant cache hit, zero new provider calls.
+    app.focus = Focus::Code;
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(pump_until(&mut app, &|a| !a.ai.busy && a.ai.last_from_cache));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before_calls + 1);
+
+    // Press `r` inside AI panel -> `ai_regenerate` bypasses cache and calls provider again.
+    *reply_box.lock().unwrap() = "Regenerated answer.".into();
+    send_key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert!(pump_until(&mut app, &|a| !a.ai.busy && a.ai.latest_reply_for_yank().as_deref() == Some("Regenerated answer.")));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before_calls + 2);
+
+    // 3. UI-side 512 KiB streaming cap sets warning and prevents caching (`!was_truncated`).
+    let cache_before = app.ai.cache.len();
+    let req_cap = app.ai.req_id;
+    app.ai.streaming_text.clear();
+    app.ai.streaming_warning = None;
+    app.ai.pending_stream = Some(srcscope::tui::app::ai::PreparedRequest {
+        context: app.ai.thread.as_ref().unwrap().context.clone(),
+        history: Vec::new(),
+        pending_user: None,
+        model: "gemini-2.5-flash".into(),
+        base_url: "https://generativelanguage.googleapis.com".into(),
+        allow_insecure_http: false,
+        temperature: 0.2,
+        max_output_tokens: None,
+        cache_key: CacheKey::build("https://g", "m-trunc", AiMode::ExplainSymbol, 0.2, None, "trunc-key", None, &[]),
+        bypass_cache: false,
+        is_followup: false,
+        is_regenerate: false,
+    });
+    app.handle_event(AppEvent::AiStream { req: req_cap, event: Ok(StreamEvent::Delta("a".repeat(MAX_STREAM_REPLY_BYTES - 1))) });
+    app.handle_event(AppEvent::AiStream { req: req_cap, event: Ok(StreamEvent::Delta("éé".into())) });
+    app.handle_event(AppEvent::AiStream { req: req_cap, event: Ok(StreamEvent::Delta("overflow".into())) });
+    assert!(app.ai.streaming_warning.as_deref().is_some_and(|w| w.contains("512 KiB")));
+    app.handle_event(AppEvent::AiStream { req: req_cap, event: Ok(StreamEvent::Done(FinishReason::Stop)) });
+    assert_eq!(app.ai.cache.len(), cache_before, "truncated stream must NOT be cached");
+
+    // Empty reply and non-cacheable MaxTokens turn behavior.
+    app.ai.pending_user_turn = Some("unanswered".into());
+    app.ai.streaming_warning = None;
+    app.handle_event(AppEvent::AiStream { req: app.ai.req_id, event: Ok(StreamEvent::Done(FinishReason::Stop)) });
+    assert!(app.ai.pending_user_turn.is_none());
+    assert!(app.ai.streaming_error.as_deref().is_some_and(|e| e.contains("empty response")));
+
+    // 4. 6-thread `ThreadSlot` cap rejects new AI requests gracefully.
+    app.ai.inflight_threads.store(6, std::sync::atomic::Ordering::SeqCst);
+    send_key(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    assert!(app.ai.streaming_error.as_deref().is_some_and(|e| e.contains("Too many AI requests")));
+    app.ai.inflight_threads.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    // 5. `ModelPicker` custom ID typing + `ConfirmAiSend` session/cancel + `pending_resume` onboarding.
+    app.ai.active_model = None;
+    app.cfg.ai.model = None;
+    app.ai.thread = None;
+    app.focus = Focus::Code;
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::ModelPicker(_))), "missing model opens ModelPicker for onboarding");
+    assert!(app.ai.pending_resume.is_some());
+    for c in "gemini-custom-9".chars() {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(app.ai.active_model.as_deref(), Some("gemini-custom-9"));
+    // Auto-resume should have dispatched the explain request automatically.
+    assert!(pump_until(&mut app, &|a| !a.ai.busy && a.ai.thread.is_some()));
+
+    // ConfirmAiSend cancel (mouse click) and session allow (`o`).
+    let _ = app.ai.consent.revoke(&root, None);
+    app.focus = Focus::Code;
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(pump_until(&mut app, &|a| matches!(a.overlay, Some(Overlay::ConfirmAiSend(_)))));
+    let screen = draw_text(&mut app, 140, 36);
+    assert!(screen.contains("Send") || screen.contains("consent"), "{screen}");
+    let cancel_r = app.hits.iter().find(|r| r.target == HitTarget::ConfirmAiCancel).unwrap().rect;
+    app.handle_event(AppEvent::Input(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cancel_r.x,
+        row: cancel_r.y,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert!(app.overlay.is_none() && app.ai.pending_stream.is_none());
+
+    app.focus = Focus::Code;
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE);
+    assert!(pump_until(&mut app, &|a| matches!(a.overlay, Some(Overlay::ConfirmAiSend(_)))));
+    send_key(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+    assert!(app.overlay.is_none());
+    assert_eq!(app.ai.consent.status(&root), ConsentStatus::Session);
+    assert!(pump_until(&mut app, &|a| !a.ai.busy && a.ai.thread.is_some()));
+
+    app.shutdown();
+}
+
+#[test]
+fn settings_api_key_save_clear_rollback_validation_live_apply_consent_and_mouse() {
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "src/main.rs", "fn main() {}\n");
+    let cfg_path = data.path().join("config.toml");
+
+    let target = resolve_target(Some(root.join("src/main.rs").to_str().unwrap()), &root).unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut app = App::new(
+        AppOptions {
+            target,
+            cfg: Config::default(),
+            config_path: Some(cfg_path.clone()),
+            config_error: None,
+            editor: None,
+            theme: None,
+            ai_model: Some("gemini-cli-override".into()),
+            reindex: false,
+            width: 140,
+            data_dir: Some(data.path().to_path_buf()),
+            no_lsp: false,
+            trust_lsp: false,
+        },
+        tx,
+    );
+
+    let open_settings = |app: &mut App| {
+        send_key(app, KeyCode::Char(':'), KeyModifiers::NONE);
+        for c in "settings".chars() {
+            send_key(app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        send_key(app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(app.overlay, Some(Overlay::Settings(_))));
+    };
+
+    // 1. Save a typed API key -> written at 0o600, applied in memory, clears AI cache.
+    app.ai.cache.insert(
+        CacheKey::build("https://g", "m", AiMode::ExplainFile, 0.2, None, "k", None, &[]),
+        "cached".into(),
+    );
+    open_settings(&mut app);
+    let new_key = test_token("AIza", "SavedFromSettings1234567890abcde");
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE); // edit ApiKey (row 0)
+    for c in new_key.chars() {
+        send_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(app.overlay.is_none());
+    assert_eq!(app.cfg.ai.api_key.as_ref().unwrap().expose_secret(), new_key);
+    assert!(app.ai.cache.is_empty(), "changing API key must clear AI cache");
+    assert!(std::fs::read_to_string(&cfg_path).unwrap().contains(&new_key));
+
+    // 2. `ClearSavedKey` (row 1) removes `api_key` from both config.toml and memory.
+    open_settings(&mut app);
+    send_key(&mut app, KeyCode::Char('j'), KeyModifiers::NONE); // ClearSavedKey
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(&app.overlay, Some(Overlay::Settings(s)) if s.clear_saved_key));
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(app.overlay.is_none());
+    assert!(app.cfg.ai.api_key.is_none());
+    assert!(!std::fs::read_to_string(&cfg_path).unwrap().contains("api_key"));
+
+    // 3. Env-key non-persistence: editing theme alone does NOT write any api_key to config.toml.
+    open_settings(&mut app);
+    if let Some(Overlay::Settings(s)) = &mut app.overlay {
+        s.theme_idx = 1;
+        s.theme_dirty = true;
+        s.lsp_enabled = false;
+        s.model.set("gemini-2.5-pro".into());
+    }
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(app.overlay.is_none());
+    assert!(!app.cfg.lsp.enabled && app.lsp.is_disabled(), "LSP disable must apply live");
+    assert!(app.ai.cli_model_override.is_none(), "changing model in Settings clears cli_model_override");
+    assert_eq!(app.ai.active_model.as_deref(), Some("gemini-2.5-pro"));
+    assert!(!std::fs::read_to_string(&cfg_path).unwrap().contains("api_key"));
+
+    // 4. All 8 validation errors keep modal open with `s.error.is_some()` and leave `app.cfg` unchanged.
+    open_settings(&mut app);
+    let checks: Vec<(&str, Box<dyn Fn(&mut SettingsState)>)> = vec![
+        ("model", Box::new(|s| s.model.set("../bad".into()))),
+        ("base_url", Box::new(|s| { s.base_url.set("http://non-loopback.example".into()); s.allow_insecure_http = false; })),
+        ("api_key_cmd", Box::new(|s| s.api_key_cmd.set("echo 'unclosed".into()))),
+        ("budget", Box::new(|s| s.context_budget.set("10".into()))),
+        ("temp", Box::new(|s| s.temperature.set("9.5".into()))),
+        ("max_tok", Box::new(|s| s.max_output_tokens.set("0".into()))),
+        ("tab_width", Box::new(|s| s.tab_width.set("99".into()))),
+        ("editor_cmd", Box::new(|s| s.editor_command.set("vim 'unclosed".into()))),
+    ];
+    for (label, mutate) in checks {
+        if let Some(Overlay::Settings(s)) = &mut app.overlay {
+            *s = Box::new(SettingsState::from_app(&app.cfg, app.mouse, Vec::new()));
+            mutate(s);
+        }
+        send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert!(
+            matches!(&app.overlay, Some(Overlay::Settings(s)) if s.error.is_some()),
+            "validation for {label} must reject and keep Settings open"
+        );
+    }
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    // 5. `patch_toml_file` failure rollback: corrupt config.toml keeps modal open and `app.cfg` untouched.
+    let old_tab = app.cfg.ui.tab_width;
+    std::fs::write(&cfg_path, "[ui\nbroken = ").unwrap();
+    open_settings(&mut app);
+    if let Some(Overlay::Settings(s)) = &mut app.overlay {
+        s.tab_width.set("8".into());
+    }
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(matches!(&app.overlay, Some(Overlay::Settings(s)) if s.error.as_deref().is_some_and(|e| e.contains("could not save"))));
+    assert_eq!(app.cfg.ui.tab_width, old_tab, "failed config save must roll back in-memory apply");
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+
+    // 6. `RepoAiConsent` toggle under invalid `base_url` refuses consent and warns.
+    app.cfg.ai.base_url = Some("http://insecure.example.com".into());
+    app.cfg.ai.allow_insecure_http = false;
+    open_settings(&mut app);
+    if let Some(Overlay::Settings(s)) = &mut app.overlay {
+        s.sel = 22; // SettingField::RepoAiConsent
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("fix invalid base_url")));
+    // Also exercise WorkspaceTrust immediate toggle (row 21) and ModelPicker `from_settings` (row 2).
+    if let Some(Overlay::Settings(s)) = &mut app.overlay {
+        s.sel = 21; // WorkspaceTrust
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    if let Some(Overlay::Settings(s)) = &mut app.overlay {
+        s.sel = 2; // Model -> opens ModelPicker(from_settings=true)
+    }
+    send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(&app.overlay, Some(Overlay::ModelPicker(mp)) if mp.from_settings));
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::Settings(_))), "Esc from settings ModelPicker restores Settings");
+
+    // 7. `config_path: None` applies in memory with informative warning; mouse Cancel button closes modal.
+    app.config_path = None;
+    let _ = draw_text(&mut app, 140, 36);
+    if let Some(cancel_r) = app.hits.iter().find(|r| r.target == HitTarget::SettingsCancel).map(|r| r.rect) {
+        app.handle_event(AppEvent::Input(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: cancel_r.x,
+            row: cancel_r.y,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(app.overlay.is_none());
+    }
+    open_settings(&mut app);
+    if let Some(Overlay::Settings(s)) = &mut app.overlay {
+        s.base_url.set("https://generativelanguage.googleapis.com".into());
+        s.tab_width.set("2".into());
+    }
+    send_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+    assert!(app.overlay.is_none());
+    assert_eq!(app.cfg.ui.tab_width, 2);
+    assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("no config.toml path")));
+
+    app.shutdown();
+}
+
+#[test]
+fn text_input_utf8_masked_scroll_and_editing_keys() {
+    let mut ti = TextInput::from_string("héllo".into());
+    assert_eq!(ti.cursor, "héllo".len());
+    ti.left();
+    ti.left();
+    ti.delete(); // removes first 'l' -> "hélo"
+    assert_eq!(ti.text, "hélo");
+    ti.home();
+    ti.insert_char('\x1b', 64); // control chars ignored
+    assert_eq!(ti.text, "hélo");
+    ti.insert_str("αβ\nγ", 64); // control stripped
+    assert_eq!(ti.text, "αβγhélo");
+    ti.end();
+    assert!(ti.backspace());
+    assert_eq!(ti.text, "αβγhél");
+
+    // Masked display hides characters behind bullets and scrolls horizontally on narrow width.
+    let (masked, cur) = ti.visible(4, true);
+    assert!(masked.chars().all(|c| c == '•'), "{masked:?}");
+    assert!(cur < 4);
+
+    // Key handler covers Ctrl-a, Ctrl-e, Ctrl-u, Left, Right, Delete, Backspace, and max_bytes cap.
+    assert!(ti.handle_edit_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), 64));
+    assert_eq!(ti.cursor, 0);
+    assert!(ti.handle_edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), 64));
+    assert!(ti.handle_edit_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE), 64));
+    assert!(ti.handle_edit_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL), 64));
+    assert_eq!(ti.cursor, ti.text.len());
+    assert!(ti.handle_edit_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 64));
+    assert!(ti.text.is_empty());
+    ti.insert_char('a', 1);
+    ti.insert_char('b', 1);
+    assert_eq!(ti.text, "a", "max_bytes cap must stop insertion");
 }

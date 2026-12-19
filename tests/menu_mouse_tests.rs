@@ -627,3 +627,144 @@ fn review_regressions_ai_toggle_zoom_focus_and_canvas_frame_menu() {
     click_menu_label(&mut f, 0, "Search selection");
     assert_eq!(f.app.code.cur.line, 2, "linewise Search selection should jump to the next occurrence");
 }
+
+#[test]
+fn menu_keyboard_submenu_nav_wheel_scroll_bookmark_cap_and_special_menus() {
+    let mut f = common::fixture("src/main.c");
+    f.wait_parsed();
+    f.render(W, H);
+
+    // 1. F10 cycles all 6 top-level menus forward and wraps back to File, and backward with Left.
+    f.key(KeyCode::F(10));
+    let expected = [
+        MenuBarItem::File,
+        MenuBarItem::Go,
+        MenuBarItem::Search,
+        MenuBarItem::View,
+        MenuBarItem::Tools,
+        MenuBarItem::Help,
+        MenuBarItem::File,
+    ];
+    for want in expected {
+        assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.bar == Some(want)));
+        f.key(KeyCode::Right);
+    }
+    f.key(KeyCode::Left);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.bar == Some(MenuBarItem::File)));
+
+    // 2. Keyboard 1-level submenu nav (Right opens, Down/Up/Home/End navigate, Left/Esc closes sub, wheel scrolls).
+    f.key(KeyCode::Right); // Go menu
+    let bm_idx = match &f.app.overlay {
+        Some(Overlay::ContextMenu(m)) => m
+            .entries
+            .iter()
+            .position(|e| matches!(e, MenuEntry::Submenu { label, .. } if label == "Bookmarks"))
+            .unwrap(),
+        _ => panic!("expected Go menu"),
+    };
+    if let Some(Overlay::ContextMenu(m)) = &mut f.app.overlay {
+        m.sel = bm_idx;
+    }
+    f.key(KeyCode::Right); // open Bookmarks submenu
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.sub.is_some()));
+    f.render(W, H);
+    let (sub_rect, _) = f.region(|t| matches!(t, HitTarget::ContextMenuList { depth: 1, .. }));
+    let sub_sel0 = match &f.app.overlay {
+        Some(Overlay::ContextMenu(m)) => m.sub.as_ref().unwrap().sel,
+        _ => unreachable!(),
+    };
+    f.wheel(true, sub_rect.x + 1, sub_rect.y);
+    f.key(KeyCode::End);
+    f.key(KeyCode::Home);
+    assert_eq!(
+        match &f.app.overlay {
+            Some(Overlay::ContextMenu(m)) => m.sub.as_ref().unwrap().sel,
+            _ => unreachable!(),
+        },
+        sub_sel0
+    );
+    f.key(KeyCode::Left); // closes submenu, keeps root Go menu open
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.sub.is_none() && m.bar == Some(MenuBarItem::Go)));
+    // Wheel on root menu steps root selection.
+    f.render(W, H);
+    let (root_rect, _) = f.region(|t| matches!(t, HitTarget::ContextMenuList { depth: 0, .. }));
+    let root_sel0 = match &f.app.overlay {
+        Some(Overlay::ContextMenu(m)) => m.sel,
+        _ => unreachable!(),
+    };
+    f.wheel(true, root_rect.x + 1, root_rect.y);
+    let root_sel1 = match &f.app.overlay {
+        Some(Overlay::ContextMenu(m)) => m.sel,
+        _ => unreachable!(),
+    };
+    assert_ne!(root_sel1, root_sel0, "wheel inside menu must step selection");
+    f.key(KeyCode::Esc);
+    assert!(f.app.overlay.is_none());
+
+    // 3. 26-bookmark cap warns cleanly when all a..=z slots are full.
+    let main_c = f.root.join("src/main.c");
+    for (i, ch) in ('a'..='z').enumerate() {
+        f.app.marks.insert(ch, srcscope::nav::jump_stack::Location { path: main_c.clone(), line: i, col: 0, top: 0 });
+    }
+    open_bar(&mut f, MenuBarItem::Go);
+    click_menu_label(&mut f, 0, "Bookmarks");
+    click_menu_label(&mut f, 1, "Add bookmark");
+    assert!(
+        f.app.toast.as_ref().is_some_and(|t| t.text.contains("all 26 bookmarks")),
+        "toast: {:?}",
+        f.app.toast.as_ref().map(|t| &t.text)
+    );
+
+    // 4. Special context menus: Welcome ("Workspace"), DefinitionPreview ("Preview"), Commit ("Commit"),
+    //    and full-screen `GraphJump` from `Space G` canvas context menu.
+    // Full-screen GraphJump from canvas context menu closes canvas and jumps cursor to focused node.
+    f.keys("5G");
+    f.app.code.cur.col = 14; // `helper`
+    f.keys("gc");
+    assert!(f.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 10));
+    f.keys(" G");
+    assert!(matches!(f.app.overlay, Some(Overlay::GraphCanvas(_))));
+    f.render(W, H);
+    // Focus `helper` (defined in `src/util.c`) before triggering Jump to symbol.
+    if let Some(helper_id) =
+        f.app.drawer.call_graph.graph.as_ref().and_then(|g| g.nodes.iter().find(|n| n.name == "helper").map(|n| n.id))
+    {
+        f.app.drawer.call_graph.canvas_focus = Some(helper_id);
+    }
+    let (canvas_r, _) = f.region(|t| matches!(t, HitTarget::GraphCanvas { full_screen: true, .. }));
+    // Right-click empty canvas corner so `canvas_focus` remains on `helper`.
+    f.right_click(canvas_r.right().saturating_sub(2), canvas_r.bottom().saturating_sub(2));
+    click_menu_label(&mut f, 0, "Jump to symbol");
+    assert!(f.app.overlay.is_none(), "GraphJump from full-screen canvas must close canvas");
+    assert_eq!(f.current_file(), "src/util.c");
+
+    // Commit drawer context menu -> Close drawer.
+    f.app.drawer.commit.open = true;
+    f.app.drawer.commit.title = "commit 1234567".into();
+    f.app.drawer.commit.lines = vec!["+hello".into()];
+    f.app.drawer.tab = Some(Tab::Commit);
+    f.app.layout.drawer = true;
+    f.render(W, H);
+    let (dr_r, _) = f.region(|t| *t == HitTarget::DrawerFrame);
+    f.right_click(dr_r.x + 2, dr_r.y + 1);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Commit"));
+    click_menu_label(&mut f, 0, "Close drawer");
+    assert!(!f.app.layout.drawer && !f.app.drawer.commit.open);
+
+    // DefinitionPreview context menu -> Close preview.
+    f.app.layout.preview = true;
+    f.render(W, H);
+    let (pv_r, _) = f.region(|t| *t == HitTarget::DefinitionPreview);
+    f.right_click(pv_r.x + 2, pv_r.y + 1);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Preview"));
+    click_menu_label(&mut f, 0, "Close preview");
+    assert!(!f.app.layout.preview);
+
+    // Welcome context menu ("Workspace") when no file buffer is open.
+    f.app.code.buf = None;
+    f.render(W, H);
+    let (cf_r, _) = f.region(|t| *t == HitTarget::CodeFrame);
+    f.right_click(cf_r.x + 4, cf_r.y + 2);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Workspace"));
+    f.key(KeyCode::Esc);
+}

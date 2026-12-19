@@ -287,6 +287,18 @@ fn modal_scrollbars_scroll_without_dismissal_and_respect_hover_routing() {
     let (p_r, p_sb) = find_sb(&f, |id| id == ScrollbarId::PickerList).expect("PickerList shows scrollbar");
     drag_v(&mut f, p_r.x, p_r.y + p_sb.thumb_offset, p_r.bottom() - 1);
     assert!(matches!(&f.app.overlay, Some(Overlay::Picker(p)) if p.sel == 0 && p.view_top == Some(p_sb.max_scroll)));
+    // Switch query to `long.rs` (already cached in buffers) so PickerPreview overflows and renders its scrollbar.
+    f.key(KeyCode::Esc);
+    f.keys(" f");
+    f.keys("long.rs");
+    assert!(f.pump(|a| matches!(&a.overlay, Some(Overlay::Picker(p)) if !p.busy && !p.items.is_empty()), 10));
+    f.render(W, H);
+    let (pp_r, pp_sb) = find_sb(&f, |id| id == ScrollbarId::PickerPreview).expect("PickerPreview shows scrollbar");
+    drag_v(&mut f, pp_r.x, pp_r.y + pp_sb.thumb_offset, pp_r.bottom() - 1);
+    assert!(
+        matches!(&f.app.overlay, Some(Overlay::Picker(p)) if p.preview_scroll > 0),
+        "dragging PickerPreview scrollbar must scroll preview without closing Picker"
+    );
     // Clicking Code scrollbar outside Picker cancels Picker.
     let (code_r, _) = find_sb(&f, |id| matches!(id, ScrollbarId::Code { .. })).unwrap();
     f.click(code_r.x, code_r.y);
@@ -445,4 +457,154 @@ fn scrollbars_toggle_via_command_view_menu_and_settings_persistence() {
     assert_eq!(*SettingField::ALL.last().unwrap(), SettingField::RepoAiConsent, "RepoAiConsent stays last");
     assert_eq!(app.layout.side_tab, SideTab::Files);
     app.shutdown();
+}
+
+#[test]
+fn remaining_scrollbar_ids_shift_drag_stale_md_and_narrow_autohide() {
+    let mut f = common::fixture("lib/long.rs");
+    f.wait_parsed();
+
+    // 1. `ScrollbarId::SidebarOutline`: 40 functions in a single C file -> Outline scrollbar drags `outline_top`.
+    let many_fns: String = (0..40).map(|i| format!("int outline_fn_{i:02}(void) {{ return {i}; }}\n")).collect();
+    common::write(&f.root, "src/many_fns.c", &many_fns);
+    f.app.open_path(&f.root.join("src/many_fns.c"), None, false);
+    f.wait_parsed();
+    f.app.layout.sidebar = true;
+    f.app.layout.side_tab = SideTab::Outline;
+    f.app.outline_sel = 0;
+    f.render(W, H);
+    let (out_r, out_sb) = find_sb(&f, |id| id == ScrollbarId::SidebarOutline).expect("Outline shows scrollbar");
+    drag_v(&mut f, out_r.x, out_r.y + out_sb.thumb_offset, out_r.bottom() - 1);
+    assert_eq!(f.app.outline_sel, 0);
+    assert_eq!(f.app.outline_top, Some(out_sb.max_scroll));
+
+    // 2. `ScrollbarId::DrawerGraphTree` & `ScrollbarId::GraphCanvas` (both full-screen Space G and tall drawer).
+    let mut chain = String::new();
+    for i in 0..16 {
+        chain.push_str(&format!("int leaf_{i:02}(void) {{ return {i}; }}\n"));
+    }
+    chain.push_str("int c3(void) { return leaf_00(); }\n");
+    chain.push_str("int c2(void) { return c3(); }\n");
+    chain.push_str("int c1(void) { return c2(); }\n");
+    chain.push_str("int root_caller(void) {\n    int s = c1();\n");
+    for i in 0..16 {
+        chain.push_str(&format!("    s += leaf_{i:02}();\n"));
+    }
+    chain.push_str("    return s;\n}\n");
+    common::write(&f.root, "src/big_graph.c", &chain);
+    f.key(KeyCode::Char(':'));
+    f.keys("reindex");
+    f.key(KeyCode::Enter);
+    assert!(f.pump(|a| !a.index_restarting() && common::index_done(a), 30));
+    f.app.open_path(&f.root.join("src/big_graph.c"), None, false);
+    f.wait_parsed();
+    f.app.layout.sidebar = false;
+    f.app.code.cur.line = 19; // `int root_caller(void)`
+    f.app.code.cur.col = 5;
+    f.keys("gc");
+    assert!(f.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 15));
+    // Increase depth so the 2D canvas spans 4 vertical layers (height > 18).
+    f.keys("++");
+    assert!(f.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 15));
+
+    // Drawer tree mode scrollbar (`ScrollbarId::DrawerGraphTree`).
+    f.app.layout.drawer_height = 10;
+    f.render(W, H);
+    let (gt_r, gt_sb) =
+        find_sb(&f, |id| id == ScrollbarId::DrawerGraphTree(Tab::CallGraph)).expect("DrawerGraphTree shows scrollbar");
+    drag_v(&mut f, gt_r.x, gt_r.y + gt_sb.thumb_offset, gt_r.bottom() - 1);
+    assert_eq!(f.app.drawer.call_graph.tree_top, Some(gt_sb.max_scroll));
+
+    // Drawer 2D canvas mode scrollbar (`ScrollbarId::GraphCanvas`) with tall drawer (height 18) and tall layout.
+    f.app.layout.drawer_height = 18;
+    f.render(W, 44);
+    f.keys("v");
+    f.app.drawer.call_graph.canvas_auto_center = false;
+    f.app.drawer.call_graph.canvas_pan = (0, 0);
+    f.render(W, 44);
+    let (dc_r, dc_sb) =
+        find_sb(&f, |id| id == ScrollbarId::GraphCanvas(Tab::CallGraph)).expect("Drawer GraphCanvas shows scrollbar");
+    drag_v(&mut f, dc_r.x, dc_r.y + dc_sb.thumb_offset, dc_r.bottom() - 1);
+    assert_eq!(f.app.drawer.call_graph.canvas_pan.1, dc_sb.max_scroll);
+
+    // Full-screen `Space G` 2D canvas scrollbar at short viewport height.
+    f.app.focus = Focus::Code;
+    f.keys(" G");
+    assert!(matches!(f.app.overlay, Some(Overlay::GraphCanvas(_))));
+    f.app.drawer.call_graph.canvas_auto_center = false;
+    f.app.drawer.call_graph.canvas_pan = (0, 0);
+    f.render(100, 12);
+    let (fc_r, fc_sb) = find_sb(&f, |id| id == ScrollbarId::GraphCanvas(Tab::CallGraph))
+        .expect("Full-screen GraphCanvas shows scrollbar");
+    drag_v(&mut f, fc_r.x, fc_r.y + fc_sb.thumb_offset, fc_r.bottom() - 1);
+    assert_eq!(f.app.drawer.call_graph.canvas_pan.1, fc_sb.max_scroll);
+    f.key(KeyCode::Esc);
+    f.app.layout.drawer = false;
+
+    // 3. `ScrollbarId::ContextMenu { depth: 1 }` on a tall Bookmarks submenu at 60x12.
+    let main_c = f.root.join("src/main.c");
+    for (i, ch) in ('a'..='o').enumerate() {
+        f.app.marks.insert(ch, srcscope::nav::jump_stack::Location { path: main_c.clone(), line: i, col: 0, top: 0 });
+    }
+    f.render(60, 12);
+    let (go_r, _) = f.region(|t| *t == HitTarget::MenuBar(MenuBarItem::Go));
+    f.click(go_r.x + 1, go_r.y);
+    f.render(60, 12);
+    let bm_idx = match &f.app.overlay {
+        Some(Overlay::ContextMenu(m)) => m
+            .entries
+            .iter()
+            .position(|e| matches!(e, MenuEntry::Submenu { label, .. } if label == "Bookmarks"))
+            .unwrap(),
+        _ => panic!("expected Go menu"),
+    };
+    if let Some(Overlay::ContextMenu(m)) = &mut f.app.overlay {
+        m.sel = bm_idx;
+    }
+    f.key(KeyCode::Right); // open Bookmarks submenu
+    f.render(60, 12);
+    let (sub_r, sub_sb) =
+        find_sb(&f, |id| id == ScrollbarId::ContextMenu { depth: 1 }).expect("tall submenu shows depth-1 scrollbar");
+    drag_v(&mut f, sub_r.x, sub_r.y + sub_sb.thumb_offset, sub_r.bottom() - 1);
+    assert!(
+        matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.sub.as_ref().is_some_and(|s| s.scroll == sub_sb.max_scroll)),
+        "depth-1 submenu scrollbar must scroll submenu"
+    );
+    f.key(KeyCode::Esc);
+    f.key(KeyCode::Esc);
+
+    // 4. Continuous `Shift+Click+Drag` thumb tracking on Code scrollbar.
+    f.app.open_path(&f.root.join("lib/long.rs"), None, false);
+    f.wait_parsed();
+    f.render(W, H);
+    let (sb_r, sb) = find_sb(&f, |id| matches!(id, ScrollbarId::Code { .. })).unwrap();
+    let mid_y = sb_r.y + sb_r.height / 2;
+    f.mouse(MouseEventKind::Down(MouseButton::Left), sb_r.x, mid_y, KeyModifiers::SHIFT);
+    let mid = f.app.code.top;
+    assert!(mid > 0 && mid < sb.max_scroll, "Shift+Click must jump partway (got {mid})");
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), sb_r.x, sb_r.bottom() - 1, KeyModifiers::SHIFT);
+    f.mouse(MouseEventKind::Up(MouseButton::Left), sb_r.x, sb_r.bottom() - 1, KeyModifiers::SHIFT);
+    assert_eq!(f.app.code.top, sb.max_scroll, "continuing drag after Shift+Click must reach max_scroll");
+
+    // 5. Stale `ScrollbarId::Markdown { rev }` drag aborts cleanly across file switch.
+    let md: String = (0..60).map(|i| format!("## Heading {i}\n\nBody text {i}.\n\n")).collect();
+    common::write(&f.root, "docs/stale.md", &md);
+    f.app.open_path(&f.root.join("docs/stale.md"), None, false);
+    assert!(f.app.is_markdown_preview());
+    f.render(W, H);
+    let (md_r, md_sb) = find_sb(&f, |id| matches!(id, ScrollbarId::Markdown { .. })).expect("MD scrollbar");
+    f.mouse(MouseEventKind::Down(MouseButton::Left), md_r.x, md_r.y + md_sb.thumb_offset, KeyModifiers::NONE);
+    f.app.open_path(&main_c, None, false);
+    f.mouse(MouseEventKind::Drag(MouseButton::Left), md_r.x, md_r.bottom() - 1, KeyModifiers::NONE);
+    f.mouse(MouseEventKind::Up(MouseButton::Left), md_r.x, md_r.bottom() - 1, KeyModifiers::NONE);
+    assert_eq!(f.app.code.md_scroll, 0, "stale Markdown rev drag must abort safely");
+
+    // 6. Narrow pane (`inner.width < MIN_SCROLLBAR_WIDTH`) auto-hides the scrollbar.
+    f.app.open_path(&f.root.join("lib/long.rs"), None, false);
+    f.wait_parsed();
+    f.render(8, H); // outer width 8 -> inner width 6 < 8 (MIN_SCROLLBAR_WIDTH)
+    assert!(
+        find_sb(&f, |id| matches!(id, ScrollbarId::Code { .. })).is_none(),
+        "narrow pane (<8 inner cols) must auto-hide scrollbar"
+    );
 }

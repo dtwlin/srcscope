@@ -746,4 +746,86 @@ mod tests {
         assert_eq!(h.sig, vec!["fn foo(x: i32) -> i32"]);
         assert!(h.doc.iter().any(|l| l.contains("Adds one.")));
     }
+
+    #[test]
+    fn proto_dos_and_malformed_framing_uri_locations_hover_and_progress() {
+        // 1. `read_message` framing guards: >4096 B header line, >32 headers, non-UTF-8, truncated, missing CL, bad CL, bad JSON.
+        let long_hdr = format!("X-Pad: {}\r\n\r\n", "a".repeat(MAX_HEADER_LINE_BYTES + 8));
+        assert!(read_message(&mut Cursor::new(long_hdr.as_bytes())).unwrap_err().to_string().contains("too long"));
+
+        let mut many_hdrs = String::new();
+        for i in 0..=MAX_HEADER_LINES {
+            many_hdrs.push_str(&format!("X-H{i}: 1\r\n"));
+        }
+        many_hdrs.push_str("\r\n");
+        assert!(read_message(&mut Cursor::new(many_hdrs.as_bytes())).unwrap_err().to_string().contains("too many"));
+
+        let bad_utf8: &[u8] = b"X-Bad: \xff\xfe\r\n\r\n";
+        assert!(read_message(&mut Cursor::new(bad_utf8)).unwrap_err().to_string().contains("non-UTF-8"));
+
+        assert!(
+            read_message(&mut Cursor::new(b"Content-Length: 2\r\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("truncated")
+        );
+        assert!(
+            read_message(&mut Cursor::new(b"X-Other: 1\r\n\r\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("missing Content-Length")
+        );
+        assert!(
+            read_message(&mut Cursor::new(b"Content-Length: abc\r\n\r\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("invalid Content-Length")
+        );
+        assert!(
+            read_message(&mut Cursor::new(b"Content-Length: 5\r\n\r\n{bad!"))
+                .unwrap_err()
+                .to_string()
+                .contains("invalid LSP JSON")
+        );
+
+        // 2. `uri_to_path` rejects remote authority, malformed % escapes, raw NUL; strips query/fragment.
+        assert_eq!(uri_to_path("file://attacker.com/etc/passwd"), None);
+        assert_eq!(uri_to_path("file:///tmp/bad%2"), None);
+        assert_eq!(uri_to_path("file:///tmp/bad%ZZ.rs"), None);
+        assert_eq!(uri_to_path("file:///tmp/raw\0nul.rs"), None);
+        assert_eq!(
+            uri_to_path("file:///tmp/a.rs?foo=1#L10").as_deref(),
+            Some(Path::new("/tmp/a.rs"))
+        );
+
+        // 3. `parse_locations_strict`: null -> Some([]), primitive -> None, invalid obj -> None, >MAX_LOCATIONS -> None.
+        assert_eq!(parse_locations_strict(&Value::Null), Some(Vec::new()));
+        assert_eq!(parse_locations_strict(&json!(42)), None);
+        assert_eq!(parse_locations_strict(&json!({"uri": "https://evil/a.rs"})), None);
+        let one_loc = json!({
+            "uri": "file:///tmp/a.rs",
+            "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}
+        });
+        assert_eq!(parse_locations_strict(&one_loc).unwrap().len(), 1);
+        let over_cap = Value::Array(vec![one_loc; MAX_LOCATIONS + 1]);
+        assert_eq!(parse_locations_strict(&over_cap), None);
+
+        // 4. UTF-32 reverse mapping, legacy MarkedString hover variants, and numeric progress tokens.
+        assert_eq!(lsp_col_to_byte("a漢😀z", 2, PositionEncoding::Utf32), "a漢".len());
+        let legacy_str = parse_hover(&json!({"contents": "plain doc"})).unwrap();
+        assert_eq!(legacy_str.doc, vec!["plain doc"]);
+        let legacy_arr = parse_hover(&json!({
+            "contents": [{"language": "c", "value": "int x;"}, "Extra detail"]
+        }))
+        .unwrap();
+        assert_eq!(legacy_arr.sig, vec!["int x;"]);
+        assert!(legacy_arr.doc.iter().any(|l| l.contains("Extra detail")));
+
+        let begin = parse_progress(&json!({"token": 42, "value": {"kind": "begin", "title": "Indexing", "percentage": 10}})).unwrap();
+        assert_eq!(begin.token, "42");
+        let rep = parse_progress(&json!({"token": 42, "value": {"kind": "report", "message": "half", "percentage": 50}})).unwrap();
+        assert!(matches!(rep.kind, ProgressKind::Report { percentage: Some(50), .. }));
+        let end = parse_progress(&json!({"token": 42, "value": {"kind": "end"}})).unwrap();
+        assert!(matches!(end.kind, ProgressKind::End { .. }));
+    }
 }

@@ -564,4 +564,88 @@ summary Version of a.c from working tree
         assert!(err.contains("timed out"), "{err}");
         assert!(t2.elapsed() < Duration::from_secs(2), "exited-parent grandchild hung for {:?}", t2.elapsed());
     }
+
+    #[test]
+    fn malicious_git_config_never_executes_and_option_like_filenames_and_truncation_are_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let marker = root.join("PWNED_BY_GIT_CONFIG");
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        // Track filenames beginning with `-` (`--help`, `-L1,1`) to verify `--` option separator.
+        std::fs::write(root.join("--help"), "line one\nline two\n").unwrap();
+        std::fs::write(root.join("-L1,1"), "alpha\nbeta\n").unwrap();
+        std::fs::write(root.join("big.txt"), (0..4_500).map(|i| format!("row {i}\n")).collect::<String>()).unwrap();
+        run(&["add", "--", "--help", "-L1,1", "big.txt"]);
+        run(&["commit", "-q", "-m", "initial commit"]);
+
+        // Plant malicious repo-local `.git/config` hooks that must ALL be neutralized by `-c` overrides.
+        let pwn = format!("sh -c 'touch {}'", marker.display());
+        let cfg_path = root.join(".git/config");
+        let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(&format!(
+            "\n[core]\n\tfsmonitor = {pwn}\n\tpager = {pwn}\n[diff]\n\texternal = {pwn}\n\ttextconv = {pwn}\n"
+        ));
+        std::fs::write(&cfg_path, cfg).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let blamed_help = blame_range(&root, "--help", 0, 1, &cancel).unwrap();
+        assert_eq!(blamed_help.len(), 2, "`--help` must be blamed as a literal filename");
+        let blamed_l = blame_range(&root, "-L1,1", 0, 1, &cancel).unwrap();
+        assert_eq!(blamed_l.len(), 2, "`-L1,1` must be blamed as a literal filename");
+
+        // `show_commit` on a >4000-line commit caps at MAX_SHOW_LINES and sets `truncated = true`.
+        let info = show_commit(&root, &blamed_help[0].1.sha, &cancel).unwrap();
+        assert!(info.truncated, "commit with >4000 lines must be marked truncated");
+        assert!(info.lines.len() <= MAX_SHOW_LINES);
+        assert!(!marker.exists(), "malicious .git/config command executed!");
+
+        // Untracked file & empty range & helper edge cases.
+        assert!(blame_range(&root, "a.rs", 5, 2, &cancel).unwrap().is_empty());
+        assert_eq!(blame_range(&root, "untracked.rs", 0, 0, &cancel).unwrap_err(), "file is not tracked by git");
+        assert_eq!(friendly_git_error(""), "git command failed");
+        assert!(!friendly_git_error("\x1b[31mboom\x1b[0m\nsecond").contains('\x1b'));
+
+        // `format_blame_cell` edge widths, CJK, ESC sanitization, and all `relative_age` buckets.
+        let now = 1_700_000_000i64;
+        assert_eq!(
+            format_blame_cell(
+                &BlameLine { sha: "a".repeat(40), author: "x".into(), timestamp: now, summary: "".into(), uncommitted: false },
+                now,
+                0
+            ),
+            ""
+        );
+        let future = BlameLine {
+            sha: "a".repeat(40),
+            author: "\x1b[31m日本語テスト".into(),
+            timestamp: now + 9999,
+            summary: "".into(),
+            uncommitted: false,
+        };
+        let c_cjk = format_blame_cell(&future, now, BLAME_GUTTER_WIDTH);
+        assert!(!c_cjk.contains('\x1b') && c_cjk.ends_with("now"), "{c_cjk:?}");
+        assert!(text::line_width(&c_cjk, 4) <= BLAME_GUTTER_WIDTH);
+        let narrow = format_blame_cell(&future, now, 3);
+        assert_eq!(narrow, "now");
+        assert_eq!(relative_age(now - 7200, now), "2h");
+        assert_eq!(relative_age(now - 86_400 * 5, now), "5d");
+        assert_eq!(relative_age(now - 86_400 * 65, now), "2mo");
+        assert_eq!(relative_age(now - 86_400 * 800, now), "2y");
+    }
 }

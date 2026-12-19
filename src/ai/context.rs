@@ -1371,38 +1371,47 @@ fn append_prioritized_callees(
         let cap = rem.min(2000);
         // Try exact LSP definition when ready and budget permits.
         let mut resolved = None;
-        if let Some((path, def_line)) = lsp.definition(&input.buf, c.line as usize, c.col as usize)
-            && !denylist.is_blocked(&path)
-            && let Ok(canon) = path.canonicalize()
-            && canon.starts_with(loader.root_canon())
-        {
-            let rel = rel_path(loader.root_canon(), &canon);
-            if is_safe_rel_path(&rel)
-                && !seen.contains(&(rel.clone(), def_line))
-                && !intel::is_c_header(&canon)
-                && let Some(tbuf) = loader.load(&rel, denylist, manifest)
-            {
-                let end = input
-                    .reader
-                    .as_ref()
-                    .and_then(|r| r.enclosing_symbol(&rel, def_line as u32).ok().flatten())
-                    .map(|s| s.end_line as usize)
-                    .unwrap_or_else(|| (def_line + 25).min(tbuf.line_count().saturating_sub(1)));
-                let pem = loader.pem_ranges(&rel, &tbuf, lsp.cancel);
-                if let Ok((snip, trunc)) = format_symbol_snippet(
-                    &tbuf,
-                    def_line,
-                    end,
-                    def_line,
-                    MAX_CALLEE_LINES,
-                    cap,
-                    &pem,
-                    &mut manifest.redacted_secrets,
-                    lsp.cancel,
-                ) {
-                    seen.insert((rel.clone(), def_line));
-                    let loc = format!("{rel}:{}-{}", def_line + 1, end + 1);
-                    resolved = Some((snip, "exact", loc, trunc));
+        if let Some((path, def_line)) = lsp.definition(&input.buf, c.line as usize, c.col as usize) {
+            if denylist.is_blocked(&path) {
+                manifest.denylisted_skipped += 1;
+                continue;
+            }
+            if let Ok(canon) = path.canonicalize() {
+                if !canon.starts_with(loader.root_canon()) {
+                    continue;
+                }
+                if denylist.is_blocked(&canon) {
+                    manifest.denylisted_skipped += 1;
+                    continue;
+                }
+                let rel = rel_path(loader.root_canon(), &canon);
+                if is_safe_rel_path(&rel)
+                    && !seen.contains(&(rel.clone(), def_line))
+                    && !intel::is_c_header(&canon)
+                    && let Some(tbuf) = loader.load(&rel, denylist, manifest)
+                {
+                    let end = input
+                        .reader
+                        .as_ref()
+                        .and_then(|r| r.enclosing_symbol(&rel, def_line as u32).ok().flatten())
+                        .map(|s| s.end_line as usize)
+                        .unwrap_or_else(|| (def_line + 25).min(tbuf.line_count().saturating_sub(1)));
+                    let pem = loader.pem_ranges(&rel, &tbuf, lsp.cancel);
+                    if let Ok((snip, trunc)) = format_symbol_snippet(
+                        &tbuf,
+                        def_line,
+                        end,
+                        def_line,
+                        MAX_CALLEE_LINES,
+                        cap,
+                        &pem,
+                        &mut manifest.redacted_secrets,
+                        lsp.cancel,
+                    ) {
+                        seen.insert((rel.clone(), def_line));
+                        let loc = format!("{rel}:{}-{}", def_line + 1, end + 1);
+                        resolved = Some((snip, "exact", loc, trunc));
+                    }
                 }
             }
         }

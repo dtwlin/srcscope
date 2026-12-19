@@ -64,8 +64,13 @@ fn absolutize(p: &Path, cwd: &Path) -> PathBuf {
 /// Finds the project root above `start`: nearest VCS marker, else nearest build marker,
 /// else `start`. Never returns the home directory or `/` (indexing those is never intended).
 pub fn discover_root(start: &Path) -> PathBuf {
-    let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
     let home = crate::config::home_dir().and_then(|h| h.canonicalize().ok());
+    discover_root_with_home(start, home.as_deref())
+}
+
+fn discover_root_with_home(start: &Path, home: Option<&Path>) -> PathBuf {
+    let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+    let home = home.and_then(|h| h.canonicalize().ok());
     let forbidden = |p: &Path| p.parent().is_none() || home.as_deref() == Some(p);
     for markers in [&VCS_MARKERS[..], &BUILD_MARKERS[..]] {
         for dir in start.ancestors() {
@@ -126,5 +131,63 @@ mod tests {
         std::fs::write(root.join("crate/Cargo.toml"), "").unwrap();
         assert_eq!(discover_root(&root.join("crate/src")), root);
         assert_eq!(rel_path(&root, &root.join("crate/src/lib.rs")), "crate/src/lib.rs");
+        assert_eq!(rel_path(&root, Path::new("/outside/file.rs")), "/outside/file.rs");
+    }
+
+    #[test]
+    fn root_discovery_skips_home_and_fs_root_and_uses_build_markers_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        // Place both VCS and build markers directly in fake `$HOME`.
+        std::fs::create_dir(home.join(".git")).unwrap();
+        std::fs::write(home.join("Cargo.toml"), "").unwrap();
+
+        let bare = home.join("scratch/sub");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(
+            discover_root_with_home(&bare, Some(&home)),
+            bare,
+            "must never walk up to $HOME even when $HOME has .git"
+        );
+
+        // BUILD_MARKERS-only fallback when no VCS marker exists below $HOME.
+        let pkg = home.join("pkg");
+        let deep = pkg.join("src/deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(pkg.join("go.mod"), "module x\n").unwrap();
+        assert_eq!(discover_root_with_home(&deep, Some(&home)), pkg);
+
+        // Passing `/` itself stays at `/` without panicking or walking out of bounds.
+        assert_eq!(discover_root_with_home(Path::new("/"), Some(&home)), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn resolve_target_handles_none_dir_with_line_zero_line_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/a.c"), "int x;\n").unwrap();
+
+        let none_t = resolve_target(None, &root.join("sub")).unwrap();
+        assert_eq!(none_t, Target { root: root.clone(), file: None, line: None, col: None });
+
+        // Directory with `:LINE` must error.
+        let err = resolve_target(Some("sub:10"), &root).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err:#}");
+
+        // `:0` is not a valid 1-based line, so it is treated as a literal filename (which doesn't exist).
+        assert!(resolve_target(Some("sub/a.c:0"), &root).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = root.join("pipe.c");
+            let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let err = resolve_target(Some("pipe.c"), &root).unwrap_err();
+            assert!(err.to_string().contains("not a regular file or directory"), "{err:#}");
+        }
     }
 }
