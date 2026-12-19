@@ -169,7 +169,11 @@ pub fn compute_menu_rect(area: Rect, anchor_x: u16, anchor_y: u16, entries: &[Me
 /// no contextual menu (such as modal overlays).
 pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&'static str, Vec<MenuEntry>)> {
     let entries = match target {
-        HitTarget::MarkdownBody { .. } | HitTarget::CodeModeBadge | HitTarget::CodeFrame
+        HitTarget::MarkdownBody { .. }
+        | HitTarget::CodeModeBadge
+        | HitTarget::CodeFrame
+        | HitTarget::CodeText { .. }
+        | HitTarget::Sticky { .. }
             if app.is_markdown_preview() =>
         {
             (
@@ -198,7 +202,11 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 act("Open in $EDITOR", "Space E", Action::Edit),
             ],
         ),
-        HitTarget::CodeText { .. } | HitTarget::Sticky { .. } | HitTarget::CodeFrame | HitTarget::CodeModeBadge
+        HitTarget::CodeText { .. }
+        | HitTarget::Sticky { .. }
+        | HitTarget::CodeFrame
+        | HitTarget::CodeModeBadge
+        | HitTarget::MarkdownBody { .. }
             if app.code.buf.is_some() =>
         {
             let mut v = Vec::new();

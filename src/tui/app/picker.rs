@@ -185,9 +185,10 @@ impl App {
                 let items: Vec<PickItem> = links
                     .iter()
                     .map(|e| {
-                        let dest_clean = crate::text::sanitize_inline(&e.dest);
+                        let label = crate::tui::render::clip(&e.label, 128);
+                        let dest_clean = crate::tui::render::clip(&crate::text::sanitize_inline(&e.dest), 160);
                         PickItem {
-                            label: e.label.clone(),
+                            label,
                             detail: format!("{dest_clean}  L{}", e.source_line + 1),
                             path: None,
                             pos: None,

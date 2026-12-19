@@ -322,7 +322,7 @@ fn git_blame_gutter_and_commit_viewer_end_to_end() {
         .hits
         .iter()
         .find_map(|r| match r.target {
-            HitTarget::CodeText { gutter } => Some(gutter),
+            HitTarget::CodeText { gutter, .. } => Some(gutter),
             _ => None,
         })
         .unwrap();
@@ -338,7 +338,7 @@ fn git_blame_gutter_and_commit_viewer_end_to_end() {
         .hits
         .iter()
         .find_map(|r| match r.target {
-            HitTarget::CodeText { gutter } => Some(gutter),
+            HitTarget::CodeText { gutter, .. } => Some(gutter),
             _ => None,
         })
         .unwrap();

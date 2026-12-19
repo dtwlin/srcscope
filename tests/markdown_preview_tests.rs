@@ -365,6 +365,7 @@ second notes body
         modifiers: KeyModifiers::NONE,
     })));
     assert_eq!(app.code.cur.line, 12, "#notes-1 must jump to the second '## Notes' heading (line 12)");
+    draw(&mut app, 120, 30);
 
     // 2) Click `docs/guide.md#deep-section` -> opens `docs/guide.md` scrolled to Deep Section; Ctrl-o returns.
     let guide_col = row_plain.find("Guide").unwrap() as u16;
@@ -438,4 +439,392 @@ second notes body
     send_keys(&mut app, "gf");
     assert!(app.overlay.is_none(), "no-link file must not open empty picker");
     assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("no links in this document")));
+}
+
+#[test]
+fn right_click_markdown_preview_focuses_code_before_copy_path() {
+    let (_ws, _data, mut app, _rx) = make_md_app(
+        &[("README.md", "# Hello\n\nBody.\n"), ("src/main.rs", "fn main() {}\n")],
+        "README.md",
+        Config::default(),
+        None,
+    );
+    draw(&mut app, 120, 30);
+    // Focus Sidebar and select another entry (`src`).
+    app.focus = Focus::Sidebar;
+    app.layout.side_tab = SideTab::Files;
+    app.tree.sel = 0;
+
+    let body =
+        app.hits.iter().rev().find(|r| matches!(r.target, HitTarget::MarkdownBody { .. })).expect("MarkdownBody").rect;
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        column: body.x + 4,
+        row: body.y + 1,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert_eq!(app.focus, Focus::Code, "right-clicking MarkdownBody must focus Code");
+
+    // Activate "Copy file path" in the context menu.
+    let copy_idx = match &app.overlay {
+        Some(Overlay::ContextMenu(m)) => {
+            m.entries.iter().position(|e| matches!(e, MenuEntry::Item { label, .. } if *label == "Copy file path"))
+        }
+        _ => None,
+    }
+    .expect("Copy file path entry");
+    if let Some(Overlay::ContextMenu(m)) = &mut app.overlay {
+        m.sel = copy_idx;
+    }
+    send_key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.clipboard_request.take().as_deref(),
+        Some("README.md"),
+        "Copy file path from Markdown context menu must copy README.md, not Sidebar selection"
+    );
+}
+
+#[test]
+fn raw_mode_never_applies_stale_rendered_search_coordinates() {
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.toml");
+    let md = "# Title\n\nline with **needle** here\n";
+    let (_ws, _data, mut app, _rx) = make_md_app(
+        &[("README.md", md), ("other.rs", "fn other() {}\n")],
+        "README.md",
+        Config::default(),
+        Some(cfg_path),
+    );
+    draw(&mut app, 120, 30);
+    // Search in Preview mode -> `rendered_width == Some(...)`.
+    send_keys(&mut app, "/needle");
+    send_key(&mut app, KeyCode::Enter);
+    assert!(app.search.as_ref().is_some_and(|s| s.rendered_width.is_some()));
+
+    // Disable `markdown_preview` in Settings, switch away, and `Ctrl-o` back (same cached `buf.rev`).
+    send_keys(&mut app, ":settings");
+    send_key(&mut app, KeyCode::Enter);
+    let idx = SettingField::ALL.iter().position(|&f| f == SettingField::MarkdownPreview).unwrap();
+    for _ in 0..idx {
+        send_key(&mut app, KeyCode::Char('j'));
+    }
+    send_key(&mut app, KeyCode::Char(' '));
+    app.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let other = app.root.join("other.rs");
+    app.open_path(&other, None, true);
+    app.handle_key(crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+
+    assert!(!app.is_markdown_preview(), "reopened README.md should now be Raw");
+    // Before draw refreshes search, Raw `search_position()` must never collide with rendered coords.
+    app.code.cur = srcscope::tui::view::Cursor::new(
+        app.search.as_ref().unwrap().matches[0].0,
+        app.search.as_ref().unwrap().matches[0].1,
+    );
+    assert_eq!(app.search_position(), None, "Raw search_position must ignore rendered_width=Some matches");
+
+    // Drawing in Raw mode refreshes search to Raw coordinates cleanly.
+    draw(&mut app, 120, 30);
+    let s = app.search.as_ref().unwrap();
+    assert!(s.rendered_width.is_none(), "draw_code Raw must refresh search to raw coordinates");
+    assert_eq!(s.matches, vec![(2, 12, 18)]);
+}
+
+#[test]
+fn follow_markdown_link_does_not_apply_fragment_after_failed_or_binary_open() {
+    let md = "# Top\n\n[Locked](locked.md#keephere) [Bin](bin.md#missing)\n\n## KeepHere\n\nStay away.\n";
+    let (_ws, _data, mut app, _rx) = make_md_app(&[("README.md", md)], "README.md", Config::default(), None);
+    std::fs::write(app.root.join("bin.md"), b"\x00\x01\x02binary").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = app.root.join("locked.md");
+        std::fs::write(&locked, "# Secret\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        draw(&mut app, 120, 30);
+        send_keys(&mut app, "gf");
+        send_keys(&mut app, "Locked");
+        send_key(&mut app, KeyCode::Enter);
+
+        // Must stay on README.md, NOT jump to README.md's `#KeepHere`, and keep the open-error toast.
+        assert!(app.code.buf.as_ref().unwrap().path.ends_with("README.md"));
+        assert_eq!(app.code.cur.line, 0, "failed open_path must not jump inside previous document");
+        let msg = app.toast.as_ref().map(|t| t.text.as_str()).unwrap_or("");
+        assert!(!msg.contains("heading not found"), "error toast overwritten by fragment check: {msg:?}");
+
+        // Restore permissions so TempDir cleanup succeeds cleanly.
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600));
+    }
+
+    // Binary target with `#missing` must not emit a spurious "heading not found" warning.
+    draw(&mut app, 120, 30);
+    app.toast = None;
+    send_keys(&mut app, "gf");
+    send_keys(&mut app, "Bin");
+    send_key(&mut app, KeyCode::Enter);
+    assert!(app.code.buf.as_ref().unwrap().path.ends_with("bin.md"));
+    let msg = app.toast.as_ref().map(|t| t.text.as_str()).unwrap_or("");
+    assert!(!msg.contains("heading not found"), "binary .md must not run heading lookup: {msg:?}");
+}
+
+#[test]
+fn stale_markdown_body_hits_ignored_across_file_switch_reload_resize_and_toggle() {
+    let index_md = "[Guide](sub/guide.md)\n";
+    let guide_md = "# Guide\n\nArrived!\n";
+    let (_ws, _data, mut app, _rx) = make_md_app(
+        &[("docs/index.md", index_md), ("docs/sub/guide.md", guide_md)],
+        "docs/index.md",
+        Config::default(),
+        None,
+    );
+    draw(&mut app, 120, 30);
+    let (body_rect, margin_x) = app
+        .hits
+        .iter()
+        .rev()
+        .find_map(|r| match r.target {
+            HitTarget::MarkdownBody { margin_x, .. } => Some((r.rect, margin_x)),
+            _ => None,
+        })
+        .expect("MarkdownBody region");
+    let click_link = crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: body_rect.x + margin_x + 1,
+        row: body_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+
+    // 1) Double-click burst without redraw: Click 1 opens `docs/sub/guide.md` & clears md_cache;
+    //    Click 2 must NOT re-follow `sub/guide.md` relative to `docs/sub/`.
+    app.handle_event(AppEvent::Input(click_link.clone()));
+    assert!(app.code.buf.as_ref().unwrap().path.ends_with("docs/sub/guide.md"));
+    app.toast = None;
+    app.handle_event(AppEvent::Input(click_link.clone()));
+    assert!(app.code.buf.as_ref().unwrap().path.ends_with("docs/sub/guide.md"));
+    assert!(app.toast.is_none(), "stale second click must not fire toast: {:?}", app.toast.as_ref().map(|t| &t.text));
+
+    // 2) FocusGained reload burst: edit `docs/index.md` on disk removing the link, fire
+    //    FocusGained + click before redraw -> stale rev must ignore old link.
+    let idx_path = app.root.join("docs/index.md");
+    app.open_path(&idx_path, None, false);
+    draw(&mut app, 120, 30);
+    std::fs::write(&idx_path, "Plain text only — link removed!\n").unwrap();
+    app.handle_event(AppEvent::Input(crossterm::event::Event::FocusGained));
+    app.handle_event(AppEvent::Input(click_link.clone()));
+    assert!(app.code.buf.as_ref().unwrap().path.ends_with("docs/index.md"), "reloaded file must ignore ghost link");
+
+    // 3) Resize + click burst: restore link, render, fire Resize + click before redraw -> ignored.
+    std::fs::write(&idx_path, index_md).unwrap();
+    app.handle_event(AppEvent::Input(crossterm::event::Event::FocusGained));
+    draw(&mut app, 120, 30);
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Resize(50, 20)));
+    app.handle_event(AppEvent::Input(click_link));
+    assert!(app.code.buf.as_ref().unwrap().path.ends_with("docs/index.md"), "post-resize stale click must be ignored");
+
+    // 4) Mode toggle (Preview -> Raw) + wheel burst before redraw scrolls Raw `code.top`, not `md_scroll`.
+    let long_md = (0..80).map(|i| format!("Line {i}\n")).collect::<String>();
+    std::fs::write(&idx_path, &long_md).unwrap();
+    app.handle_event(AppEvent::Input(crossterm::event::Event::FocusGained));
+    draw(&mut app, 120, 30);
+    send_keys(&mut app, " M");
+    assert!(!app.is_markdown_preview());
+    let wheel_down = crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: body_rect.x + 4,
+        row: body_rect.y + 2,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_event(AppEvent::Input(wheel_down));
+    assert!(app.code.top > 0, "wheel after Preview->Raw toggle before redraw must scroll raw code.top");
+    assert_eq!(app.code.md_scroll, 0, "wheel after Preview->Raw must not mutate md_scroll");
+}
+
+#[test]
+fn round6_stale_raw_hits_and_drag_blocked_in_preview_and_menus_match_mode() {
+    let mut md = String::from("# Intro\n\n[Top](README.md)\n\n");
+    for i in 0..80 {
+        md.push_str(&format!("Paragraph line {i} with searchable content.\n\n"));
+    }
+    let (_ws, _data, mut app, _rx) = make_md_app(&[("README.md", &md)], "README.md", Config::default(), None);
+    draw(&mut app, 120, 30);
+
+    // Switch to Raw mode and draw so `hits` contains `HitTarget::CodeText`.
+    send_keys(&mut app, " M");
+    assert!(!app.is_markdown_preview());
+    draw(&mut app, 120, 30);
+    let code_rect =
+        app.hits.iter().rev().find(|r| matches!(r.target, HitTarget::CodeText { .. })).expect("CodeText region").rect;
+    let cx = code_rect.x + 8;
+    let cy = code_rect.y + 3;
+
+    // Toggle Raw -> Preview WITHOUT redrawing; stale `CodeText` region is still in `app.hits`.
+    send_keys(&mut app, " M");
+    assert!(app.is_markdown_preview());
+    let pending_before = app.code.md_pending_line;
+
+    // 1. Left-click + drag on stale `CodeText` must NOT create a drag or invisible VISUAL selection.
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: cx,
+        row: cy,
+        modifiers: KeyModifiers::NONE,
+    })));
+    draw(&mut app, 120, 30);
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        column: cx + 6,
+        row: cy + 2,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert!(app.code.visual.is_none(), "stale CodeText click/drag must not create VISUAL state in Preview");
+
+    // 2. Back to Raw, redraw, toggle Raw -> Preview without redrawing, test wheel + right-click.
+    send_keys(&mut app, " M");
+    draw(&mut app, 120, 30);
+    let raw_top_before = app.code.top;
+    let raw_left_before = app.code.left;
+    send_keys(&mut app, " M");
+    assert!(app.is_markdown_preview());
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollDown,
+        column: cx,
+        row: cy,
+        modifiers: KeyModifiers::NONE,
+    })));
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollRight,
+        column: cx,
+        row: cy,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert_eq!(app.code.top, raw_top_before, "stale CodeText vertical wheel must not mutate raw code.top in Preview");
+    assert_eq!(app.code.left, raw_left_before, "stale CodeText horizontal wheel must not mutate raw code.left");
+    assert_eq!(app.code.md_pending_line, pending_before, "stale wheel must not clobber md_pending_line");
+
+    // Right-click stale `CodeText` in Preview must open the "Markdown" menu (not "Code").
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        column: cx,
+        row: cy,
+        modifiers: KeyModifiers::NONE,
+    })));
+    let menu_screen = draw(&mut app, 120, 30);
+    assert!(menu_screen.contains("Show raw Markdown"), "expected Markdown menu, got:\n{menu_screen}");
+    send_key(&mut app, KeyCode::Esc);
+
+    // 3. Draw in Preview (recording `MarkdownBody`), toggle Preview -> Raw without redrawing,
+    //    and right-click stale `MarkdownBody`: must open "Code" menu (not "Workspace").
+    draw(&mut app, 120, 30);
+    let body_rect = app
+        .hits
+        .iter()
+        .rev()
+        .find(|r| matches!(r.target, HitTarget::MarkdownBody { .. }))
+        .expect("MarkdownBody region")
+        .rect;
+    send_keys(&mut app, " M");
+    assert!(!app.is_markdown_preview());
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
+        column: body_rect.x + 4,
+        row: body_rect.y + 2,
+        modifiers: KeyModifiers::NONE,
+    })));
+    let raw_menu = draw(&mut app, 120, 30);
+    assert!(raw_menu.contains("Show Markdown preview"), "expected Code menu, got:\n{raw_menu}");
+    send_key(&mut app, KeyCode::Esc);
+
+    // 4. Starting a raw drag then opening an overlay must abort the drag on subsequent Drag events.
+    draw(&mut app, 120, 30);
+    let code_rect =
+        app.hits.iter().rev().find(|r| matches!(r.target, HitTarget::CodeText { .. })).expect("CodeText region").rect;
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: code_rect.x + 8,
+        row: code_rect.y + 1,
+        modifiers: KeyModifiers::NONE,
+    })));
+    send_key(&mut app, KeyCode::F(1)); // open Help overlay
+    app.handle_event(AppEvent::Input(crossterm::event::Event::Mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+        column: code_rect.x + 15,
+        row: code_rect.y + 3,
+        modifiers: KeyModifiers::NONE,
+    })));
+    assert!(app.code.visual.is_none(), "drag behind a modal overlay must be aborted");
+}
+
+#[test]
+fn round6_pending_line_and_stale_cache_do_not_clobber_search_motions_or_toggle() {
+    let mut doc_a = String::from("# Overview\n\nAlpha top marker.\n\n");
+    for i in 1..=160 {
+        doc_a.push_str(&format!("Section paragraph {i} body text.\n\n"));
+    }
+    let mut doc_b = String::from("# Second Doc\n\n");
+    for i in 1..=160 {
+        doc_b.push_str(&format!("Second doc paragraph {i}.\n\n"));
+    }
+    let (ws, _data, mut app, _rx) = make_md_app(&[("A.md", &doc_a), ("B.md", &doc_b)], "A.md", Config::default(), None);
+    draw(&mut app, 120, 30);
+
+    // 1. Set a pending jump to line 150 without redrawing, then search for "Alpha" (line 2).
+    send_keys(&mut app, ":150");
+    send_key(&mut app, KeyCode::Enter);
+    assert!(app.code.md_pending_line.is_some());
+    send_keys(&mut app, "/Alpha");
+    send_key(&mut app, KeyCode::Enter);
+    assert!(app.code.md_pending_line.is_none(), "search_step must clear stale md_pending_line");
+    draw(&mut app, 120, 30);
+    assert!(app.code.md_scroll < 10, "draw must not snap back to stale line 150; md_scroll={}", app.code.md_scroll);
+
+    // 2. Set a pending jump to line 150 without redrawing, then press `gg`: must stay at top.
+    send_keys(&mut app, ":150");
+    send_key(&mut app, KeyCode::Enter);
+    send_keys(&mut app, "gg");
+    assert!(app.code.md_pending_line.is_none(), "gg must clear stale md_pending_line");
+    draw(&mut app, 120, 30);
+    assert_eq!(app.code.md_scroll, 0, "gg must stay at row 0 after draw");
+
+    // 3. Pending jump to line 150 without redrawing, then toggle Preview -> Raw: must keep ~line 150.
+    send_keys(&mut app, ":150");
+    send_key(&mut app, KeyCode::Enter);
+    send_keys(&mut app, " M");
+    assert!(!app.is_markdown_preview());
+    assert_eq!(app.code.cur.line, 149, "Preview->Raw must preserve unconsumed md_pending_line");
+
+    // 4. Open B.md (`md_cache` cleared) and immediately press `G` before draw: must scroll to bottom.
+    let doc_b_path = ws.path().canonicalize().unwrap().join("B.md");
+    assert!(app.open_path(&doc_b_path, None, true));
+    assert!(app.is_markdown_preview());
+    send_keys(&mut app, "G");
+    assert!(app.code.md_scroll > 50, "G before first draw must populate md_cache; md_scroll={}", app.code.md_scroll);
+    assert!(app.code.cur.line > 50, "G before first draw must sync cur.line; cur={}", app.code.cur.line);
+}
+
+#[test]
+fn round6_same_file_reopen_resets_scroll_and_clamps_pending_line() {
+    let mut md = String::from("# Top\n\n");
+    for i in 1..=120 {
+        md.push_str(&format!("Paragraph {i} content.\n\n"));
+    }
+    md.push_str("[Back to top](README.md)\n");
+    let (ws, _data, mut app, _rx) = make_md_app(&[("README.md", &md)], "README.md", Config::default(), None);
+    let readme = ws.path().canonicalize().unwrap().join("README.md");
+    draw(&mut app, 120, 30);
+    send_keys(&mut app, "G");
+    draw(&mut app, 120, 30);
+    assert!(app.code.md_scroll > 50);
+    assert!(app.code.cur.line > 50);
+
+    // Reopening the same file with `at == None` (like `[Back to top](README.md)`) must reset both
+    // `cur` and `md_scroll` to 0 and clear any pending line.
+    assert!(app.open_path(&readme, None, true));
+    assert_eq!(app.code.cur.line, 0);
+    assert_eq!(app.code.md_scroll, 0, "same-file reopen with at=None must reset md_scroll to 0");
+    assert!(app.code.md_pending_line.is_none());
+
+    // Opening with an out-of-bounds target cursor must store the clamped line in `md_pending_line`.
+    let last_line = app.code.buf.as_ref().unwrap().line_count() - 1;
+    assert!(app.open_path(&readme, Some(srcscope::tui::view::Cursor::new(999_999, 0)), false));
+    assert_eq!(app.code.md_pending_line, Some(last_line), "md_pending_line must be clamped to buf.line_count() - 1");
 }

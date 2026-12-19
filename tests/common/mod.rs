@@ -172,7 +172,7 @@ impl Fixture {
     /// Screen cell showing buffer position `(line, byte col)` (ASCII lines, no scroll).
     pub fn code_cell(&self, line: usize, col: usize) -> (u16, u16) {
         let (rect, t) = self.region(|t| matches!(t, HitTarget::CodeText { .. }));
-        let HitTarget::CodeText { gutter } = t else { unreachable!() };
+        let HitTarget::CodeText { gutter, .. } = t else { unreachable!() };
         let x = rect.x + gutter + (col - self.app.code.left) as u16;
         let y = rect.y + (line - self.app.code.top) as u16;
         (x, y)

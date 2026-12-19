@@ -31,14 +31,17 @@ pub enum HitTarget {
     MarkdownBody {
         max_scroll: usize,
         margin_x: u16,
+        rev: u64,
     },
     /// Code text rows; `gutter` columns of line numbers precede the text.
     CodeText {
         gutter: u16,
+        rev: u64,
     },
     /// A sticky scope header showing `line`.
     Sticky {
         line: usize,
+        rev: u64,
     },
     SidebarFrame,
     SidebarTab(SideTab),
@@ -244,30 +247,50 @@ impl App {
 
     // ----- wheel -----------------------------------------------------------------------
 
+    fn raw_code_rev_matches(&self, rev: u64) -> bool {
+        !self.is_markdown_preview() && self.code.buf.as_ref().is_some_and(|b| b.rev == rev && !b.binary && !b.too_large)
+    }
+
     fn wheel(&mut self, hit: Option<Region>, delta: isize) {
         let Some(r) = hit else { return };
         match r.target {
-            HitTarget::MarkdownBody { max_scroll, .. } => self.scroll_markdown_lines(max_scroll, delta),
-            HitTarget::CodeFrame if self.is_markdown_preview() => {
+            HitTarget::MarkdownBody { max_scroll, rev, .. }
+                if self.is_markdown_preview()
+                    && self.code.md_pending_line.is_none()
+                    && self.code.buf.as_ref().is_some_and(|b| b.rev == rev)
+                    && self.code.md_cache.rev() == rev =>
+            {
+                self.scroll_markdown_lines(max_scroll, delta)
+            }
+            HitTarget::CodeFrame | HitTarget::CodeModeBadge if self.is_markdown_preview() => {
+                if self.code.md_pending_line.is_some() {
+                    return;
+                }
+                let cur_rev = self.code.buf.as_ref().map(|b| b.rev);
                 let max = self
                     .last_frame(|t| match t {
-                        HitTarget::MarkdownBody { max_scroll, .. } => Some(max_scroll),
+                        HitTarget::MarkdownBody { max_scroll, rev, .. } if Some(rev) == cur_rev => Some(max_scroll),
                         _ => None,
                     })
-                    .unwrap_or(0);
-                self.scroll_markdown_lines(max, delta);
+                    .or_else(|| {
+                        (Some(self.code.md_cache.rev()) == cur_rev)
+                            .then(|| self.code.md_cache.total_lines().saturating_sub(self.code.rows.max(1)))
+                    });
+                if let Some(max) = max {
+                    self.scroll_markdown_lines(max, delta);
+                }
             }
-            HitTarget::CodeModeBadge if self.is_markdown_preview() => {
-                let max = self
-                    .last_frame(|t| match t {
-                        HitTarget::MarkdownBody { max_scroll, .. } => Some(max_scroll),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                self.scroll_markdown_lines(max, delta);
+            HitTarget::MarkdownBody { .. } | HitTarget::CodeText { .. } | HitTarget::Sticky { .. }
+                if self.is_markdown_preview() => {}
+            HitTarget::CodeText { rev, .. } | HitTarget::Sticky { rev, .. } | HitTarget::MarkdownBody { rev, .. } => {
+                if self.raw_code_rev_matches(rev) {
+                    self.scroll_code_lines(delta);
+                }
             }
-            HitTarget::CodeFrame | HitTarget::CodeModeBadge | HitTarget::CodeText { .. } | HitTarget::Sticky { .. } => {
-                self.scroll_code_lines(delta)
+            HitTarget::CodeFrame | HitTarget::CodeModeBadge => {
+                if self.code.buf.as_ref().is_some_and(|b| !b.binary && !b.too_large) {
+                    self.scroll_code_lines(delta);
+                }
             }
             HitTarget::SidebarFrame | HitTarget::SidebarTab(_) | HitTarget::SidebarList { .. } => {
                 match self.layout.side_tab {
@@ -311,7 +334,12 @@ impl App {
 
     fn wheel_cols(&mut self, hit: Option<Region>, delta: isize) {
         match hit.map(|r| r.target) {
-            Some(HitTarget::CodeFrame | HitTarget::CodeText { .. } | HitTarget::Sticky { .. }) => {
+            Some(HitTarget::CodeFrame)
+                if !self.is_markdown_preview() && self.code.buf.as_ref().is_some_and(|b| !b.binary && !b.too_large) =>
+            {
+                self.scroll_code_cols(delta);
+            }
+            Some(HitTarget::CodeText { rev, .. } | HitTarget::Sticky { rev, .. }) if self.raw_code_rev_matches(rev) => {
                 self.scroll_code_cols(delta);
             }
             Some(HitTarget::GraphCanvas { tab, .. }) => self.drawer.graph_mut(tab).pan_by(delta, 0),
@@ -322,13 +350,16 @@ impl App {
     /// Scrolls the Markdown preview body by `delta` rendered rows and keeps `code.cur.line`
     /// synced to the top visible source line.
     fn scroll_markdown_lines(&mut self, max_scroll: usize, delta: isize) {
+        self.code.md_pending_line = None;
         let next = if delta >= 0 {
             self.code.md_scroll.saturating_add(delta as usize).min(max_scroll)
         } else {
-            self.code.md_scroll.saturating_sub(delta.unsigned_abs())
+            self.code.md_scroll.min(max_scroll).saturating_sub(delta.unsigned_abs())
         };
         self.code.md_scroll = next;
-        if let Some(buf) = &self.code.buf {
+        if let Some(buf) = &self.code.buf
+            && self.code.md_cache.rev() == buf.rev
+        {
             let src = self.code.md_cache.source_line_for_row(next).min(buf.line_count().saturating_sub(1));
             self.code.cur = Cursor::new(src, 0);
         }
@@ -386,10 +417,15 @@ impl App {
                 self.focus = Focus::Code;
                 self.toggle_markdown_preview(None);
             }
-            HitTarget::MarkdownBody { margin_x, .. } => {
+            HitTarget::MarkdownBody { margin_x, rev, .. } => {
                 self.focus = Focus::Code;
                 let rel_x = x.saturating_sub(r.rect.x);
-                if rel_x >= margin_x {
+                if self.is_markdown_preview()
+                    && self.code.md_pending_line.is_none()
+                    && self.code.buf.as_ref().is_some_and(|b| b.rev == rev)
+                    && self.code.md_cache.rev() == rev
+                    && rel_x >= margin_x
+                {
                     let col = usize::from(rel_x - margin_x);
                     let row = self.code.md_scroll.saturating_add(r.row(y));
                     if let Some(dest) = self.code.md_cache.link_at(row, col).map(str::to_string) {
@@ -397,25 +433,29 @@ impl App {
                     }
                 }
             }
-            HitTarget::CodeText { gutter } => {
+            HitTarget::CodeText { gutter, rev } => {
                 self.focus = Focus::Code;
+                if !self.raw_code_rev_matches(rev) {
+                    return;
+                }
                 let Some(pos) = self.code_pos(r.rect, gutter, x, y) else { return };
                 self.code.cur = pos;
                 self.code.want_x = None;
                 self.code.visual = None;
                 if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
                     self.goto_definition(false);
-                } else if let Some(rev) = self.code.buf.as_ref().map(|b| b.rev) {
+                } else {
                     self.drag = Some(DragState::Code { anchor: pos, rect: r.rect, gutter, rev });
                 }
             }
-            HitTarget::Sticky { line } => {
+            HitTarget::Sticky { line, rev } => {
                 self.focus = Focus::Code;
+                if !self.raw_code_rev_matches(rev) {
+                    return;
+                }
                 if let Some(buf) = self.code.buf.clone() {
                     self.record_jump();
                     self.code.visual = None;
-                    // The region is from the last frame; the buffer may have been reloaded
-                    // (and shrunk) by an event handled since.
                     let line = line.min(buf.line_count().saturating_sub(1));
                     self.code.cur = view::clamp(&buf, Cursor::new(line, view::first_non_blank(&buf, line)));
                     self.code.want_x = None;
@@ -552,7 +592,7 @@ impl App {
         let Some(drag) = self.drag else { return };
         match drag {
             DragState::Code { anchor, rect, gutter, rev } => {
-                if self.code.buf.as_ref().map(|b| b.rev) != Some(rev) {
+                if self.overlay.is_some() || !self.raw_code_rev_matches(rev) {
                     self.drag = None;
                     return;
                 }
@@ -576,6 +616,10 @@ impl App {
                 self.dirty = true;
             }
             DragState::Canvas { tab, last_x, last_y } => {
+                if self.overlay.as_ref().is_some_and(|o| !matches!(o, Overlay::GraphCanvas(_))) {
+                    self.drag = None;
+                    return;
+                }
                 let dx = last_x as isize - x as isize;
                 let dy = last_y as isize - y as isize;
                 self.drag = Some(DragState::Canvas { tab, last_x: x, last_y: y });
@@ -707,9 +751,11 @@ impl App {
         let mut on_selection = false;
         self.ai.input_focused = false;
         match r.target {
-            HitTarget::CodeText { gutter } => {
+            HitTarget::CodeText { gutter, rev } => {
                 self.focus = Focus::Code;
-                if let Some(pos) = self.code_pos(r.rect, gutter, x, y) {
+                if self.raw_code_rev_matches(rev)
+                    && let Some(pos) = self.code_pos(r.rect, gutter, x, y)
+                {
                     if self.cursor_in_visual(pos) {
                         on_selection = true;
                     } else {
@@ -719,7 +765,10 @@ impl App {
                     }
                 }
             }
-            HitTarget::CodeFrame | HitTarget::Sticky { .. } => self.focus = Focus::Code,
+            HitTarget::CodeFrame
+            | HitTarget::CodeModeBadge
+            | HitTarget::MarkdownBody { .. }
+            | HitTarget::Sticky { .. } => self.focus = Focus::Code,
             HitTarget::SidebarFrame | HitTarget::SidebarTab(_) => self.focus = Focus::Sidebar,
             HitTarget::SidebarList { first } => {
                 self.focus = Focus::Sidebar;

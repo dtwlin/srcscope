@@ -9,6 +9,7 @@
 //! - Every rendered character is sanitized through [`crate::text`] so escape sequences, C0/C1
 //!   controls, and BiDi overrides never reach the terminal.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,30 @@ const MAX_EXTRACTED_HEADINGS: usize = 4096;
 const MAX_MD_LINKS: usize = 4096;
 /// Cap on rendered link hit-test spans (wrapped multi-line links create one span per row).
 const MAX_MD_LINK_SPANS: usize = 16_384;
+/// Per-link destination byte cap (blocks CommonMark reference-link amplification bombs).
+const MAX_MD_LINK_DEST_BYTES: usize = 2048;
+/// Per-link display label byte cap for empty-label fallback and picker entries.
+const MAX_MD_LINK_LABEL_BYTES: usize = 256;
+/// Hard ceiling on buffered inline bytes inside a single paragraph/heading before flushing.
+const MAX_BLOCK_INLINE_BYTES: usize = 2 * 1024 * 1024;
+/// Document-wide candidate GFM table-cell budget. `pulldown-cmark 0.13.6` resets its per-table
+/// `MAX_AUTOCOMPLETED_CELLS` (262,144) counter on every table and allocates 48 bytes per cell
+/// inside `Parser::new_ext()` before yielding events; capping candidate cells at 131,072 bounds
+/// table AST memory to ~6.3 MiB.
+const MAX_DOC_TABLE_CELL_BUDGET: usize = 131_072;
+/// Maximum consecutive non-blank lines in one `pulldown-cmark` chunk when the run contains `](`.
+/// Guards against `pulldown-cmark 0.13.6`'s O(L²) `scan_link_title` cursor bug.
+const MAX_PARAGRAPH_LINK_TITLE_LINES: usize = 64;
+/// Byte threshold for triggering chunking on multi-line `](` runs (bounds `lines × nodes` work).
+const MAX_PARAGRAPH_LINK_TITLE_BYTES: usize = 8_192;
+/// Maximum `chunk_bytes * chunk_lines` product per hostile chunk.
+const MAX_CHUNK_WORK_PRODUCT: usize = 131_072;
+/// Any single line at or above this byte length on the hostile chunk path is isolated alone.
+const HUGE_LINE_ISOLATION_BYTES: usize = 65_536;
+/// Maximum CommonMark container nesting depth (blockquotes/lists) passed to `pulldown-cmark`.
+/// Bounds both `tree.spine_len()` (prevents `scan_containers(..., false)` spine-walk freezes)
+/// and per-line `scan_hrule` rescans (`min_hrule_offset` bug) while exceeding visual caps (`6`/`8`).
+const MAX_SAFE_CONTAINER_DEPTH: usize = 32;
 /// Snippet highlight limits mirrored from `syntax::highlight::highlight_snippet_until`.
 const MAX_SNIPPET_BYTES: usize = 32 * 1024;
 const MAX_SNIPPET_LINES: usize = 256;
@@ -89,6 +114,55 @@ pub fn heading_slug(title: &str) -> String {
     out
 }
 
+/// Appends at most `max_bytes - dst.len()` UTF-8 bytes of `src` onto `dst`.
+fn push_capped(dst: &mut String, src: &str, max_bytes: usize) {
+    let rem = max_bytes.saturating_sub(dst.len());
+    if rem > 0 {
+        dst.push_str(crate::util::truncate_on_char_boundary(src, rem));
+    }
+}
+
+/// Parses a strictly byte-0 YAML frontmatter block (`---\n...\n---` or `...`), bounded to
+/// 64 KiB and 1,024 lines, returning `(frontmatter_line_count, body_byte_offset)`.
+///
+/// Using an explicit byte-0 scanner instead of `pulldown-cmark`'s
+/// `ENABLE_YAML_STYLE_METADATA_BLOCKS` avoids both its O(N²) EOF-rescan DoS on repeated
+/// `> ---` / `- ---` lines and mid-document / AI-panel content swallowing between `---` rules.
+fn split_yaml_frontmatter(md: &str) -> Option<(usize, usize)> {
+    const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+    const MAX_FRONTMATTER_LINES: usize = 1024;
+    let start = if md.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+    let rest = &md[start..];
+    let first_nl = rest.find('\n')?;
+    let open_line = rest[..first_nl].trim_end_matches('\r');
+    if open_line.trim_end_matches([' ', '\t']) != "---" {
+        return None;
+    }
+    let mut pos = first_nl + 1;
+    let scan_end = crate::util::truncate_on_char_boundary(rest, MAX_FRONTMATTER_BYTES).len();
+    let mut lines = 0usize;
+    while pos < scan_end && lines <= MAX_FRONTMATTER_LINES {
+        let next_nl = rest[pos..scan_end].find('\n').map(|i| pos + i);
+        let line_end = next_nl.unwrap_or(scan_end);
+        let line = rest[pos..line_end].trim_end_matches('\r');
+        let next_pos = next_nl.map_or(scan_end, |nl| nl + 1);
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        if trimmed == "---" || trimmed == "..." {
+            if next_nl.is_some() || line_end == rest.len() {
+                return Some((lines, start + next_pos));
+            }
+            return None;
+        }
+        // A blank line right after `---` is a thematic break before document body, not frontmatter.
+        if lines == 0 && line.trim().is_empty() {
+            return None;
+        }
+        lines += 1;
+        pos = next_pos;
+    }
+    None
+}
+
 /// Extracts Markdown headings as `ExtractedSymbol`s for the background syntax worker so
 /// Outline (`Space t`), `Space o`, `[[`/`]]`, and pane breadcrumbs work in both Preview and Raw.
 pub fn extract_headings(buf: &SourceBuffer) -> Vec<ExtractedSymbol> {
@@ -97,69 +171,72 @@ pub fn extract_headings(buf: &SourceBuffer) -> Vec<ExtractedSymbol> {
     } else {
         buf.text.as_ref()
     };
-    let parser = Parser::new_ext(md, markdown_options()).into_offset_iter();
+    let body_offset = split_yaml_frontmatter(md).map_or(0, |(_, off)| off);
+    let safe_body = cap_deep_containers(&md[body_offset..]);
+    let chunks = safe_markdown_chunks(safe_body.as_ref());
     let mut syms: Vec<ExtractedSymbol> = Vec::new();
     // Stack of open section headings: `(level, sym_idx)`.
     let mut open: Vec<(u8, usize)> = Vec::new();
-    let mut cur_heading: Option<(u8, usize, String)> = None;
 
-    for (ev, range) in parser {
-        match ev {
-            Event::Start(Tag::Heading { level, .. }) => {
-                if syms.len() >= MAX_EXTRACTED_HEADINGS {
-                    break;
-                }
-                cur_heading = Some((heading_level_num(level), range.start, String::new()));
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some((lvl, start_byte, raw_title)) = cur_heading.take() {
-                    let title = text::sanitize_inline(raw_title.trim());
-                    if title.is_empty() {
-                        continue;
+    'chunks: for (chunk_off, chunk) in chunks {
+        let mut cur_heading: Option<(u8, usize, String)> = None;
+        // Headings cannot appear inside GFM tables; `Options::empty()` avoids table AST costs.
+        let parser = Parser::new_ext(chunk, Options::empty()).into_offset_iter();
+        for (ev, range) in parser {
+            match ev {
+                Event::Start(Tag::Heading { level, .. }) => {
+                    if syms.len() >= MAX_EXTRACTED_HEADINGS {
+                        break 'chunks;
                     }
-                    let start_line = buf.line_of_byte(start_byte) as u32;
-                    while let Some(&(top_lvl, top_idx)) = open.last() {
-                        if top_lvl >= lvl {
-                            syms[top_idx].end_line = start_line.saturating_sub(1).max(syms[top_idx].start_line);
-                            open.pop();
-                        } else {
-                            break;
+                    cur_heading =
+                        Some((heading_level_num(level), body_offset + chunk_off + range.start, String::new()));
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    if let Some((lvl, start_byte, raw_title)) = cur_heading.take() {
+                        let title = text::sanitize_inline(raw_title.trim());
+                        if title.is_empty() {
+                            continue;
                         }
+                        let start_line = buf.line_of_byte(start_byte) as u32;
+                        while let Some(&(top_lvl, top_idx)) = open.last() {
+                            if top_lvl >= lvl {
+                                syms[top_idx].end_line = start_line.saturating_sub(1).max(syms[top_idx].start_line);
+                                open.pop();
+                            } else {
+                                break;
+                            }
+                        }
+                        let parent = open.last().map(|&(_, idx)| idx as u32);
+                        let idx = syms.len();
+                        syms.push(ExtractedSymbol {
+                            name: title.clone(),
+                            qualified_name: title.clone(),
+                            kind: SymbolKind::Module,
+                            visibility: Visibility::Public,
+                            is_declaration: false,
+                            owner_type: None,
+                            line: start_line,
+                            col: 0,
+                            start_line,
+                            end_line: start_line,
+                            signature: format!("{} {title}", "#".repeat(lvl as usize)),
+                            parent,
+                        });
+                        open.push((lvl, idx));
                     }
-                    let parent = open.last().map(|&(_, idx)| idx as u32);
-                    let idx = syms.len();
-                    syms.push(ExtractedSymbol {
-                        name: title.clone(),
-                        qualified_name: title.clone(),
-                        kind: SymbolKind::Module,
-                        visibility: Visibility::Public,
-                        is_declaration: false,
-                        owner_type: None,
-                        line: start_line,
-                        col: 0,
-                        start_line,
-                        end_line: start_line,
-                        signature: format!("{} {title}", "#".repeat(lvl as usize)),
-                        parent,
-                    });
-                    open.push((lvl, idx));
                 }
-            }
-            Event::Text(t) | Event::Code(t) => {
-                if let Some((_, _, ref mut buf_title)) = cur_heading
-                    && buf_title.len() < 256
-                {
-                    buf_title.push_str(&t);
+                Event::Text(t) | Event::Code(t) => {
+                    if let Some((_, _, ref mut buf_title)) = cur_heading {
+                        push_capped(buf_title, &t, 256);
+                    }
                 }
-            }
-            Event::SoftBreak | Event::HardBreak => {
-                if let Some((_, _, ref mut buf_title)) = cur_heading
-                    && buf_title.len() < 256
-                {
-                    buf_title.push(' ');
+                Event::SoftBreak | Event::HardBreak => {
+                    if let Some((_, _, ref mut buf_title)) = cur_heading {
+                        push_capped(buf_title, " ", 256);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
     let last_line = buf.line_count().saturating_sub(1) as u32;
@@ -242,15 +319,347 @@ impl RenderOptions {
     }
 }
 
-fn markdown_options() -> Options {
+/// Iterates `(line_start, line_body, next_line_start)` splitting on `\r\n`, `\n`, and bare `\r`
+/// (matching `pulldown-cmark`'s `scan_eol`).
+struct EolLines<'a> {
+    s: &'a str,
+    pos: usize,
+}
+
+impl<'a> EolLines<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { s, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for EolLines<'a> {
+    type Item = (usize, &'a str, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.s.as_bytes();
+        if self.pos >= bytes.len() {
+            return None;
+        }
+        let start = self.pos;
+        let mut i = start;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            i += 1;
+        }
+        let end = i;
+        if i < bytes.len() {
+            if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        self.pos = i;
+        Some((start, &self.s[start..end], i))
+    }
+}
+
+/// Strips CommonMark blockquote markers (`>` with up to 3 leading spaces and an optional
+/// following space) and returns `(quote_depth, remaining_slice)`.
+fn strip_quote_prefixes(mut line: &str) -> (usize, &str) {
+    let mut depth = 0usize;
+    loop {
+        let leading = line.bytes().take_while(|&b| b == b' ').count();
+        if leading <= 3
+            && let Some(rest) = line[leading..].strip_prefix('>')
+        {
+            depth += 1;
+            line = rest.strip_prefix(' ').unwrap_or(rest);
+            continue;
+        }
+        return (depth, line);
+    }
+}
+
+/// Strips blockquote markers and list-item markers conservatively for table-delimiter detection.
+fn strip_table_containers(mut line: &str) -> &str {
+    loop {
+        let s = line.trim_start_matches([' ', '\t']);
+        if let Some(rest) = s.strip_prefix('>') {
+            line = rest;
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix(['-', '*', '+'])
+            && rest.starts_with([' ', '\t'])
+        {
+            line = rest;
+            continue;
+        }
+        let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=9).contains(&digits)
+            && let Some(after) = s[digits..].strip_prefix(['.', ')'])
+            && after.starts_with([' ', '\t'])
+        {
+            line = after;
+            continue;
+        }
+        return s;
+    }
+}
+
+/// Neutralizes CommonMark container markers (`>`, `- `, `* `, `+ `, `1. `) past
+/// [`MAX_SAFE_CONTAINER_DEPTH`] and normalizes bare `\r` line endings (not followed by `\n`)
+/// to `\n` while preserving exact 1-for-1 byte lengths and all newline positions so
+/// `SourceBuffer::line_of_byte` stays bit-exact.
+///
+/// Normalizing bare `\r` → `\n` eliminates `pulldown-cmark 0.13.6`'s O(N²) `scan_code_fence` /
+/// `scan_nextline` (`memchr(b'\n')` vs `scan_eol`) freeze on CR-only input (`"```\r".repeat(N)`).
+/// Zero-allocation fast path (`Cow::Borrowed`) for all normal LF/CRLF Markdown documents.
+fn cap_deep_containers(md: &str) -> Cow<'_, str> {
+    let raw = md.as_bytes();
+    let mut needs_edit = false;
+    for (line_start, line, next_pos) in EolLines::new(md) {
+        let end = line_start + line.len();
+        let bare_cr = end < raw.len() && next_pos == end + 1 && raw[end] == b'\r';
+        if bare_cr || scan_containers_prefix(line, None) {
+            needs_edit = true;
+            break;
+        }
+    }
+    if !needs_edit {
+        return Cow::Borrowed(md);
+    }
+    let mut bytes = raw.to_vec();
+    for (line_start, line, next_pos) in EolLines::new(md) {
+        let end = line_start + line.len();
+        if end < raw.len() && next_pos == end + 1 && raw[end] == b'\r' {
+            bytes[end] = b'\n';
+        }
+        scan_containers_prefix(line, Some(&mut bytes[line_start..end]));
+    }
+    // Only 1-byte ASCII bytes (`\r`, `>`, `-`, `*`, `+`, `.`, `)`) are replaced by `\n`/`b' '`.
+    debug_assert_eq!(bytes.len(), md.len());
+    Cow::Owned(String::from_utf8(bytes).expect("ASCII container/CR neutralization preserves UTF-8"))
+}
+
+/// Scans CommonMark container prefixes on `line`, tracking continuous display column `col` (with
+/// 4-column tab stops) across every whitespace run and marker so post-`>` tab/space runs cannot
+/// conceal deeply nested open list items. When `out` is `Some`, neutralizes every container
+/// marker byte past [`MAX_SAFE_CONTAINER_DEPTH`] with `b' '` (1-for-1 byte-preserving).
+fn scan_containers_prefix(line: &str, mut out: Option<&mut [u8]>) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut col = 0usize;
+    let mut eff_depth = 0usize;
+    let mut hit = false;
+    loop {
+        let mut ws_cols = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' => {
+                    ws_cols += 1;
+                    col += 1;
+                }
+                b'\t' => {
+                    let step = 4 - (col % 4);
+                    ws_cols += step;
+                    col += step;
+                }
+                _ => break,
+            }
+            i += 1;
+        }
+        eff_depth = eff_depth.saturating_add(ws_cols / 2).max(col / 2);
+        if i >= bytes.len() {
+            return hit;
+        }
+        match bytes[i] {
+            b'>' => {
+                if eff_depth >= MAX_SAFE_CONTAINER_DEPTH {
+                    hit = true;
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf[i] = b' ';
+                    } else {
+                        return true;
+                    }
+                }
+                eff_depth = eff_depth.saturating_add(1);
+                col += 1;
+                i += 1;
+            }
+            b'-' | b'*' | b'+' if bytes.get(i + 1).is_none_or(|&b| b == b' ' || b == b'\t') => {
+                if eff_depth >= MAX_SAFE_CONTAINER_DEPTH {
+                    hit = true;
+                    if let Some(buf) = out.as_deref_mut() {
+                        buf[i] = b' ';
+                    } else {
+                        return true;
+                    }
+                }
+                eff_depth = eff_depth.saturating_add(1);
+                col += 1;
+                i += 1;
+            }
+            b'0'..=b'9' => {
+                let mut d = 0usize;
+                while i + d < bytes.len() && d < 9 && bytes[i + d].is_ascii_digit() {
+                    d += 1;
+                }
+                if d > 0
+                    && bytes.get(i + d).is_some_and(|&b| b == b'.' || b == b')')
+                    && bytes.get(i + d + 1).is_none_or(|&b| b == b' ' || b == b'\t')
+                {
+                    if eff_depth >= MAX_SAFE_CONTAINER_DEPTH {
+                        hit = true;
+                        if let Some(buf) = out.as_deref_mut() {
+                            buf[i + d] = b' ';
+                        } else {
+                            return true;
+                        }
+                    }
+                    eff_depth = eff_depth.saturating_add(1);
+                    col += d + 1;
+                    i += d + 1;
+                } else {
+                    return hit;
+                }
+            }
+            _ => return hit,
+        }
+    }
+}
+
+/// Conservative superset of `pulldown-cmark 0.13.6`'s `scan_table_head`: accepts any line
+/// containing `|` and `-` whose bytes are exclusively `| - : ' ' \t` (matching `pulldown-cmark`'s
+/// permissive interior spaces, multiple colons, and trailing hyphenless column) so it can never
+/// under-count or miss a table that `pulldown-cmark` would parse.
+fn gfm_table_delimiter_cols(s: &str) -> Option<usize> {
+    let trimmed = s.trim_matches([' ', '\t']);
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t')) {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let cols = inner.split('|').count();
+    (cols > 0).then_some(cols)
+}
+
+/// Computes `pulldown-cmark` options for `md`, dropping `ENABLE_TABLES` if document-wide
+/// candidate GFM table cells exceed [`MAX_DOC_TABLE_CELL_BUDGET`].
+///
+/// Intentionally does not skip fenced code blocks so HTML-block / list-dedent / bare-`\r`
+/// fence parser differentials can never bypass the cell budget.
+fn markdown_options_for(md: &str) -> Options {
     let mut opts = Options::empty();
-    opts.insert(
-        Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS,
-    );
+    opts.insert(Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS);
+    let mut total_cells = 0usize;
+    let mut active_cols: Option<usize> = None;
+    for (_, line, _) in EolLines::new(md) {
+        let (_, after_quotes) = strip_quote_prefixes(line);
+        // Only genuinely blank lines (not non-interrupting `2. ` or `    - ` lines) end a table.
+        if after_quotes.trim_matches([' ', '\t']).is_empty() {
+            active_cols = None;
+            continue;
+        }
+        let s = strip_table_containers(line);
+        // Check `after_quotes` BEFORE bullet stripping too so `- | - | -` is never missed, and
+        // never shrink `active_cols` on a narrow delimiter-shaped body row (`|-|` / `-|`).
+        if let Some(cols) = gfm_table_delimiter_cols(after_quotes).max(gfm_table_delimiter_cols(s)) {
+            let eff_cols = active_cols.map_or(cols, |prev| prev.max(cols));
+            active_cols = Some(eff_cols);
+            total_cells = total_cells.saturating_add(eff_cols);
+            if total_cells > MAX_DOC_TABLE_CELL_BUDGET {
+                return opts;
+            }
+            continue;
+        }
+        if let Some(cols) = active_cols {
+            // Only unindented (leading <= 3) CommonMark ATX headings terminate a table.
+            let leading = after_quotes.bytes().take_while(|&b| b == b' ').count();
+            let is_atx = leading <= 3 && {
+                let t = &after_quotes[leading..];
+                let hashes = t.bytes().take_while(|&b| b == b'#').count();
+                (1..=6).contains(&hashes) && t.as_bytes().get(hashes).is_none_or(|&b| b == b' ' || b == b'\t')
+            };
+            if is_atx {
+                active_cols = None;
+            } else {
+                total_cells = total_cells.saturating_add(cols);
+                if total_cells > MAX_DOC_TABLE_CELL_BUDGET {
+                    return opts;
+                }
+            }
+        }
+    }
+    opts.insert(Options::ENABLE_TABLES);
     opts
+}
+
+/// Returns `vec![(0, md)]` on the fast path for all normal Markdown inputs. Only when a
+/// contiguous non-blank run containing `](` exceeds [`MAX_PARAGRAPH_LINK_TITLE_LINES`] lines or
+/// [`MAX_PARAGRAPH_LINK_TITLE_BYTES`] across >= 2 lines does it slice `md` at line endings
+/// (bounding both line count and `bytes × lines` work, without heuristic fence skipping) so
+/// `pulldown-cmark 0.13.6`'s `scan_link_title` stays strictly bounded.
+fn safe_markdown_chunks(md: &str) -> Vec<(usize, &str)> {
+    let mut needs_chunking = false;
+    let mut run_lines = 0usize;
+    let mut run_bytes = 0usize;
+    let mut run_has_link = false;
+    for (_, line, _) in EolLines::new(md) {
+        let (_, after_quotes) = strip_quote_prefixes(line);
+        if after_quotes.trim_matches([' ', '\t']).is_empty() {
+            run_lines = 0;
+            run_bytes = 0;
+            run_has_link = false;
+            continue;
+        }
+        if line.contains("](") {
+            run_has_link = true;
+        }
+        run_lines += 1;
+        run_bytes = run_bytes.saturating_add(line.len());
+        if run_has_link
+            && (run_lines > MAX_PARAGRAPH_LINK_TITLE_LINES
+                || (run_lines >= 2 && run_bytes > MAX_PARAGRAPH_LINK_TITLE_BYTES))
+        {
+            needs_chunking = true;
+            break;
+        }
+    }
+    if !needs_chunking {
+        return vec![(0, md)];
+    }
+
+    let mut chunks = Vec::new();
+    let mut chunk_start = 0usize;
+    let mut chunk_lines = 0usize;
+    let mut chunk_bytes = 0usize;
+    for (line_start, line, next_pos) in EolLines::new(md) {
+        let line_len = next_pos.saturating_sub(line_start);
+        if line_len >= HUGE_LINE_ISOLATION_BYTES {
+            if line_start > chunk_start {
+                chunks.push((chunk_start, &md[chunk_start..line_start]));
+            }
+            chunks.push((line_start, &md[line_start..next_pos]));
+            chunk_start = next_pos;
+            chunk_lines = 0;
+            chunk_bytes = 0;
+            continue;
+        }
+        chunk_lines += 1;
+        chunk_bytes = chunk_bytes.saturating_add(line_len);
+        let is_blank = strip_quote_prefixes(line).1.trim_matches([' ', '\t']).is_empty();
+        if chunk_lines >= MAX_PARAGRAPH_LINK_TITLE_LINES
+            || chunk_bytes.saturating_mul(chunk_lines) >= MAX_CHUNK_WORK_PRODUCT
+            || (is_blank && chunk_lines >= 32)
+        {
+            chunks.push((chunk_start, &md[chunk_start..next_pos]));
+            chunk_start = next_pos;
+            chunk_lines = 0;
+            chunk_bytes = 0;
+        }
+    }
+    if chunk_start < md.len() {
+        chunks.push((chunk_start, &md[chunk_start..]));
+    }
+    chunks
 }
 
 fn heading_level_num(level: HeadingLevel) -> u8 {
@@ -377,7 +786,7 @@ impl MarkdownDocCache {
     /// Rebuilds the cached document preview when `(buf.rev, width, theme_gen)` changes.
     pub fn update(&mut self, buf: &SourceBuffer, width: usize, theme_gen: u64, theme: &Theme) -> usize {
         let width = width.max(8);
-        if self.rev == buf.rev && self.width == width && self.theme_gen == theme_gen && !self.lines.is_empty() {
+        if self.rev == buf.rev && self.width == width && self.theme_gen == theme_gen {
             return self.lines.len();
         }
         let md = if buf.text.len() > MAX_MARKDOWN_INPUT_BYTES {
@@ -816,7 +1225,9 @@ impl DocOut {
 }
 
 struct ActiveLink {
-    dest: String,
+    /// Display-bounded prefix of the link destination (never holds an uncapped reference URL).
+    dest_preview: String,
+    dest_truncated: bool,
     label_buf: String,
     has_image: bool,
     entry_idx: Option<usize>,
@@ -877,10 +1288,25 @@ fn render_markdown_core(
 ) -> DocOut {
     let width = width.max(8);
     let prose_w = ropts.max_prose_width.map_or(width, |m| width.min(m)).max(8);
-    let parser = Parser::new_ext(md, markdown_options()).into_offset_iter();
 
     let mut out = DocOut::new(src_buf.is_some(), ropts.max_rows);
+    let body_offset = if !ropts.compact
+        && let Some((n, off)) = split_yaml_frontmatter(md)
+    {
+        let unit = if n == 1 { "line" } else { "lines" };
+        out.push(Line::from(Span::styled(format!("─── frontmatter ({n} {unit}) ───"), theme.dim)), 0);
+        out.push(Line::default(), 0);
+        off
+    } else {
+        0
+    };
+    let safe_body = cap_deep_containers(&md[body_offset..]);
+    let opts = markdown_options_for(safe_body.as_ref());
+    let chunks = safe_markdown_chunks(safe_body.as_ref());
+
     let mut cur: Vec<InlinePiece> = Vec::new();
+    let mut cur_bytes = 0usize;
+    let mut cur_overflow = false;
     let mut cur_src_line = 0usize;
     let mut style_stack: Vec<Style> = vec![theme.base];
     let mut in_code_block = false;
@@ -888,11 +1314,6 @@ fn render_markdown_core(
     let mut code_tag = String::new();
     let mut code_buf = String::new();
     let mut code_start_line = 0usize;
-    let mut in_metadata = false;
-    let mut meta_start_line = 0usize;
-    let mut meta_bytes = 0usize;
-    let mut meta_newlines = 0usize;
-    let mut meta_last_nl = false;
     let mut quote_depth = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut pending_item_prefix: Option<(String, Style)> = None;
@@ -903,10 +1324,13 @@ fn render_markdown_core(
     let mut table: Option<TableBuilder> = None;
 
     let current_style = |stack: &[Style]| stack.last().copied().unwrap_or(theme.base);
-    let line_of = |byte_off: usize| src_buf.map_or(0, |b| b.line_of_byte(byte_off));
+    let line_of = |byte_off: usize| src_buf.map_or(0, |b| b.line_of_byte(body_offset + byte_off));
 
     let push_inline = |table: &mut Option<TableBuilder>,
                        cur: &mut Vec<InlinePiece>,
+                       cur_bytes: &mut usize,
+                       cur_overflow: &mut bool,
+                       block_cap: usize,
                        cur_src: &mut usize,
                        txt: String,
                        st: Style,
@@ -915,582 +1339,70 @@ fn render_markdown_core(
         if let Some(tb) = table.as_mut() {
             tb.push_cell_piece(txt, st, link_idx);
         } else {
+            if *cur_bytes >= block_cap {
+                *cur_overflow = true;
+                return;
+            }
             if cur.is_empty() {
                 *cur_src = src_line;
             }
-            cur.push((txt, st, link_idx));
+            let rem = block_cap - *cur_bytes;
+            let kept = if txt.len() > rem {
+                *cur_overflow = true;
+                crate::util::truncate_on_char_boundary(&txt, rem).to_string()
+            } else {
+                txt
+            };
+            *cur_bytes += kept.len();
+            if !kept.is_empty() {
+                cur.push((kept, st, link_idx));
+            }
         }
     };
 
-    for (ev, range) in parser {
-        if out.is_full() {
+    'chunks: for (chunk_idx, (chunk_off, chunk)) in chunks.into_iter().enumerate() {
+        if out.is_full() || cur_overflow {
             out.truncated = true;
             break;
         }
-        let ev_line = line_of(range.start);
-        if in_metadata {
-            match ev {
-                Event::Text(t) => {
-                    meta_bytes = meta_bytes.saturating_add(t.len());
-                    meta_newlines = meta_newlines.saturating_add(t.bytes().filter(|&b| b == b'\n').count());
-                    if !t.is_empty() {
-                        meta_last_nl = t.ends_with('\n');
-                    }
-                }
-                Event::End(TagEnd::MetadataBlock(_)) => {
-                    in_metadata = false;
-                    let n = if meta_bytes == 0 {
-                        0
-                    } else if meta_last_nl {
-                        meta_newlines
-                    } else {
-                        meta_newlines + 1
-                    };
-                    let unit = if n == 1 { "line" } else { "lines" };
-                    out.push(
-                        Line::from(Span::styled(format!("─── frontmatter ({n} {unit}) ───"), theme.dim)),
-                        meta_start_line,
-                    );
-                    out.push(Line::default(), meta_start_line);
-                }
-                _ => {}
-            }
-            continue;
+        if chunk_idx > 0 {
+            // Reset per-chunk block/inline stacks cleanly between hostile-path chunks.
+            flush_wrapped(
+                &mut out,
+                &mut cur,
+                &mut cur_bytes,
+                cur_src_line,
+                prose_w,
+                quote_depth,
+                &mut pending_item_prefix,
+                &list_stack,
+                theme,
+            );
+            style_stack.truncate(1);
+            in_code_block = false;
+            code_buf.clear();
+            code_tag.clear();
+            code_lang = LanguageId::PlainText;
+            quote_depth = 0;
+            list_stack.clear();
+            pending_item_prefix = None;
+            active_heading = None;
+            link_stack.clear();
+            image_depth = 0;
+            image_alt.clear();
+            table = None;
         }
-        if in_code_block {
-            match ev {
-                Event::Text(t) | Event::Code(t) => code_buf.push_str(&t),
-                Event::SoftBreak | Event::HardBreak => code_buf.push('\n'),
-                Event::End(TagEnd::CodeBlock) => {
-                    emit_code_block(
-                        &mut out,
-                        &code_tag,
-                        code_lang,
-                        &code_buf,
-                        width,
-                        quote_depth.min(MAX_QUOTE_DEPTH),
-                        theme,
-                        highlight_unclosed_code,
-                        hl_budget,
-                        ropts,
-                        code_start_line,
-                    );
-                    out.push(Line::default(), ev_line);
-                    in_code_block = false;
-                    code_buf.clear();
-                    code_tag.clear();
-                    code_lang = LanguageId::PlainText;
-                }
-                _ => {}
+        let parser = Parser::new_ext(chunk, opts).into_offset_iter();
+        for (ev, range) in parser {
+            if out.is_full() {
+                out.truncated = true;
+                break 'chunks;
             }
-            continue;
-        }
-        match ev {
-            Event::Start(tag) => match tag {
-                Tag::MetadataBlock(_) => {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    in_metadata = true;
-                    meta_start_line = ev_line;
-                    meta_bytes = 0;
-                    meta_newlines = 0;
-                    meta_last_nl = false;
-                }
-                Tag::Heading { level, .. } => {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    active_heading = Some(level);
-                    cur_src_line = ev_line;
-                    let st = heading_style(level, theme, ropts.compact);
-                    style_stack.push(st);
-                    if ropts.compact {
-                        let marker = match level {
-                            HeadingLevel::H1 => "# ",
-                            HeadingLevel::H2 => "## ",
-                            _ => "### ",
-                        };
-                        cur.push((marker.to_string(), theme.dim, None));
-                    } else {
-                        let prefix = match level {
-                            HeadingLevel::H1 | HeadingLevel::H2 => None,
-                            HeadingLevel::H3 => Some("▸ "),
-                            HeadingLevel::H4 => Some("▪ "),
-                            HeadingLevel::H5 | HeadingLevel::H6 => Some("· "),
-                        };
-                        if let Some(p) = prefix {
-                            cur.push((p.to_string(), theme.dim, None));
-                        }
-                    }
-                }
-                Tag::Paragraph => {
-                    if cur.is_empty() {
-                        cur_src_line = ev_line;
-                    }
-                }
-                Tag::BlockQuote(_) => {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    quote_depth += 1;
-                    if quote_depth <= MAX_QUOTE_DEPTH {
-                        style_stack.push(current_style(&style_stack).patch(theme.dim));
-                    }
-                }
-                Tag::CodeBlock(kind) => {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    in_code_block = true;
-                    code_buf.clear();
-                    code_start_line = ev_line;
-                    match kind {
-                        CodeBlockKind::Fenced(info) => {
-                            let first = info.split_whitespace().next().unwrap_or("");
-                            code_tag = text::sanitize_inline(first);
-                            code_lang = languages::from_fence_tag(first);
-                            // Body begins on the line after the opening fence.
-                            code_start_line = ev_line.saturating_add(1);
-                        }
-                        CodeBlockKind::Indented => {
-                            code_tag.clear();
-                            code_lang = LanguageId::PlainText;
-                        }
-                    }
-                }
-                Tag::List(start) => {
-                    // Never emit bare empty bullet lines when nested lists open directly inside an
-                    // empty item (prevents `- - - ...` nested list OOM bombs).
-                    if !cur.is_empty() {
-                        flush_wrapped(
-                            &mut out,
-                            &mut cur,
-                            cur_src_line,
-                            prose_w,
-                            quote_depth,
-                            &mut pending_item_prefix,
-                            &list_stack,
-                            theme,
-                        );
-                    } else {
-                        pending_item_prefix = None;
-                    }
-                    list_stack.push(start);
-                }
-                Tag::Item => {
-                    if !cur.is_empty() {
-                        flush_wrapped(
-                            &mut out,
-                            &mut cur,
-                            cur_src_line,
-                            prose_w,
-                            quote_depth,
-                            &mut pending_item_prefix,
-                            &list_stack,
-                            theme,
-                        );
-                    }
-                    cur_src_line = ev_line;
-                    let depth = list_stack.len().saturating_sub(1).min(MAX_LIST_DEPTH);
-                    let indent = "  ".repeat(depth);
-                    let marker = match list_stack.last_mut() {
-                        Some(Some(n)) => {
-                            let s = format!("{indent}{n}. ");
-                            *n = n.saturating_add(1);
-                            s
-                        }
-                        _ => format!("{indent}• "),
-                    };
-                    pending_item_prefix = Some((marker, theme.syntax(HighlightKind::Keyword)));
-                }
-                Tag::Table(alignments) => {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    table = Some(TableBuilder::new(alignments, ev_line));
-                }
-                Tag::TableHead => {
-                    if let Some(tb) = table.as_mut() {
-                        tb.in_head = true;
-                        tb.header_src_line = ev_line;
-                        tb.cur_row.clear();
-                    }
-                }
-                Tag::TableRow => {
-                    if let Some(tb) = table.as_mut() {
-                        tb.cur_row.clear();
-                        tb.cur_row_src_line = ev_line;
-                    }
-                }
-                Tag::TableCell => {
-                    if let Some(tb) = table.as_mut() {
-                        tb.in_cell = true;
-                        tb.cur_cell.clear();
-                        tb.cur_cell_bytes = 0;
-                    }
-                }
-                Tag::Emphasis => {
-                    style_stack.push(current_style(&style_stack).add_modifier(Modifier::ITALIC));
-                }
-                Tag::Strong => {
-                    style_stack.push(current_style(&style_stack).add_modifier(Modifier::BOLD));
-                }
-                Tag::Strikethrough => {
-                    style_stack.push(current_style(&style_stack).add_modifier(Modifier::CROSSED_OUT));
-                }
-                Tag::Link { dest_url, .. } => {
-                    let dest = dest_url.into_string();
-                    let trimmed = dest.trim().to_string();
-                    let entry_idx = if out.track_source && !trimmed.is_empty() && out.link_entries.len() < MAX_MD_LINKS
-                    {
-                        let idx = out.link_entries.len();
-                        out.link_entries.push(MdLinkEntry {
-                            label: String::new(),
-                            dest: trimmed,
-                            source_line: ev_line,
-                            rendered_row: None,
-                        });
-                        Some(idx)
-                    } else {
-                        None
-                    };
-                    link_stack.push(ActiveLink { dest, label_buf: String::new(), has_image: false, entry_idx });
-                    style_stack.push(current_style(&style_stack).patch(theme.info).add_modifier(Modifier::UNDERLINED));
-                }
-                Tag::Image { .. } => {
-                    if let Some(active) = link_stack.last_mut() {
-                        active.has_image = true;
-                    }
-                    image_depth += 1;
-                    if image_depth == 1 {
-                        image_alt.clear();
-                    }
-                }
-                _ => {}
-            },
-            Event::End(end) => match end {
-                TagEnd::Heading(_) => {
-                    let level = active_heading.take();
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    if style_stack.len() > 1 {
-                        style_stack.pop();
-                    }
-                    if !ropts.compact {
-                        let qprefix = "│ ".repeat(quote_depth.min(MAX_QUOTE_DEPTH));
-                        let rule_w = prose_w.saturating_sub(text::line_width(&qprefix, 4)).max(8);
-                        match level {
-                            Some(HeadingLevel::H1) => {
-                                let mut spans = Vec::new();
-                                if !qprefix.is_empty() {
-                                    spans.push(Span::styled(qprefix, theme.dim));
-                                }
-                                spans.push(Span::styled("═".repeat(rule_w), theme.syntax(HighlightKind::Function)));
-                                out.push(Line::from(spans), cur_src_line);
-                            }
-                            Some(HeadingLevel::H2) => {
-                                let mut spans = Vec::new();
-                                if !qprefix.is_empty() {
-                                    spans.push(Span::styled(qprefix, theme.dim));
-                                }
-                                spans.push(Span::styled("─".repeat(rule_w), theme.dim));
-                                out.push(Line::from(spans), cur_src_line);
-                            }
-                            _ => {}
-                        }
-                    }
-                    out.push(Line::default(), cur_src_line);
-                }
-                TagEnd::Paragraph => {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    if list_stack.is_empty() {
-                        out.push(Line::default(), ev_line);
-                    }
-                }
-                TagEnd::BlockQuote(_) => {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                    let prev_depth = quote_depth;
-                    quote_depth = quote_depth.saturating_sub(1);
-                    if prev_depth <= MAX_QUOTE_DEPTH && style_stack.len() > 1 {
-                        style_stack.pop();
-                    }
-                    if quote_depth < MAX_QUOTE_DEPTH && out.lines.last().is_some_and(|l| !l.spans.is_empty()) {
-                        out.push(Line::default(), ev_line);
-                    }
-                }
-                TagEnd::List(_) => {
-                    list_stack.pop();
-                    if list_stack.is_empty() && out.lines.last().is_some_and(|l| !l.spans.is_empty()) {
-                        out.push(Line::default(), ev_line);
-                    }
-                }
-                TagEnd::Item => {
-                    if !cur.is_empty() {
-                        flush_wrapped(
-                            &mut out,
-                            &mut cur,
-                            cur_src_line,
-                            prose_w,
-                            quote_depth,
-                            &mut pending_item_prefix,
-                            &list_stack,
-                            theme,
-                        );
-                    } else {
-                        pending_item_prefix = None;
-                    }
-                }
-                TagEnd::TableCell => {
-                    if let Some(tb) = table.as_mut() {
-                        tb.in_cell = false;
-                        if tb.cur_row.len() < MAX_TABLE_COLS {
-                            tb.cur_row.push(std::mem::take(&mut tb.cur_cell));
-                        } else {
-                            tb.cur_cell.clear();
-                        }
-                        tb.cur_cell_bytes = 0;
-                    }
-                }
-                TagEnd::TableHead => {
-                    if let Some(tb) = table.as_mut() {
-                        tb.in_head = false;
-                        tb.header = Some(std::mem::take(&mut tb.cur_row));
-                    }
-                }
-                TagEnd::TableRow => {
-                    if let Some(tb) = table.as_mut() {
-                        if tb.rows.len() < MAX_TABLE_ROWS {
-                            tb.rows.push(std::mem::take(&mut tb.cur_row));
-                            tb.row_src_lines.push(tb.cur_row_src_line);
-                        } else {
-                            tb.cur_row.clear();
-                            tb.truncated_rows = true;
-                        }
-                    }
-                }
-                TagEnd::Table => {
-                    if let Some(tb) = table.take() {
-                        emit_table(&mut out, tb, width, quote_depth.min(MAX_QUOTE_DEPTH), theme);
-                        out.push(Line::default(), ev_line);
-                    }
-                }
-                TagEnd::Link => {
-                    if style_stack.len() > 1 {
-                        style_stack.pop();
-                    }
-                    if let Some(active) = link_stack.pop() {
-                        if let Some(idx) = active.entry_idx
-                            && let Some(entry) = out.link_entries.get_mut(idx)
-                        {
-                            let clean_lbl = text::sanitize_inline(active.label_buf.trim());
-                            entry.label =
-                                if clean_lbl.is_empty() { text::sanitize_inline(&entry.dest) } else { clean_lbl };
-                        }
-                        if ropts.show_link_urls && !active.has_image {
-                            let clean_url = text::sanitize_inline(active.dest.trim());
-                            if !clean_url.is_empty() && clean_url != active.label_buf.trim() {
-                                let clipped = crate::tui::render::clip(&clean_url, MAX_URL_DISPLAY_CHARS);
-                                push_inline(
-                                    &mut table,
-                                    &mut cur,
-                                    &mut cur_src_line,
-                                    format!(" ({clipped})"),
-                                    theme.dim,
-                                    active.entry_idx,
-                                    ev_line,
-                                );
-                            }
-                        }
-                    }
-                }
-                TagEnd::Image => {
-                    if image_depth > 0 {
-                        image_depth -= 1;
-                        if image_depth == 0 {
-                            let alt = text::sanitize_inline(image_alt.trim());
-                            let label = if alt.is_empty() { "[img]".to_string() } else { format!("[img: {alt}]") };
-                            let cur_link = link_stack.last().and_then(|a| a.entry_idx);
-                            if let Some(active) = link_stack.last_mut()
-                                && active.label_buf.len() < 512
-                            {
-                                active.label_buf.push_str(&label);
-                            }
-                            push_inline(&mut table, &mut cur, &mut cur_src_line, label, theme.dim, cur_link, ev_line);
-                            image_alt.clear();
-                        }
-                    }
-                }
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough if style_stack.len() > 1 => {
-                    style_stack.pop();
-                }
-                _ => {}
-            },
-            Event::TaskListMarker(checked) => {
-                let depth = list_stack.len().saturating_sub(1).min(MAX_LIST_DEPTH);
-                let indent = "  ".repeat(depth);
-                let (glyph, st) =
-                    if checked { ("☑ ", theme.syntax(HighlightKind::String)) } else { ("☐ ", theme.dim) };
-                pending_item_prefix = Some((format!("{indent}{glyph}"), st));
-            }
-            Event::Text(t) => {
-                if image_depth > 0 {
-                    if image_alt.len() < 256 {
-                        image_alt.push_str(&t);
-                    }
-                    continue;
-                }
-                let clean = sanitize_preserve_spaces(&t);
-                if !clean.is_empty() {
-                    if let Some(active) = link_stack.last_mut()
-                        && active.label_buf.len() < 512
-                    {
-                        active.label_buf.push_str(&clean);
-                    }
-                    let cur_link = link_stack.last().and_then(|a| a.entry_idx);
-                    push_inline(
-                        &mut table,
-                        &mut cur,
-                        &mut cur_src_line,
-                        clean,
-                        current_style(&style_stack),
-                        cur_link,
-                        ev_line,
-                    );
-                }
-            }
-            Event::Code(t) => {
-                if image_depth > 0 {
-                    if image_alt.len() < 256 {
-                        image_alt.push_str(&t);
-                    }
-                    continue;
-                }
-                let clean = sanitize_preserve_spaces(&t);
-                if !clean.is_empty() {
-                    if let Some(active) = link_stack.last_mut()
-                        && active.label_buf.len() < 512
-                    {
-                        active.label_buf.push_str(&clean);
-                    }
-                    let st = theme.syntax(HighlightKind::String);
-                    let cur_link = link_stack.last().and_then(|a| a.entry_idx);
-                    push_inline(&mut table, &mut cur, &mut cur_src_line, clean, st, cur_link, ev_line);
-                }
-            }
-            Event::SoftBreak => {
-                if image_depth > 0 {
-                    if image_alt.len() < 256 {
-                        image_alt.push(' ');
-                    }
-                    continue;
-                }
-                if let Some(active) = link_stack.last_mut()
-                    && active.label_buf.len() < 512
-                {
-                    active.label_buf.push(' ');
-                }
-                let cur_link = link_stack.last().and_then(|a| a.entry_idx);
-                push_inline(
-                    &mut table,
-                    &mut cur,
-                    &mut cur_src_line,
-                    " ".to_string(),
-                    current_style(&style_stack),
-                    cur_link,
-                    ev_line,
-                );
-            }
-            Event::HardBreak => {
-                if table.is_some() {
-                    let cur_link = link_stack.last().and_then(|a| a.entry_idx);
-                    push_inline(
-                        &mut table,
-                        &mut cur,
-                        &mut cur_src_line,
-                        " ".to_string(),
-                        current_style(&style_stack),
-                        cur_link,
-                        ev_line,
-                    );
-                } else {
-                    flush_wrapped(
-                        &mut out,
-                        &mut cur,
-                        cur_src_line,
-                        prose_w,
-                        quote_depth,
-                        &mut pending_item_prefix,
-                        &list_stack,
-                        theme,
-                    );
-                }
-            }
-            Event::Rule => {
+            if cur_overflow {
                 flush_wrapped(
                     &mut out,
                     &mut cur,
+                    &mut cur_bytes,
                     cur_src_line,
                     prose_w,
                     quote_depth,
@@ -1498,30 +1410,637 @@ fn render_markdown_core(
                     &list_stack,
                     theme,
                 );
-                let qprefix = "│ ".repeat(quote_depth.min(MAX_QUOTE_DEPTH));
-                let rule_w = if ropts.compact {
-                    width.min(80)
-                } else {
-                    prose_w.saturating_sub(text::line_width(&qprefix, 4)).max(8)
-                };
-                let mut spans = Vec::new();
-                if !qprefix.is_empty() {
-                    spans.push(Span::styled(qprefix, theme.dim));
-                }
-                spans.push(Span::styled("─".repeat(rule_w), theme.dim));
-                out.push(Line::from(spans), ev_line);
-                if !ropts.compact {
-                    out.push(Line::default(), ev_line);
-                }
+                out.truncated = true;
+                break 'chunks;
             }
-            Event::Html(t) | Event::InlineHtml(t) => {
-                let clean = sanitize_preserve_spaces(&t);
-                if !clean.is_empty() {
+            let block_cap =
+                out.remaining().saturating_mul(prose_w.saturating_mul(4)).clamp(8192, MAX_BLOCK_INLINE_BYTES);
+            let ev_line = line_of(chunk_off + range.start);
+            if in_code_block {
+                match ev {
+                    Event::Text(t) | Event::Code(t) => code_buf.push_str(&t),
+                    Event::SoftBreak | Event::HardBreak => code_buf.push('\n'),
+                    Event::End(TagEnd::CodeBlock) => {
+                        emit_code_block(
+                            &mut out,
+                            &code_tag,
+                            code_lang,
+                            &code_buf,
+                            width,
+                            quote_depth.min(MAX_QUOTE_DEPTH),
+                            theme,
+                            highlight_unclosed_code,
+                            hl_budget,
+                            ropts,
+                            code_start_line,
+                        );
+                        out.push(Line::default(), ev_line);
+                        in_code_block = false;
+                        code_buf.clear();
+                        code_tag.clear();
+                        code_lang = LanguageId::PlainText;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match ev {
+                Event::Start(tag) => match tag {
+                    Tag::Heading { level, .. } => {
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                        active_heading = Some(level);
+                        cur_src_line = ev_line;
+                        let st = heading_style(level, theme, ropts.compact);
+                        style_stack.push(st);
+                        if ropts.compact {
+                            let marker = match level {
+                                HeadingLevel::H1 => "# ",
+                                HeadingLevel::H2 => "## ",
+                                _ => "### ",
+                            };
+                            cur.push((marker.to_string(), theme.dim, None));
+                        } else {
+                            let prefix = match level {
+                                HeadingLevel::H1 | HeadingLevel::H2 => None,
+                                HeadingLevel::H3 => Some("▸ "),
+                                HeadingLevel::H4 => Some("▪ "),
+                                HeadingLevel::H5 | HeadingLevel::H6 => Some("· "),
+                            };
+                            if let Some(p) = prefix {
+                                cur.push((p.to_string(), theme.dim, None));
+                            }
+                        }
+                    }
+                    Tag::Paragraph => {
+                        if cur.is_empty() {
+                            cur_src_line = ev_line;
+                        }
+                    }
+                    Tag::BlockQuote(_) => {
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                        quote_depth += 1;
+                        if quote_depth <= MAX_QUOTE_DEPTH {
+                            style_stack.push(current_style(&style_stack).patch(theme.dim));
+                        }
+                    }
+                    Tag::CodeBlock(kind) => {
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                        in_code_block = true;
+                        code_buf.clear();
+                        code_start_line = ev_line;
+                        match kind {
+                            CodeBlockKind::Fenced(info) => {
+                                let first = info.split_whitespace().next().unwrap_or("");
+                                code_tag = text::sanitize_inline(first);
+                                code_lang = languages::from_fence_tag(first);
+                                // Body begins on the line after the opening fence.
+                                code_start_line = ev_line.saturating_add(1);
+                            }
+                            CodeBlockKind::Indented => {
+                                code_tag.clear();
+                                code_lang = LanguageId::PlainText;
+                            }
+                        }
+                    }
+                    Tag::List(start) => {
+                        // Never emit bare empty bullet lines when nested lists open directly inside an
+                        // empty item (prevents `- - - ...` nested list OOM bombs).
+                        if !cur.is_empty() {
+                            flush_wrapped(
+                                &mut out,
+                                &mut cur,
+                                &mut cur_bytes,
+                                cur_src_line,
+                                prose_w,
+                                quote_depth,
+                                &mut pending_item_prefix,
+                                &list_stack,
+                                theme,
+                            );
+                        } else {
+                            pending_item_prefix = None;
+                        }
+                        list_stack.push(start);
+                    }
+                    Tag::Item => {
+                        if !cur.is_empty() {
+                            flush_wrapped(
+                                &mut out,
+                                &mut cur,
+                                &mut cur_bytes,
+                                cur_src_line,
+                                prose_w,
+                                quote_depth,
+                                &mut pending_item_prefix,
+                                &list_stack,
+                                theme,
+                            );
+                        }
+                        cur_src_line = ev_line;
+                        let depth = list_stack.len().saturating_sub(1).min(MAX_LIST_DEPTH);
+                        let indent = "  ".repeat(depth);
+                        let marker = match list_stack.last_mut() {
+                            Some(Some(n)) => {
+                                let s = format!("{indent}{n}. ");
+                                *n = n.saturating_add(1);
+                                s
+                            }
+                            _ => format!("{indent}• "),
+                        };
+                        pending_item_prefix = Some((marker, theme.syntax(HighlightKind::Keyword)));
+                    }
+                    Tag::Table(alignments) => {
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                        table = Some(TableBuilder::new(alignments, ev_line));
+                    }
+                    Tag::TableHead => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.in_head = true;
+                            tb.header_src_line = ev_line;
+                            tb.cur_row.clear();
+                        }
+                    }
+                    Tag::TableRow => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.cur_row.clear();
+                            tb.cur_row_src_line = ev_line;
+                        }
+                    }
+                    Tag::TableCell => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.in_cell = true;
+                            tb.cur_cell.clear();
+                            tb.cur_cell_bytes = 0;
+                        }
+                    }
+                    Tag::Emphasis => {
+                        style_stack.push(current_style(&style_stack).add_modifier(Modifier::ITALIC));
+                    }
+                    Tag::Strong => {
+                        style_stack.push(current_style(&style_stack).add_modifier(Modifier::BOLD));
+                    }
+                    Tag::Strikethrough => {
+                        style_stack.push(current_style(&style_stack).add_modifier(Modifier::CROSSED_OUT));
+                    }
+                    Tag::Link { dest_url, .. } => {
+                        if !out.track_source && !ropts.show_link_urls {
+                            // AI compact mode neither indexes links nor displays `(url)` suffixes;
+                            // avoid allocating/cloning `dest_url` (defeats reference-link bombs).
+                            link_stack.push(ActiveLink {
+                                dest_preview: String::new(),
+                                dest_truncated: false,
+                                label_buf: String::new(),
+                                has_image: false,
+                                entry_idx: None,
+                            });
+                        } else {
+                            let raw = dest_url.as_ref().trim();
+                            let capped_dest = crate::util::truncate_on_char_boundary(raw, MAX_MD_LINK_DEST_BYTES);
+                            let entry_idx =
+                                if out.track_source && !capped_dest.is_empty() && out.link_entries.len() < MAX_MD_LINKS
+                                {
+                                    let idx = out.link_entries.len();
+                                    out.link_entries.push(MdLinkEntry {
+                                        label: String::new(),
+                                        dest: capped_dest.to_string(),
+                                        source_line: ev_line,
+                                        rendered_row: None,
+                                    });
+                                    Some(idx)
+                                } else {
+                                    None
+                                };
+                            let preview_cap = MAX_URL_DISPLAY_CHARS * 4 + 16;
+                            let preview_slice = crate::util::truncate_on_char_boundary(raw, preview_cap);
+                            let dest_truncated = preview_slice.len() < raw.len();
+                            link_stack.push(ActiveLink {
+                                dest_preview: preview_slice.to_string(),
+                                dest_truncated,
+                                label_buf: String::new(),
+                                has_image: false,
+                                entry_idx,
+                            });
+                        }
+                        style_stack
+                            .push(current_style(&style_stack).patch(theme.info).add_modifier(Modifier::UNDERLINED));
+                    }
+                    Tag::Image { .. } => {
+                        if let Some(active) = link_stack.last_mut() {
+                            active.has_image = true;
+                        }
+                        image_depth += 1;
+                        if image_depth == 1 {
+                            image_alt.clear();
+                        }
+                    }
+                    _ => {}
+                },
+                Event::End(end) => match end {
+                    TagEnd::Heading(_) => {
+                        let level = active_heading.take();
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                        if style_stack.len() > 1 {
+                            style_stack.pop();
+                        }
+                        if !ropts.compact {
+                            let qprefix = "│ ".repeat(quote_depth.min(MAX_QUOTE_DEPTH));
+                            let rule_w = prose_w.saturating_sub(text::line_width(&qprefix, 4)).max(8);
+                            match level {
+                                Some(HeadingLevel::H1) => {
+                                    let mut spans = Vec::new();
+                                    if !qprefix.is_empty() {
+                                        spans.push(Span::styled(qprefix, theme.dim));
+                                    }
+                                    spans.push(Span::styled("═".repeat(rule_w), theme.syntax(HighlightKind::Function)));
+                                    out.push(Line::from(spans), cur_src_line);
+                                }
+                                Some(HeadingLevel::H2) => {
+                                    let mut spans = Vec::new();
+                                    if !qprefix.is_empty() {
+                                        spans.push(Span::styled(qprefix, theme.dim));
+                                    }
+                                    spans.push(Span::styled("─".repeat(rule_w), theme.dim));
+                                    out.push(Line::from(spans), cur_src_line);
+                                }
+                                _ => {}
+                            }
+                        }
+                        out.push(Line::default(), cur_src_line);
+                    }
+                    TagEnd::Paragraph => {
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                        if list_stack.is_empty() {
+                            out.push(Line::default(), ev_line);
+                        }
+                    }
+                    TagEnd::BlockQuote(_) => {
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                        let prev_depth = quote_depth;
+                        quote_depth = quote_depth.saturating_sub(1);
+                        if prev_depth <= MAX_QUOTE_DEPTH && style_stack.len() > 1 {
+                            style_stack.pop();
+                        }
+                        if quote_depth < MAX_QUOTE_DEPTH && out.lines.last().is_some_and(|l| !l.spans.is_empty()) {
+                            out.push(Line::default(), ev_line);
+                        }
+                    }
+                    TagEnd::List(_) => {
+                        list_stack.pop();
+                        if list_stack.is_empty() && out.lines.last().is_some_and(|l| !l.spans.is_empty()) {
+                            out.push(Line::default(), ev_line);
+                        }
+                    }
+                    TagEnd::Item => {
+                        if !cur.is_empty() {
+                            flush_wrapped(
+                                &mut out,
+                                &mut cur,
+                                &mut cur_bytes,
+                                cur_src_line,
+                                prose_w,
+                                quote_depth,
+                                &mut pending_item_prefix,
+                                &list_stack,
+                                theme,
+                            );
+                        } else {
+                            pending_item_prefix = None;
+                        }
+                    }
+                    TagEnd::TableCell => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.in_cell = false;
+                            if tb.cur_row.len() < MAX_TABLE_COLS {
+                                tb.cur_row.push(std::mem::take(&mut tb.cur_cell));
+                            } else {
+                                tb.cur_cell.clear();
+                            }
+                            tb.cur_cell_bytes = 0;
+                        }
+                    }
+                    TagEnd::TableHead => {
+                        if let Some(tb) = table.as_mut() {
+                            tb.in_head = false;
+                            tb.header = Some(std::mem::take(&mut tb.cur_row));
+                        }
+                    }
+                    TagEnd::TableRow => {
+                        if let Some(tb) = table.as_mut() {
+                            if tb.rows.len() < MAX_TABLE_ROWS {
+                                tb.rows.push(std::mem::take(&mut tb.cur_row));
+                                tb.row_src_lines.push(tb.cur_row_src_line);
+                            } else {
+                                tb.cur_row.clear();
+                                tb.truncated_rows = true;
+                            }
+                        }
+                    }
+                    TagEnd::Table => {
+                        if let Some(tb) = table.take() {
+                            emit_table(&mut out, tb, width, quote_depth.min(MAX_QUOTE_DEPTH), theme);
+                            out.push(Line::default(), ev_line);
+                        }
+                    }
+                    TagEnd::Link => {
+                        if style_stack.len() > 1 {
+                            style_stack.pop();
+                        }
+                        if let Some(active) = link_stack.pop() {
+                            if let Some(idx) = active.entry_idx
+                                && let Some(entry) = out.link_entries.get_mut(idx)
+                            {
+                                let clean_lbl = text::sanitize_inline(active.label_buf.trim());
+                                entry.label = if clean_lbl.is_empty() {
+                                    let fallback =
+                                        crate::util::truncate_on_char_boundary(&entry.dest, MAX_MD_LINK_LABEL_BYTES);
+                                    text::sanitize_inline(fallback)
+                                } else {
+                                    clean_lbl
+                                };
+                            }
+                            if ropts.show_link_urls && !active.has_image && !active.dest_preview.is_empty() {
+                                let clean_url = text::sanitize_inline(&active.dest_preview);
+                                let same_as_label = !active.dest_truncated && clean_url == active.label_buf.trim();
+                                if !clean_url.is_empty() && !same_as_label {
+                                    let mut clipped = crate::tui::render::clip(&clean_url, MAX_URL_DISPLAY_CHARS);
+                                    if active.dest_truncated && !clipped.ends_with('…') {
+                                        clipped =
+                                            crate::tui::render::clip(&format!("{clipped}…"), MAX_URL_DISPLAY_CHARS);
+                                    }
+                                    push_inline(
+                                        &mut table,
+                                        &mut cur,
+                                        &mut cur_bytes,
+                                        &mut cur_overflow,
+                                        block_cap,
+                                        &mut cur_src_line,
+                                        format!(" ({clipped})"),
+                                        theme.dim,
+                                        active.entry_idx,
+                                        ev_line,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    TagEnd::Image => {
+                        if image_depth > 0 {
+                            image_depth -= 1;
+                            if image_depth == 0 {
+                                let alt = text::sanitize_inline(image_alt.trim());
+                                let label = if alt.is_empty() { "[img]".to_string() } else { format!("[img: {alt}]") };
+                                let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                                if let Some(active) = link_stack.last_mut() {
+                                    push_capped(&mut active.label_buf, &label, 512);
+                                }
+                                push_inline(
+                                    &mut table,
+                                    &mut cur,
+                                    &mut cur_bytes,
+                                    &mut cur_overflow,
+                                    block_cap,
+                                    &mut cur_src_line,
+                                    label,
+                                    theme.dim,
+                                    cur_link,
+                                    ev_line,
+                                );
+                                image_alt.clear();
+                            }
+                        }
+                    }
+                    TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough if style_stack.len() > 1 => {
+                        style_stack.pop();
+                    }
+                    _ => {}
+                },
+                Event::TaskListMarker(checked) => {
+                    let depth = list_stack.len().saturating_sub(1).min(MAX_LIST_DEPTH);
+                    let indent = "  ".repeat(depth);
+                    let (glyph, st) =
+                        if checked { ("☑ ", theme.syntax(HighlightKind::String)) } else { ("☐ ", theme.dim) };
+                    pending_item_prefix = Some((format!("{indent}{glyph}"), st));
+                }
+                Event::Text(t) => {
+                    if image_depth > 0 {
+                        push_capped(&mut image_alt, &t, 256);
+                        continue;
+                    }
+                    let clean = sanitize_preserve_spaces(&t);
+                    if !clean.is_empty() {
+                        if let Some(active) = link_stack.last_mut() {
+                            push_capped(&mut active.label_buf, &clean, 512);
+                        }
+                        let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                        push_inline(
+                            &mut table,
+                            &mut cur,
+                            &mut cur_bytes,
+                            &mut cur_overflow,
+                            block_cap,
+                            &mut cur_src_line,
+                            clean,
+                            current_style(&style_stack),
+                            cur_link,
+                            ev_line,
+                        );
+                    }
+                }
+                Event::Code(t) => {
+                    if image_depth > 0 {
+                        push_capped(&mut image_alt, &t, 256);
+                        continue;
+                    }
+                    let clean = sanitize_preserve_spaces(&t);
+                    if !clean.is_empty() {
+                        if let Some(active) = link_stack.last_mut() {
+                            push_capped(&mut active.label_buf, &clean, 512);
+                        }
+                        let st = theme.syntax(HighlightKind::String);
+                        let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                        push_inline(
+                            &mut table,
+                            &mut cur,
+                            &mut cur_bytes,
+                            &mut cur_overflow,
+                            block_cap,
+                            &mut cur_src_line,
+                            clean,
+                            st,
+                            cur_link,
+                            ev_line,
+                        );
+                    }
+                }
+                Event::SoftBreak => {
+                    if image_depth > 0 {
+                        push_capped(&mut image_alt, " ", 256);
+                        continue;
+                    }
+                    if let Some(active) = link_stack.last_mut() {
+                        push_capped(&mut active.label_buf, " ", 512);
+                    }
                     let cur_link = link_stack.last().and_then(|a| a.entry_idx);
-                    push_inline(&mut table, &mut cur, &mut cur_src_line, clean, theme.dim, cur_link, ev_line);
+                    push_inline(
+                        &mut table,
+                        &mut cur,
+                        &mut cur_bytes,
+                        &mut cur_overflow,
+                        block_cap,
+                        &mut cur_src_line,
+                        " ".to_string(),
+                        current_style(&style_stack),
+                        cur_link,
+                        ev_line,
+                    );
                 }
+                Event::HardBreak => {
+                    if table.is_some() {
+                        let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                        push_inline(
+                            &mut table,
+                            &mut cur,
+                            &mut cur_bytes,
+                            &mut cur_overflow,
+                            block_cap,
+                            &mut cur_src_line,
+                            " ".to_string(),
+                            current_style(&style_stack),
+                            cur_link,
+                            ev_line,
+                        );
+                    } else {
+                        flush_wrapped(
+                            &mut out,
+                            &mut cur,
+                            &mut cur_bytes,
+                            cur_src_line,
+                            prose_w,
+                            quote_depth,
+                            &mut pending_item_prefix,
+                            &list_stack,
+                            theme,
+                        );
+                    }
+                }
+                Event::Rule => {
+                    flush_wrapped(
+                        &mut out,
+                        &mut cur,
+                        &mut cur_bytes,
+                        cur_src_line,
+                        prose_w,
+                        quote_depth,
+                        &mut pending_item_prefix,
+                        &list_stack,
+                        theme,
+                    );
+                    let qprefix = "│ ".repeat(quote_depth.min(MAX_QUOTE_DEPTH));
+                    let rule_w = if ropts.compact {
+                        width.min(80)
+                    } else {
+                        prose_w.saturating_sub(text::line_width(&qprefix, 4)).max(8)
+                    };
+                    let mut spans = Vec::new();
+                    if !qprefix.is_empty() {
+                        spans.push(Span::styled(qprefix, theme.dim));
+                    }
+                    spans.push(Span::styled("─".repeat(rule_w), theme.dim));
+                    out.push(Line::from(spans), ev_line);
+                    if !ropts.compact {
+                        out.push(Line::default(), ev_line);
+                    }
+                }
+                Event::Html(t) | Event::InlineHtml(t) => {
+                    let clean = sanitize_preserve_spaces(&t);
+                    if !clean.is_empty() {
+                        let cur_link = link_stack.last().and_then(|a| a.entry_idx);
+                        push_inline(
+                            &mut table,
+                            &mut cur,
+                            &mut cur_bytes,
+                            &mut cur_overflow,
+                            block_cap,
+                            &mut cur_src_line,
+                            clean,
+                            theme.dim,
+                            cur_link,
+                            ev_line,
+                        );
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if !out.truncated {
@@ -1545,6 +2064,7 @@ fn render_markdown_core(
             flush_wrapped(
                 &mut out,
                 &mut cur,
+                &mut cur_bytes,
                 cur_src_line,
                 prose_w,
                 quote_depth,
@@ -1554,6 +2074,9 @@ fn render_markdown_core(
             );
         }
     }
+    if cur_overflow {
+        out.truncated = true;
+    }
     if out.truncated || out.lines.len() >= ropts.max_rows {
         out.truncated = true;
         let keep = ropts.max_rows.saturating_sub(1);
@@ -1562,6 +2085,10 @@ fn render_markdown_core(
             out.row_to_source.truncate(keep);
             out.link_spans.retain(|s| s.row < keep);
         }
+        for blk in &mut out.pending_code {
+            blk.row_end = blk.row_end.min(keep);
+        }
+        out.pending_code.retain(|blk| blk.row_start < blk.row_end);
         let msg =
             if ropts.compact { "[… output truncated …]" } else { "[… truncated — press Space M for raw …]" };
         let last_src = out.last_src_line;
@@ -2077,6 +2604,7 @@ fn hard_wrap_spans(pieces: &[(String, Style)], width: usize, max_rows: usize) ->
 fn flush_wrapped(
     out: &mut DocOut,
     cur: &mut Vec<InlinePiece>,
+    cur_bytes: &mut usize,
     src_line: usize,
     width: usize,
     quote_depth: usize,
@@ -2084,6 +2612,7 @@ fn flush_wrapped(
     list_stack: &[Option<u64>],
     theme: &Theme,
 ) {
+    *cur_bytes = 0;
     if (cur.is_empty() && pending_item_prefix.is_none()) || out.is_full() {
         cur.clear();
         *pending_item_prefix = None;
@@ -2700,5 +3229,355 @@ This link wraps [across multiple words in a narrow viewport](docs/wrapped.md) cl
         let tbl_plain = line_plain_text(&cache.lines()[tbl_row]);
         let tbl_col = text::line_width(&tbl_plain[..tbl_plain.find("table").unwrap()], 4);
         assert_eq!(cache.link_at(tbl_row, tbl_col), Some("docs/tbl.md"));
+    }
+
+    #[test]
+    fn reference_link_amplification_bomb_is_bounded_in_doc_and_ai_modes() {
+        let mut md = format!("[a]: https://example.com/{}\n\n", "x".repeat(400_000));
+        for _ in 0..8_000 {
+            md.push_str("[ ][a] ");
+        }
+        let buf = buf_from(&md);
+        let theme = test_theme();
+
+        let t0 = Instant::now();
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&buf, 80, 1, &theme);
+        assert!(t0.elapsed() < Duration::from_secs(3), "doc render stalled: {:?}", t0.elapsed());
+        assert!(cache.links().len() <= MAX_MD_LINKS);
+        for entry in cache.links() {
+            assert!(entry.dest.len() <= MAX_MD_LINK_DEST_BYTES, "dest exceeded cap: {}", entry.dest.len());
+            assert!(entry.label.len() <= MAX_MD_LINK_LABEL_BYTES * 4, "label exceeded cap: {}", entry.label.len());
+        }
+
+        let t1 = Instant::now();
+        let mut ai = MarkdownCache::default();
+        ai.update(&md, 80, 1, &theme, false);
+        assert!(t1.elapsed() < Duration::from_secs(3), "AI compact render stalled: {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn yaml_frontmatter_only_at_byte_zero_and_repeated_rules_stay_linear() {
+        let theme = test_theme();
+
+        // 1) O(N^2) pulldown-cmark metadata-block trigger must stay strictly linear.
+        let bomb = "> ---\n".repeat(40_000);
+        let bomb_buf = buf_from(&bomb);
+        let t0 = Instant::now();
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&bomb_buf, 80, 1, &theme);
+        let syms = extract_headings(&bomb_buf);
+        assert!(syms.is_empty());
+        assert!(t0.elapsed() < Duration::from_secs(3), "repeated > --- stalled: {:?}", t0.elapsed());
+
+        // 2) Mid-document `--- ... ---` must NOT be swallowed as frontmatter (doc + outline).
+        let mid = "Intro\n\n---\n## Real Section\nImportant body\n\n---\n";
+        let mid_buf = buf_from(mid);
+        cache.update(&mid_buf, 80, 1, &theme);
+        let mid_out = rendered_text(cache.lines());
+        assert!(mid_out.contains("Real Section") && mid_out.contains("Important body"), "swallowed:\n{mid_out}");
+        assert!(!mid_out.contains("frontmatter"), "false frontmatter mid-doc:\n{mid_out}");
+        let mid_syms = extract_headings(&mid_buf);
+        assert_eq!(mid_syms.len(), 1);
+        assert_eq!(mid_syms[0].name, "Real Section");
+
+        // Mid-document setext heading under `---` also renders instead of being swallowed.
+        let mid_setext = "Intro\n\n---\n## Real Section\nSetext Heading\n---\n";
+        let setext_buf = buf_from(mid_setext);
+        let setext_syms = extract_headings(&setext_buf);
+        assert_eq!(
+            setext_syms.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            vec!["Real Section", "Setext Heading"]
+        );
+
+        // 3) Byte-0 `---` followed by blank line is a horizontal rule, not frontmatter.
+        let rule_top = "---\n\n# Top Title\n\n---\n";
+        let rule_buf = buf_from(rule_top);
+        cache.update(&rule_buf, 80, 1, &theme);
+        let rule_out = rendered_text(cache.lines());
+        assert!(rule_out.contains("Top Title") && !rule_out.contains("frontmatter"), "rule_top:\n{rule_out}");
+
+        // 4) AI panel (`MarkdownCache`) never swallows `---` blocks after blank lines.
+        let ai_md = "Summary:\n\n---\n1. Keep lock.\n2. Safe path.\n---\n";
+        let mut ai = MarkdownCache::default();
+        ai.update(ai_md, 80, 1, &theme, false);
+        let mut ai_lines = Vec::new();
+        ai.slice_into(0, ai.total_lines(), &mut ai_lines);
+        let ai_out = rendered_text(&ai_lines);
+        assert!(ai_out.contains("Keep lock.") && ai_out.contains("Safe path."), "AI swallowed:\n{ai_out}");
+        assert!(!ai_out.contains("frontmatter"), "AI emitted frontmatter:\n{ai_out}");
+
+        // 5) Real byte-0 YAML frontmatter is collapsed AND excluded from `extract_headings`,
+        //    preserving exact source line numbers for subsequent headings.
+        let fm = "---\ntitle: Demo\n# yaml comment\n---\n\n# Actual Heading\n";
+        let fm_buf = buf_from(fm);
+        cache.update(&fm_buf, 80, 1, &theme);
+        let fm_out = rendered_text(cache.lines());
+        assert!(fm_out.contains("frontmatter (2 lines)"), "missing frontmatter:\n{fm_out}");
+        let fm_syms = extract_headings(&fm_buf);
+        assert_eq!(fm_syms.len(), 1, "YAML comment must not be extracted as heading");
+        assert_eq!(fm_syms[0].name, "Actual Heading");
+        assert_eq!(fm_syms[0].start_line, 5);
+    }
+
+    #[test]
+    fn zero_row_markdown_document_hits_cache_without_reparsing() {
+        let mut md = String::new();
+        for i in 0..5_000 {
+            md.push_str(&format!("[k{i}]: https://example.com/{i}\n"));
+        }
+        let buf = buf_from(&md);
+        let theme = test_theme();
+        let mut cache = MarkdownDocCache::default();
+        assert_eq!(cache.update(&buf, 80, 1, &theme), 0);
+        assert_eq!(cache.rev(), buf.rev);
+
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            assert_eq!(cache.update(&buf, 80, 1, &theme), 0);
+        }
+        assert!(t0.elapsed() < Duration::from_millis(50), "0-row cache missed: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn highlight_visible_never_overwrites_50k_truncation_banner() {
+        let mut md = String::with_capacity(600_000);
+        // Exhaust MAX_HIGHLIGHTED_BLOCKS = 64 first.
+        for i in 0..64 {
+            md.push_str(&format!("```rust\nfn b_{i}() {{}}\n```\n\n"));
+        }
+        // Pad with short list items until just before MAX_DOC_RENDERED_LINES = 50_000.
+        // Each of the 64 code blocks produces 4 rows (`┌ rust`, body, `└`, blank) = 256 rows.
+        for i in 0..(MAX_DOC_RENDERED_LINES - 260) {
+            md.push_str(&format!("- r{i}\n"));
+        }
+        // Final deferred Rust block straddles row 50,000.
+        md.push_str("\n```rust\nfn last_one() -> u32 { 1 }\nfn last_two() -> u32 { 2 }\nfn last_three() -> u32 { 3 }\nfn last_four() -> u32 { 4 }\nfn last_five() -> u32 { 5 }\n```\n");
+        let buf = buf_from(&md);
+        assert!(buf.text.len() <= MAX_MARKDOWN_INPUT_BYTES);
+        let theme = test_theme();
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&buf, 80, 1, &theme);
+        assert!(cache.is_truncated());
+        assert_eq!(cache.total_lines(), MAX_DOC_RENDERED_LINES);
+        let before_tail = line_plain_text(cache.lines().last().unwrap());
+        assert!(before_tail.contains("truncated"), "before tail: {before_tail}");
+
+        // Lazily highlighting the bottom viewport must NEVER overwrite the truncation notice.
+        cache.highlight_visible(MAX_DOC_RENDERED_LINES - 40, 40, &theme);
+        let after_tail = line_plain_text(cache.lines().last().unwrap());
+        assert_eq!(after_tail, before_tail, "highlight_visible overwrote truncation banner!");
+    }
+
+    #[test]
+    fn split_yaml_frontmatter_handles_multibyte_char_at_64k_boundary() {
+        let theme = test_theme();
+        // `é` (2 bytes) straddles byte 65,536 in both valid-frontmatter and unclosed-frontmatter docs.
+        let doc_a = format!("---\ntitle: x\n---\n{}é\n# After\n", "a".repeat(65_518));
+        let buf_a = buf_from(&doc_a);
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&buf_a, 80, 1, &theme);
+        assert!(rendered_text(cache.lines()).contains("frontmatter (1 line)"));
+        assert_eq!(extract_headings(&buf_a).len(), 1);
+
+        let doc_b = format!("---\n{}é\n---\n", "a".repeat(65_531));
+        let buf_b = buf_from(&doc_b);
+        cache.update(&buf_b, 80, 1, &theme);
+        let _ = extract_headings(&buf_b);
+    }
+
+    #[test]
+    fn gfm_table_autocompleted_cell_bomb_stays_bounded() {
+        // Each 2.5 KiB table triggers ~262k autocompleted empty cells in pulldown-cmark 0.13.6
+        // if ENABLE_TABLES is left on across 60 tables (~760 MiB unmitigated).
+        let one_table = format!("{}\n{}\n{}# x\n", "|".repeat(419), "-|".repeat(417) + "-", "a\n".repeat(628));
+        let bomb = one_table.repeat(60);
+        let buf = buf_from(&bomb);
+        let theme = test_theme();
+
+        let t0 = Instant::now();
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&buf, 80, 1, &theme);
+        let syms = extract_headings(&buf);
+        assert_eq!(syms.len(), 60);
+        assert!(t0.elapsed() < Duration::from_secs(3), "table OOM bomb stalled: {:?}", t0.elapsed());
+
+        // Blockquote fence-drop prefix must not fool the table-budget scanner either.
+        let escaped_bomb = format!("> ```\n{bomb}");
+        let buf2 = buf_from(&escaped_bomb);
+        let t1 = Instant::now();
+        cache.update(&buf2, 80, 1, &theme);
+        assert!(t1.elapsed() < Duration::from_secs(3), "blockquote-fence table bomb stalled: {:?}", t1.elapsed());
+
+        // AI compact mode (`MarkdownCache`) is also bounded when finalized.
+        let mut ai = MarkdownCache::default();
+        let t2 = Instant::now();
+        ai.update(&bomb, 80, 1, &theme, false);
+        assert!(t2.elapsed() < Duration::from_secs(3), "AI table bomb stalled: {:?}", t2.elapsed());
+    }
+
+    #[test]
+    fn scan_link_title_quadratic_bomb_stays_linear() {
+        let theme = test_theme();
+        let bomb_lf = format!("[a](b \"\n{}\")", "a\n".repeat(25_000));
+        let bomb_cr = format!("[a](b \"\r{}\")", "a\r".repeat(25_000));
+        let bomb_bq = format!("> ```\n{bomb_lf}");
+        for (label, text) in [("lf", bomb_lf), ("cr", bomb_cr), ("bq_fence_drop", bomb_bq)] {
+            let buf = buf_from(&text);
+            let t0 = Instant::now();
+            let mut cache = MarkdownDocCache::default();
+            cache.update(&buf, 80, 1, &theme);
+            let _ = extract_headings(&buf);
+            let mut ai = MarkdownCache::default();
+            ai.update(&text, 80, 1, &theme, false);
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "scan_link_title bomb ({label}) stalled: {:?}",
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn round3_pulldown_cmark_parser_differential_and_container_bombs_stay_bounded() {
+        let theme = test_theme();
+
+        // 1) HTML-comment fence, list-dedent fence, bare-\r fence, and permissive table delimiters
+        //    (trailing `:`, interior space `- -`, multiple colons `-:-`) must NOT bypass table budget.
+        let base_table = format!("{}\n{}\n{}# x\n", "|".repeat(419), "-|".repeat(417) + ":", "a\n".repeat(628));
+        let table_variants = [
+            ("html_comment_fence", format!("<!--\n```\n-->\n{}", base_table.repeat(40))),
+            ("list_dedent_fence", format!("- a\n\n  ```\n{}", base_table.repeat(40))),
+            ("bare_cr_fence", format!("```\r`\n{}", base_table.repeat(40))),
+            (
+                "interior_space_delim",
+                format!("{}\n{}\n{}# x\n", "|".repeat(419), "- -|".repeat(417) + "- -", "a\n".repeat(628)).repeat(40),
+            ),
+            (
+                "multi_colon_delim",
+                format!("{}\n{}\n{}# x\n", "|".repeat(419), "-:-|".repeat(417) + "-:-", "a\n".repeat(628)).repeat(40),
+            ),
+            (
+                "indented_hash_row",
+                format!("{}\n{}\n{}# x\n", "|".repeat(419), "-|".repeat(417) + "-", "    # x\n".repeat(628)).repeat(40),
+            ),
+        ];
+        for (name, md) in table_variants {
+            assert!(!markdown_options_for(&md).contains(Options::ENABLE_TABLES), "{name} bypassed table budget!");
+            let buf = buf_from(&md);
+            let t0 = Instant::now();
+            let mut cache = MarkdownDocCache::default();
+            cache.update(&buf, 80, 1, &theme);
+            assert!(t0.elapsed() < Duration::from_secs(3), "{name} stalled: {:?}", t0.elapsed());
+        }
+
+        // 2) HTML-comment / list-dedent fence + huge-line `<`-flood `scan_link_title` bombs.
+        let link_variants = [
+            ("html_comment_link", format!("<!--\n```\n-->\n[a](b \"\n{}\")", "a\n".repeat(25_000))),
+            ("list_dedent_link", format!("- a\n\n  ```\n[a](b \"\n{}\")", "a\n".repeat(25_000))),
+            ("bare_cr_link", format!("```\r`\n[a](b \"\n{}\")", "a\n".repeat(25_000))),
+            ("huge_line_255_link", format!("[a](b \"[a](b '[a](b ({}\n{}", "<".repeat(300_000), "a\n".repeat(254))),
+        ];
+        for (name, md) in link_variants {
+            let buf = buf_from(&md);
+            let t0 = Instant::now();
+            let mut cache = MarkdownDocCache::default();
+            cache.update(&buf, 80, 1, &theme);
+            let _ = extract_headings(&buf);
+            assert!(t0.elapsed() < Duration::from_secs(3), "{name} stalled: {:?}", t0.elapsed());
+        }
+
+        // 3) `scan_hrule` single-line bomb and `scan_containers(..., false)` deep-spine bombs
+        //    (including AI `> \n` blockquote spine and tab-escalated multi-line list spine).
+        let mut tab_escalated = String::new();
+        for k in 0..80 {
+            tab_escalated.push_str(&"\t".repeat(k * 4));
+            tab_escalated.push_str(&"- ".repeat(8));
+            tab_escalated.push('\n');
+        }
+        tab_escalated.push_str(&"\t".repeat(320));
+        tab_escalated.push_str("    x\n");
+        tab_escalated.push_str(&"\n".repeat(50_000));
+
+        let container_variants = [
+            ("scan_hrule_quote_bullets", format!("{}{}x", ">".repeat(120_000), "- ".repeat(60_000))),
+            ("scan_hrule_ordered_bullets", format!("{}{}x", "1. ".repeat(40_000), "- ".repeat(60_000))),
+            ("deep_list_blank_spine", format!("{}    x\n{}", "- ".repeat(60_000), "\n".repeat(80_000))),
+            ("ai_quote_list_spine", format!("> {}    x\n{}", "- ".repeat(40_000), "> \n".repeat(60_000))),
+            ("tab_escalated_spine", tab_escalated),
+        ];
+        for (name, md) in container_variants {
+            let buf = buf_from(&md);
+            let t0 = Instant::now();
+            let mut cache = MarkdownDocCache::default();
+            cache.update(&buf, 80, 1, &theme);
+            let _ = extract_headings(&buf);
+            let mut ai = MarkdownCache::default();
+            ai.update(&md, 80, 1, &theme, false);
+            assert!(t0.elapsed() < Duration::from_secs(3), "{name} stalled: {:?}", t0.elapsed());
+        }
+    }
+
+    #[test]
+    fn round4_post_quote_tabs_and_table_clobber_rows_stay_bounded() {
+        let theme = test_theme();
+
+        // 1) Post-`>` tab-escalated nested list spine bomb (previously bypassed `indent_cols`
+        //    because whitespace after `>` did not advance `eff_depth`).
+        let mut post_quote_spine = format!("> {}+\n", "+ ".repeat(30));
+        for k in 1..=80 {
+            post_quote_spine.push_str("> ");
+            post_quote_spine.push_str(&"\t".repeat(1 + 15 * k));
+            post_quote_spine.push_str(&"+ ".repeat(30));
+            post_quote_spine.push('\n');
+        }
+        post_quote_spine.push_str("> ");
+        post_quote_spine.push_str(&"\t".repeat(1 + 15 * 81));
+        post_quote_spine.push_str("```\n");
+        post_quote_spine.push_str(&">\n".repeat(40_000));
+
+        let buf_spine = buf_from(&post_quote_spine);
+        let t0 = Instant::now();
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&buf_spine, 80, 1, &theme);
+        let _ = extract_headings(&buf_spine);
+        let mut ai = MarkdownCache::default();
+        ai.update(&post_quote_spine, 80, 1, &theme, false);
+        assert!(t0.elapsed() < Duration::from_secs(3), "post-quote tab spine stalled: {:?}", t0.elapsed());
+
+        // 2) Delimiter-shaped body rows (`|-|`, `-|`) and non-interrupting lines (`2. `, `    - `)
+        //    must never shrink or clear `active_cols` in `markdown_options_for`.
+        for (name, poison_row) in
+            [("pipe_dash_pipe", "|-|\n"), ("dash_pipe", "-|\n"), ("ordered_2", "2. \n"), ("indented_dash", "    - \n")]
+        {
+            let one =
+                format!("{}\n{}\n{}{}# x\n", "|".repeat(513), "-|".repeat(511) + "-", poison_row, "a\n".repeat(511));
+            let bomb = one.repeat(128);
+            assert!(
+                !markdown_options_for(&bomb).contains(Options::ENABLE_TABLES),
+                "{name} bypassed MAX_DOC_TABLE_CELL_BUDGET!"
+            );
+            let buf = buf_from(&bomb);
+            let t1 = Instant::now();
+            cache.update(&buf, 80, 1, &theme);
+            assert!(t1.elapsed() < Duration::from_secs(3), "{name} stalled: {:?}", t1.elapsed());
+        }
+    }
+
+    #[test]
+    fn round5_bare_cr_code_fence_bomb_stays_linear() {
+        // Without 1-for-1 bare `\r` -> `\n` normalization, `pulldown-cmark 0.13.6`'s
+        // `scan_code_fence` calls `scan_nextline` (`memchr(b'\n')`) across the rest of the buffer
+        // on every bare-`\r` line (~28.8 GiB scanned for 120k lines).
+        let bomb = "```\r".repeat(120_000);
+        let buf = buf_from(&bomb);
+        let theme = test_theme();
+        let t0 = Instant::now();
+        let mut cache = MarkdownDocCache::default();
+        cache.update(&buf, 80, 1, &theme);
+        let _ = extract_headings(&buf);
+        let mut ai = MarkdownCache::default();
+        ai.update(&bomb, 80, 1, &theme, false);
+        assert!(t0.elapsed() < Duration::from_secs(3), "bare-CR code fence bomb stalled: {:?}", t0.elapsed());
     }
 }

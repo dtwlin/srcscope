@@ -548,6 +548,9 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
         draw_markdown_preview(f, app, &buf, inner, &theme, hits);
         return;
     }
+    if app.search.as_ref().is_some_and(|s| s.show && (s.rev != buf.rev || s.rendered_width.is_some())) {
+        app.search_refresh();
+    }
     let digits = buf.line_count().to_string().len().max(3);
     let show_blame = app.blame.enabled && inner.width as usize >= digits + 2 + BLAME_GUTTER_WIDTH + 12;
     let blame_w = if show_blame { BLAME_GUTTER_WIDTH + 1 } else { 0 };
@@ -578,11 +581,14 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     let left = app.code.left;
     let cur = app.code.cur;
     for (i, &line) in sticky.iter().enumerate() {
-        hits.push(Region::new(Rect::new(inner.x, inner.y + i as u16, inner.width, 1), HitTarget::Sticky { line }));
+        hits.push(Region::new(
+            Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
+            HitTarget::Sticky { line, rev: buf.rev },
+        ));
     }
     if rows > 0 {
         let text_rows = Rect::new(inner.x, inner.y + sticky.len() as u16, inner.width, rows as u16);
-        hits.push(Region::new(text_rows, HitTarget::CodeText { gutter: gutter as u16 }));
+        hits.push(Region::new(text_rows, HitTarget::CodeText { gutter: gutter as u16, rev: buf.rev }));
     }
 
     // Highlight spans for the visible window (cached per buffer revision, parse result, and
@@ -602,7 +608,7 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     let word = text::ident_at(buf.line(cur.line), cur.col, buf.lang)
         .map(|(s, e)| buf.line(cur.line)[s..e].to_string())
         .filter(|w| w.len() >= 2);
-    let search = app.search.as_ref().filter(|s| s.show && s.rev == buf.rev);
+    let search = app.search.as_ref().filter(|s| s.show && s.rev == buf.rev && s.rendered_width.is_none());
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(height);
     for (&h, spans) in sticky.iter().zip(&sticky_spans) {
         let mut v = Vec::new();
@@ -732,7 +738,7 @@ fn draw_markdown_preview(
     app.code.rows = height;
     app.code.cols = render_w;
     app.code.md_cache.highlight_visible(app.code.md_scroll, height, theme);
-    hits.push(Region::new(inner, HitTarget::MarkdownBody { max_scroll, margin_x: margin_x as u16 }));
+    hits.push(Region::new(inner, HitTarget::MarkdownBody { max_scroll, margin_x: margin_x as u16, rev: buf.rev }));
 
     let scroll = app.code.md_scroll;
     let search = app.search.as_ref().filter(|s| s.show && s.rev == buf.rev && s.rendered_width == Some(render_w));

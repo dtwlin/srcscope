@@ -415,10 +415,30 @@ impl App {
     }
 
     fn motion_markdown_preview(&mut self, buf: &SourceBuffer, m: Motion, count: Option<usize>) {
+        if self.code.md_cache.rev() != buf.rev {
+            let theme = self.theme.clone();
+            let w = self.code.cols.max(8);
+            self.code.md_cache.update(buf, w, self.theme_gen, &theme);
+        }
         let n = count.unwrap_or(1);
         let rows = self.code.rows.max(1);
         let total = self.code.md_cache.total_lines();
         let max_scroll = total.saturating_sub(rows);
+        if matches!(
+            m,
+            Motion::Down
+                | Motion::Up
+                | Motion::HalfDown
+                | Motion::HalfUp
+                | Motion::PageDown
+                | Motion::PageUp
+                | Motion::NextParagraph
+                | Motion::PrevParagraph
+        ) && let Some(pending) = self.code.md_pending_line.take()
+            && let Some(row) = self.code.md_cache.rendered_row_for_source(pending)
+        {
+            self.code.md_scroll = row.saturating_sub(rows / 3).min(max_scroll);
+        }
         let mut scroll_updated = true;
         match m {
             Motion::Down => self.code.md_scroll = self.code.md_scroll.saturating_add(n).min(max_scroll),
@@ -513,6 +533,7 @@ impl App {
             }
         }
         if scroll_updated {
+            self.code.md_pending_line = None;
             let src =
                 self.code.md_cache.source_line_for_row(self.code.md_scroll).min(buf.line_count().saturating_sub(1));
             self.code.cur = Cursor::new(src, 0);

@@ -52,7 +52,7 @@ fn click_places_the_cursor_and_drag_selects_text() {
     assert_eq!(f.app.clipboard_request.take().as_deref(), Some("total "));
     // A click in the gutter goes to the start of that line and clears the selection.
     let (r, t) = f.region(|t| matches!(t, HitTarget::CodeText { .. }));
-    let HitTarget::CodeText { gutter } = t else { unreachable!() };
+    let HitTarget::CodeText { gutter, .. } = t else { unreachable!() };
     assert!(gutter > 0);
     f.click(r.x, r.y + 2);
     assert_eq!((f.app.code.cur.line, f.app.code.cur.col), (2, 0));
@@ -100,8 +100,8 @@ fn sticky_header_click_jumps_to_the_scope() {
     f.wait_parsed();
     f.keys("40G");
     f.render(100, 30);
-    f.region(|t| *t == HitTarget::Sticky { line: 2 });
-    let (r, _) = f.region(|t| *t == HitTarget::Sticky { line: 0 });
+    f.region(|t| matches!(t, HitTarget::Sticky { line: 2, .. }));
+    let (r, _) = f.region(|t| matches!(t, HitTarget::Sticky { line: 0, .. }));
     f.click(r.x + 5, r.y);
     assert_eq!(f.app.code.cur.line, 0);
     f.ctrl('o');
@@ -274,7 +274,7 @@ fn sticky_header_click_after_the_file_shrank_stays_in_bounds() {
     f.wait_parsed();
     f.keys("40G");
     f.render(100, 30);
-    let (r, _) = f.region(|t| *t == HitTarget::Sticky { line: 2 });
+    let (r, _) = f.region(|t| matches!(t, HitTarget::Sticky { line: 2, .. }));
     // The file shrinks on disk and the reload is handled before the click, in the same
     // event batch (the click's region is from the previous frame).
     common::write(&f.root, "lib/long.rs", "fn tiny() {}\n");

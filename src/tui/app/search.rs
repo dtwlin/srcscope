@@ -110,7 +110,11 @@ impl App {
         self.search_refresh();
         if self.is_markdown_preview() {
             let rows = self.code.rows.max(1);
-            let cur_row = self.code.md_scroll;
+            let cur_row = self
+                .code
+                .md_pending_line
+                .and_then(|l| self.code.md_cache.rendered_row_for_source(l))
+                .unwrap_or(self.code.md_scroll);
             let (i, wrapped, total, row) = {
                 let Some(s) = &mut self.search else {
                     return self.toast(Level::Info, "no previous search".into());
@@ -144,6 +148,7 @@ impl App {
                 (idx, wrapped, len, s.matches[idx].0)
             };
             self.record_jump();
+            self.code.md_pending_line = None;
             let max_scroll = self.code.md_cache.total_lines().saturating_sub(rows);
             self.code.md_scroll = row.saturating_sub(rows / 3).min(max_scroll);
             let src_line = self.code.md_cache.source_line_for_row(row);
@@ -213,6 +218,9 @@ impl App {
             }
             let i = s.active_idx.filter(|&idx| idx < s.matches.len())?;
             return Some((i + 1, s.matches.len()));
+        }
+        if s.rendered_width.is_some() {
+            return None;
         }
         let cur = (self.code.cur.line, self.code.cur.col);
         let i = s.matches.binary_search_by_key(&cur, |m| (m.0, m.1)).ok()?;

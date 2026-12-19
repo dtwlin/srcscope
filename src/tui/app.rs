@@ -678,6 +678,8 @@ impl App {
             AppEvent::Input(Event::Resize(w, h)) => {
                 self.last_width = w;
                 self.last_height = h;
+                self.hits.clear();
+                self.drag = None;
                 self.dirty = true;
             }
             AppEvent::Input(Event::FocusGained) => self.reload_active(false),
