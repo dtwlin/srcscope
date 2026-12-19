@@ -51,6 +51,7 @@ pub enum SettingField {
     TabWidth,
     MarkdownPreview,
     MenuBar,
+    Scrollbars,
     // Editor
     EditorCommand,
     EditorDetached,
@@ -62,7 +63,7 @@ pub enum SettingField {
 }
 
 impl SettingField {
-    pub const ALL: [SettingField; 22] = [
+    pub const ALL: [SettingField; 23] = [
         SettingField::ApiKey,
         SettingField::ClearSavedKey,
         SettingField::Model,
@@ -80,6 +81,7 @@ impl SettingField {
         SettingField::TabWidth,
         SettingField::MarkdownPreview,
         SettingField::MenuBar,
+        SettingField::Scrollbars,
         SettingField::EditorCommand,
         SettingField::EditorDetached,
         SettingField::LspEnabled,
@@ -117,6 +119,7 @@ impl SettingField {
             SettingField::TabWidth => "Tab width (1-16)",
             SettingField::MarkdownPreview => "Markdown preview",
             SettingField::MenuBar => "Menu bar",
+            SettingField::Scrollbars => "Scrollbars",
             SettingField::EditorCommand => "Editor command",
             SettingField::EditorDetached => "Detached GUI editor",
             SettingField::LspEnabled => "LSP enabled",
@@ -150,6 +153,7 @@ impl SettingField {
 pub struct SettingsState {
     pub sel: usize,
     pub scroll: usize,
+    pub manual_scroll: bool,
     pub editing: bool,
     pub error: Option<String>,
     // AI / Gemini drafts
@@ -177,6 +181,7 @@ pub struct SettingsState {
     pub tab_width: TextInput,
     pub markdown_preview: bool,
     pub menu_bar: bool,
+    pub scrollbars: bool,
     // Editor drafts
     pub editor_command: TextInput,
     pub editor_detached: bool,
@@ -198,6 +203,7 @@ pub struct SettingsState {
     orig_tab_width: usize,
     orig_markdown_preview: bool,
     orig_menu_bar: bool,
+    orig_scrollbars: bool,
     orig_editor_command: Option<String>,
     orig_editor_detached: bool,
     orig_lsp_enabled: bool,
@@ -240,6 +246,7 @@ impl SettingsState {
         SettingsState {
             sel: 0,
             scroll: 0,
+            manual_scroll: false,
             editing: false,
             error: None,
             api_key_draft: TextInput::default(),
@@ -267,6 +274,7 @@ impl SettingsState {
             tab_width: TextInput::from_string(cfg.ui.tab_width.clamp(1, 16).to_string()),
             markdown_preview: cfg.ui.markdown_preview,
             menu_bar: cfg.ui.menu_bar,
+            scrollbars: cfg.ui.scrollbars,
             editor_command: TextInput::from_string(cfg.editor.command.clone().unwrap_or_default()),
             editor_detached: cfg.editor.detached,
             lsp_enabled: cfg.lsp.enabled,
@@ -285,6 +293,7 @@ impl SettingsState {
             orig_tab_width: cfg.ui.tab_width.clamp(1, 16),
             orig_markdown_preview: cfg.ui.markdown_preview,
             orig_menu_bar: cfg.ui.menu_bar,
+            orig_scrollbars: cfg.ui.scrollbars,
             orig_editor_command: cfg.editor.command.clone(),
             orig_editor_detached: cfg.editor.detached,
             orig_lsp_enabled: cfg.lsp.enabled,
@@ -391,6 +400,7 @@ impl SettingsState {
             SettingField::TabWidth => self.tab_width.text.clone(),
             SettingField::MarkdownPreview => toggle_str(self.markdown_preview),
             SettingField::MenuBar => toggle_str(self.menu_bar),
+            SettingField::Scrollbars => toggle_str(self.scrollbars),
             SettingField::EditorCommand => {
                 let e = self.editor_command.text.trim();
                 if e.is_empty() { "(default: $VISUAL / $EDITOR / vi)".into() } else { e.to_string() }
@@ -453,6 +463,7 @@ impl App {
                     if let Some(Overlay::Settings(s)) = &mut self.overlay {
                         s.editing = false;
                         s.sel = (s.sel + 1) % SettingField::ALL.len();
+                        s.manual_scroll = false;
                     }
                     return;
                 }
@@ -460,6 +471,7 @@ impl App {
                     if let Some(Overlay::Settings(s)) = &mut self.overlay {
                         s.editing = false;
                         s.sel = (s.sel + SettingField::ALL.len() - 1) % SettingField::ALL.len();
+                        s.manual_scroll = false;
                     }
                     return;
                 }
@@ -487,22 +499,26 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
                     s.sel = (s.sel + 1) % len;
+                    s.manual_scroll = false;
                 }
             }
             KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
                     s.sel = (s.sel + len - 1) % len;
+                    s.manual_scroll = false;
                 }
             }
             KeyCode::Char('g') => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
                     s.sel = 0;
                     s.scroll = 0;
+                    s.manual_scroll = false;
                 }
             }
             KeyCode::Char('G') => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
                     s.sel = len - 1;
+                    s.manual_scroll = false;
                 }
             }
             KeyCode::Char('h') | KeyCode::Left => self.step_setting_choice(-1),
@@ -519,12 +535,14 @@ impl App {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
                     s.editing = false;
                     s.sel = (s.sel + 1).min(len - 1);
+                    s.manual_scroll = false;
                 }
             }
             MouseEventKind::ScrollUp => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
                     s.editing = false;
                     s.sel = s.sel.saturating_sub(1);
+                    s.manual_scroll = false;
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => match hit.map(|r| r.target) {
@@ -568,6 +586,7 @@ impl App {
             SettingField::RelativeLineNumbers => s.relative_line_numbers = !s.relative_line_numbers,
             SettingField::MarkdownPreview => s.markdown_preview = !s.markdown_preview,
             SettingField::MenuBar => s.menu_bar = !s.menu_bar,
+            SettingField::Scrollbars => s.scrollbars = !s.scrollbars,
             SettingField::EditorDetached => s.editor_detached = !s.editor_detached,
             SettingField::LspEnabled => s.lsp_enabled = !s.lsp_enabled,
             _ => {}
@@ -746,6 +765,7 @@ impl App {
         let new_rnu = s.relative_line_numbers;
         let new_md_preview = s.markdown_preview;
         let new_menu_bar = s.menu_bar;
+        let new_scrollbars = s.scrollbars;
         let new_ed_detached = s.editor_detached;
         let new_lsp_enabled = s.lsp_enabled;
         let new_allow_http = s.allow_insecure_http;
@@ -824,6 +844,9 @@ impl App {
         if new_menu_bar != s.orig_menu_bar {
             edits.0.push(("ui", "menu_bar", Some(toml::Value::Boolean(new_menu_bar))));
         }
+        if new_scrollbars != s.orig_scrollbars {
+            edits.0.push(("ui", "scrollbars", Some(toml::Value::Boolean(new_scrollbars))));
+        }
         if new_editor_cmd != s.orig_editor_command {
             edits.0.push(("editor", "command", new_editor_cmd.clone().map(toml::Value::String)));
         }
@@ -894,6 +917,7 @@ impl App {
         self.cfg.ui.tab_width = new_tab_width;
         self.cfg.ui.markdown_preview = new_md_preview;
         self.cfg.ui.menu_bar = new_menu_bar;
+        self.cfg.ui.scrollbars = new_scrollbars;
 
         self.cfg.editor.command = new_editor_cmd.clone();
         self.cfg.editor.detached = new_ed_detached;

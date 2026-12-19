@@ -23,6 +23,7 @@ use crate::tui::app::{
 };
 use crate::tui::keys::{BINDINGS, Category};
 use crate::tui::markdown;
+use crate::tui::scrollbar::{ScrollbarId, ScrollbarMetrics, draw_scrollbar};
 use crate::tui::theme::{THEME_PICKER_WIDTH, Theme};
 use crate::tui::view::{self, Cursor};
 
@@ -202,7 +203,23 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     super::render_graph::draw_graph_canvas_overlay(f, app, area, c.tab, &mut hits);
                 }
                 let top_reserved = if panes.menubar.is_some() && menu.prior_canvas.is_none() { 1 } else { 0 };
-                super::render_graph::draw_context_menu(f, &app.theme, &mut menu, area, top_reserved, &mut hits);
+                let dragging_depth = if app.is_dragging_scrollbar(ScrollbarId::ContextMenu { depth: 0 }) {
+                    Some(0)
+                } else if app.is_dragging_scrollbar(ScrollbarId::ContextMenu { depth: 1 }) {
+                    Some(1)
+                } else {
+                    None
+                };
+                super::render_graph::draw_context_menu(
+                    f,
+                    &app.theme,
+                    &mut menu,
+                    area,
+                    top_reserved,
+                    app.cfg.ui.scrollbars,
+                    dragging_depth,
+                    &mut hits,
+                );
                 app.overlay = Some(Overlay::ContextMenu(menu));
             }
         }
@@ -671,7 +688,9 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     let show_blame = app.blame.enabled && inner.width as usize >= digits + 2 + BLAME_GUTTER_WIDTH + 12;
     let blame_w = if show_blame { BLAME_GUTTER_WIDTH + 1 } else { 0 };
     let gutter = blame_w + digits + 2;
-    let content_w = (inner.width as usize).saturating_sub(gutter);
+    let sb_enabled = app.cfg.ui.scrollbars && inner.width >= 12 && inner.height >= 2;
+    let est_sb = sb_enabled && (buf.line_count() > inner.height as usize || app.code.top > 0);
+    let est_content_w = (inner.width as usize).saturating_sub(gutter + usize::from(est_sb));
     let max_sticky = if !app.cfg.ui.sticky_headers || inner.height < 14 {
         0
     } else if inner.height <= 24 {
@@ -681,17 +700,21 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
     };
     let height = inner.height as usize;
     let mut sticky = sticky_lines_cached(app, &buf, app.code.top, max_sticky);
-    app.scroll_to_cursor(height - sticky.len(), content_w);
+    app.scroll_to_cursor(height - sticky.len(), est_content_w);
     let again = sticky_lines_cached(app, &buf, app.code.top, max_sticky);
     let len_changed = again.len() != sticky.len();
     sticky = again;
     if len_changed {
-        app.scroll_to_cursor(height - sticky.len(), content_w);
+        app.scroll_to_cursor(height - sticky.len(), est_content_w);
     }
     // Re-sync inline git blame AFTER `scroll_to_cursor` finalizes `code.top` / `code.rows`
     // (covers cursor-driven scrolling like `G`/`gg`/`100j`/`}` and terminal resizes).
     app.sync_blame_viewport();
     let rows = height - sticky.len();
+    let eff_total = buf.line_count().max(app.code.top.saturating_add(rows));
+    let sb = ScrollbarMetrics::compute(sb_enabled, inner, eff_total, rows, app.code.top);
+    let content_w = (inner.width as usize).saturating_sub(gutter + usize::from(sb.is_some()));
+    app.code.cols = content_w;
     let top = app.code.top;
     let tab = app.tab_width();
     let left = app.code.left;
@@ -823,7 +846,12 @@ fn draw_code(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
         ));
         lines.push(Line::from(v));
     }
-    f.render_widget(Paragraph::new(lines).style(theme.base), inner);
+    let text_area = Rect::new(inner.x, inner.y, inner.width.saturating_sub(u16::from(sb.is_some())), inner.height);
+    f.render_widget(Paragraph::new(lines).style(theme.base), text_area);
+    if let Some(m) = sb {
+        let id = ScrollbarId::Code { rev: buf.rev };
+        draw_scrollbar(f, &theme, theme.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
     if focused && cur.line >= top && cur.line < top + rows {
         let x = buf.display_col(cur.line, cur.col, tab).saturating_sub(left);
         if x < content_w {
@@ -890,6 +918,10 @@ fn draw_markdown_preview(
         rendered.push(styled);
     }
     f.render_widget(Paragraph::new(rendered).style(theme.base), inner);
+    let sb_id = ScrollbarId::Markdown { rev: buf.rev };
+    if let Some(m) = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, inner, total, height, scroll) {
+        draw_scrollbar(f, theme, theme.base, sb_id, m, app.is_dragging_scrollbar(sb_id), hits);
+    }
 }
 
 fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
@@ -942,6 +974,17 @@ fn list_window(sel: usize, len: usize, height: usize) -> usize {
     if height == 0 || len <= height { 0 } else { sel.saturating_sub(height / 2).min(len - height) }
 }
 
+fn list_start(view_top: Option<usize>, sel: usize, len: usize, height: usize) -> usize {
+    if height == 0 || len <= height {
+        0
+    } else {
+        match view_top {
+            Some(t) => t.min(len - height),
+            None => list_window(sel, len, height),
+        }
+    }
+}
+
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let t = &app.theme;
     let focused = app.focus == Focus::Sidebar && app.overlay.is_none();
@@ -966,10 +1009,16 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     f.render_widget(block, area);
     let width = inner.width as usize;
     let height = inner.height as usize;
+    let mut sb_draw: Option<(ScrollbarId, ScrollbarMetrics)> = None;
     let lines: Vec<Line> = match app.layout.side_tab {
         SideTab::Files => {
             let current = app.code.buf.as_ref().map(|b| b.path.clone());
-            let start = list_window(app.tree.sel, app.tree.rows.len(), height);
+            let start = list_start(app.tree.view_top, app.tree.sel, app.tree.rows.len(), height);
+            let sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, inner, app.tree.rows.len(), height, start);
+            let text_w = width.saturating_sub(usize::from(sb.is_some()));
+            if let Some(m) = sb {
+                sb_draw = Some((ScrollbarId::SidebarFiles, m));
+            }
             hits.push(Region::new(inner, HitTarget::SidebarList { first: start }));
             app.tree
                 .rows
@@ -995,7 +1044,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
                     if i == app.tree.sel {
                         st = st.patch(t.list_selected);
                     }
-                    Line::from(Span::styled(format!("{:<width$}", clip(&label, width)), st))
+                    Line::from(Span::styled(format!("{:<text_w$}", clip(&label, text_w)), st))
                 })
                 .collect()
         }
@@ -1004,7 +1053,12 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
             if outline.is_empty() {
                 vec![Line::from(Span::styled(" no symbols", t.dim))]
             } else {
-                let start = list_window(app.outline_sel, outline.len(), height);
+                let start = list_start(app.outline_top, app.outline_sel, outline.len(), height);
+                let sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, inner, outline.len(), height, start);
+                let text_w = width.saturating_sub(usize::from(sb.is_some()));
+                if let Some(m) = sb {
+                    sb_draw = Some((ScrollbarId::SidebarOutline, m));
+                }
                 hits.push(Region::new(inner, HitTarget::SidebarList { first: start }));
                 outline
                     .iter()
@@ -1014,13 +1068,17 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
                     .map(|(i, (d, s))| {
                         let label = format!("{}{} {}", "  ".repeat(*d), s.kind.icon(), s.name);
                         let st = if i == app.outline_sel { t.list_selected } else { t.base };
-                        Line::from(Span::styled(format!("{:<width$}", clip(&label, width)), st))
+                        Line::from(Span::styled(format!("{:<text_w$}", clip(&label, text_w)), st))
                     })
                     .collect()
             }
         }
     };
-    f.render_widget(Paragraph::new(lines), inner);
+    let text_area = Rect::new(inner.x, inner.y, inner.width.saturating_sub(u16::from(sb_draw.is_some())), inner.height);
+    f.render_widget(Paragraph::new(lines), text_area);
+    if let Some((id, m)) = sb_draw {
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
@@ -1164,11 +1222,14 @@ fn draw_drawer_list(f: &mut Frame, app: &App, active: Tab, inner: Rect, hits: &m
     }
     let mut lines = vec![Line::from(Span::styled(clip(&status, width), t.dim))];
     let height = (inner.height as usize).saturating_sub(1);
-    let start = list_window(list.sel, list.view.len(), height);
+    let start = list_start(list.view_top, list.sel, list.view.len(), height);
+    let mut sb = None;
     if height > 0 {
         let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
         hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
+        sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, rows, list.view.len(), height, start);
     }
+    let row_w = width.saturating_sub(usize::from(sb.is_some()));
     let re = list.highlight.as_ref();
     for (row, &hi) in list.view.iter().enumerate().skip(start).take(height) {
         let h = &list.hits[hi];
@@ -1185,9 +1246,9 @@ fn draw_drawer_list(f: &mut Frame, app: &App, active: Tab, inner: Rect, hits: &m
         } else {
             ("", base)
         };
-        let mut v = vec![Span::styled(clip(&loc, width / 2), base.patch(t.dim)), Span::styled(badge, badge_style)];
-        let used = loc.chars().count().min(width / 2) + badge.len();
-        let text_w = width.saturating_sub(used);
+        let mut v = vec![Span::styled(clip(&loc, row_w / 2), base.patch(t.dim)), Span::styled(badge, badge_style)];
+        let used = loc.chars().count().min(row_w / 2) + badge.len();
+        let text_w = row_w.saturating_sub(used);
         let body = h.text.trim_start();
         let trim = h.text.len() - body.len();
         let overlays: Vec<(usize, usize, Style)> =
@@ -1198,6 +1259,10 @@ fn draw_drawer_list(f: &mut Frame, app: &App, active: Tab, inner: Rect, hits: &m
         lines.push(Line::from(v));
     }
     f.render_widget(Paragraph::new(lines), inner);
+    if let Some(m) = sb {
+        let id = ScrollbarId::DrawerList(active);
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_drawer_graph(f: &mut Frame, app: &mut App, tab: Tab, inner: Rect, drawer_height: u16, hits: &mut Vec<Region>) {
@@ -1241,11 +1306,14 @@ pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: 
     };
     let mut lines = vec![Line::from(Span::styled(clip(&status, width), t.dim))];
     let height = (inner.height as usize).saturating_sub(1);
-    let start = list_window(pane.sel, pane.rows.len(), height);
+    let start = list_start(pane.tree_top, pane.sel, pane.rows.len(), height);
+    let mut sb = None;
     if height > 0 {
         let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
         hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
+        sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, rows, pane.rows.len(), height, start);
     }
+    let row_w = width.saturating_sub(usize::from(sb.is_some()));
     for (row_idx, row) in pane.rows.iter().enumerate().skip(start).take(height) {
         let sel = row_idx == pane.sel;
         let base = if sel { t.base.patch(t.list_selected) } else { t.base };
@@ -1259,8 +1327,8 @@ pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: 
             RowKind::Node => base,
         };
         let detail = if row.detail.is_empty() { String::new() } else { format!("  {}", row.detail) };
-        let detail_w = text::line_width(&detail, 4).min(width / 2);
-        let main_w = width.saturating_sub(detail_w);
+        let detail_w = text::line_width(&detail, 4).min(row_w / 2);
+        let main_w = row_w.saturating_sub(detail_w);
         let main_txt = clip(&row.text, main_w);
         let mut spans = vec![Span::styled(main_txt, main_style)];
         if !detail.is_empty() && detail_w > 0 {
@@ -1269,6 +1337,10 @@ pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: 
         lines.push(Line::from(spans));
     }
     f.render_widget(Paragraph::new(lines), inner);
+    if let Some(m) = sb {
+        let id = ScrollbarId::DrawerGraphTree(tab);
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_drawer_commit(f: &mut Frame, app: &App, inner: Rect, hits: &mut Vec<Region>) {
@@ -1287,10 +1359,13 @@ fn draw_drawer_commit(f: &mut Frame, app: &App, inner: Rect, hits: &mut Vec<Regi
     let height = (inner.height as usize).saturating_sub(1);
     let max_scroll = c.lines.len().saturating_sub(height.max(1));
     let start = c.scroll.min(max_scroll);
+    let mut sb = None;
     if height > 0 {
         let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
         hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
+        sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, rows, c.lines.len(), height, start);
     }
+    let row_w = width.saturating_sub(usize::from(sb.is_some()));
     for line in c.lines.iter().skip(start).take(height) {
         let st = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
             t.base.add_modifier(Modifier::BOLD)
@@ -1303,9 +1378,13 @@ fn draw_drawer_commit(f: &mut Frame, app: &App, inner: Rect, hits: &mut Vec<Regi
         } else {
             t.base
         };
-        lines.push(Line::from(Span::styled(clip(line, width), st)));
+        lines.push(Line::from(Span::styled(clip(line, row_w), st)));
     }
     f.render_widget(Paragraph::new(lines), inner);
+    if let Some(m) = sb {
+        let id = ScrollbarId::DrawerCommit;
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_hit_preview(f: &mut Frame, app: &App, area: Rect) {
@@ -1612,7 +1691,9 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     }
     let width = list.width as usize;
     let height = list.height as usize;
-    let start = list_window(p.sel, p.items.len(), height);
+    let start = list_start(p.view_top, p.sel, p.items.len(), height);
+    let sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, list, p.items.len(), height, start);
+    let row_w = width.saturating_sub(usize::from(sb.is_some()));
     hits.push(Region::new(list, HitTarget::PickerList { first: start }));
     let mut lines = Vec::new();
     if p.items.is_empty() {
@@ -1627,7 +1708,7 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     for (i, item) in p.items.iter().enumerate().skip(start).take(height) {
         let sel = i == p.sel;
         let base = if sel { t.base.patch(t.list_selected) } else { t.base };
-        let label = clip(&item.label, width.saturating_sub(2));
+        let label = clip(&item.label, row_w.saturating_sub(2));
         let mut spans = vec![Span::styled(if sel { "▌" } else { " " }, base.patch(t.matched))];
         let (dir_end, _) = label.rfind('/').map(|i| (i + 1, ())).unwrap_or((0, ()));
         for (byte, ch) in label.char_indices() {
@@ -1638,19 +1719,24 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
             spans.push(Span::styled(ch.to_string(), st));
         }
         let used = label.chars().count() + 1;
-        if !item.detail.is_empty() && used + 2 < width {
-            spans.push(Span::styled(format!("  {}", clip(&item.detail, width - used - 2)), base.patch(t.dim)));
+        if !item.detail.is_empty() && used + 2 < row_w {
+            spans.push(Span::styled(format!("  {}", clip(&item.detail, row_w - used - 2)), base.patch(t.dim)));
         }
         lines.push(Line::from(spans));
     }
-    f.render_widget(Paragraph::new(lines), list);
+    let list_text = Rect::new(list.x, list.y, row_w as u16, list.height);
+    f.render_widget(Paragraph::new(lines), list_text);
+    if let Some(m) = sb {
+        let id = ScrollbarId::PickerList;
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
     if let Some(r) = prev_area {
-        draw_picker_preview(f, app, r);
         hits.push(Region::new(r, HitTarget::PickerPreview));
+        draw_picker_preview(f, app, r, hits);
     }
 }
 
-fn draw_picker_preview(f: &mut Frame, app: &App, area: Rect) {
+fn draw_picker_preview(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     let Some(Overlay::Picker(p)) = &app.overlay else { return };
     let t = &app.theme;
     let block = pane_block(t, vec![Span::styled(" preview ", t.title)], None, false);
@@ -1686,7 +1772,15 @@ fn draw_picker_preview(f: &mut Frame, app: &App, area: Rect) {
     let rows = inner.height as usize;
     let target = item.pos.map(|(l, _)| l);
     let (first, _) = preview_window(target, rows, buf.line_count(), p.preview_scroll);
-    f.render_widget(Paragraph::new(preview_lines(app, &buf, first, rows, inner.width as usize, target)), inner);
+    let eff_total = buf.line_count().max(first.saturating_add(rows));
+    let sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, inner, eff_total, rows, first);
+    let text_w = (inner.width as usize).saturating_sub(usize::from(sb.is_some()));
+    let text_area = Rect::new(inner.x, inner.y, text_w as u16, inner.height);
+    f.render_widget(Paragraph::new(preview_lines(app, &buf, first, rows, text_w, target)), text_area);
+    if let Some(m) = sb {
+        let id = ScrollbarId::PickerPreview;
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_hover(f: &mut Frame, app: &App, code: Rect, hits: &mut Vec<Region>) {
@@ -1723,22 +1817,32 @@ fn draw_hover(f: &mut Frame, app: &App, code: Rect, hits: &mut Vec<Region>) {
     .title_bottom(Line::from(Span::styled(hint, t.dim)));
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let max_scroll = body.len().saturating_sub(inner.height as usize);
+    let vh = inner.height as usize;
+    let max_scroll = body.len().saturating_sub(vh);
+    let cur_scroll = h.scroll.min(max_scroll);
     hits.push(Region::new(area, HitTarget::Hover { max_scroll }));
+    let sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, inner, body.len(), vh, cur_scroll);
+    let text_w = (inner.width as usize).saturating_sub(usize::from(sb.is_some()));
     let lines: Vec<Line> = body
         .iter()
-        .skip(h.scroll.min(max_scroll))
+        .skip(cur_scroll)
+        .take(vh)
         .map(|(s, doc)| {
             let st = if *doc {
                 t.popup.patch(t.syntax(crate::model::HighlightKind::DocComment))
             } else {
                 t.popup.add_modifier(Modifier::BOLD)
             };
-            Line::from(Span::styled(clip(s.trim_end(), inner.width as usize), st))
+            Line::from(Span::styled(clip(s.trim_end(), text_w), st))
         })
         .collect();
     let _ = h.lang;
-    f.render_widget(Paragraph::new(lines), inner);
+    let text_area = Rect::new(inner.x, inner.y, text_w as u16, inner.height);
+    f.render_widget(Paragraph::new(lines), text_area);
+    if let Some(m) = sb {
+        let id = ScrollbarId::Hover;
+        draw_scrollbar(f, t, t.popup, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_help(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
@@ -1776,10 +1880,18 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     for s in PANE_HELP {
         lines.push(Line::from(Span::styled(s, t.popup)));
     }
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let vh = inner.height as usize;
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(vh);
     hits.push(Region::new(r, HitTarget::Help { max_scroll }));
     let skip = (*scroll).min(max_scroll);
-    f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), inner);
+    let sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, inner, total, vh, skip);
+    let text_area = Rect::new(inner.x, inner.y, inner.width.saturating_sub(u16::from(sb.is_some())), inner.height);
+    f.render_widget(Paragraph::new(lines.into_iter().skip(skip).take(vh).collect::<Vec<_>>()), text_area);
+    if let Some(m) = sb {
+        let id = ScrollbarId::Help;
+        draw_scrollbar(f, t, t.popup, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_lsp_status(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
@@ -1794,16 +1906,20 @@ fn draw_lsp_status(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>)
         .title_bottom(Line::from(Span::styled(" j/k:scroll Esc/q:close ", t.dim)));
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let vh = inner.height as usize;
+    let max_scroll = lines.len().saturating_sub(vh);
     hits.push(Region::new(r, HitTarget::LspStatus { max_scroll }));
     let skip = (*scroll).min(max_scroll);
-    let body: Vec<Line> = lines
-        .iter()
-        .skip(skip)
-        .take(inner.height as usize)
-        .map(|s| Line::from(Span::styled(clip(s, inner.width as usize), t.popup)))
-        .collect();
-    f.render_widget(Paragraph::new(body), inner);
+    let sb = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, inner, lines.len(), vh, skip);
+    let text_w = (inner.width as usize).saturating_sub(usize::from(sb.is_some()));
+    let body: Vec<Line> =
+        lines.iter().skip(skip).take(vh).map(|s| Line::from(Span::styled(clip(s, text_w), t.popup))).collect();
+    let text_area = Rect::new(inner.x, inner.y, text_w as u16, inner.height);
+    f.render_widget(Paragraph::new(body), text_area);
+    if let Some(m) = sb {
+        let id = ScrollbarId::LspStatus;
+        draw_scrollbar(f, t, t.popup, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 }
 
 fn draw_confirm_export(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
@@ -1864,10 +1980,10 @@ const PANE_HELP: [&str; 11] = [
     "  AI panel: j/k/G/g scroll · r regen · c clear · y copy · m model · S settings · i ask · q close",
     "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
     "  Mouse: wheel scrolls · click focuses/opens · right-click menu · Ctrl/Alt+click = gd",
-    "         drag selects code, pans canvas, or resizes borders · F10/:menubar · :mouse",
+    "         drag selects code, pans canvas, scrolls bars, or resizes borders · F10 · :mouse",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
     "            :trust  :untrust  :lsp  :ai-config  :settings  :model [id]  :ai-clear",
-    "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]  :menubar  :markdown",
+    "            :sticky :rnu :noh :theme [name] :mouse :menubar :scrollbars :markdown",
 ];
 
 #[cfg(test)]

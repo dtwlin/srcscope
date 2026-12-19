@@ -11,6 +11,7 @@ use super::app::ai::ModelPickerRow;
 use super::app::settings::SettingField;
 use super::app::{App, Focus, HitTarget, Overlay, Region};
 use super::render::{centered, clip, pane_block, spinner, title_style};
+use super::scrollbar::{ScrollbarId, ScrollbarMetrics, draw_scrollbar};
 use crate::config::ApiKeySource;
 use crate::text;
 
@@ -64,7 +65,7 @@ pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
         (inner, None)
     };
 
-    let w = body_area.width as usize;
+    let w = (body_area.width as usize).saturating_sub(1).max(1);
     let mut header_lines: Vec<Line<'static>> = Vec::new();
     if let Some(thread) = &app.ai.thread {
         let m = &thread.context.manifest;
@@ -174,7 +175,12 @@ pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
         let last = visible.len() - 1;
         visible[last] = Line::from(Span::styled(clip("↓ Streaming… (press G to follow)", w), t.info));
     }
-    f.render_widget(Paragraph::new(visible), body_area);
+    let text_area = Rect::new(body_area.x, body_area.y, w as u16, body_area.height);
+    f.render_widget(Paragraph::new(visible), text_area);
+    if let Some(m) = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, body_area, total_lines, vh, app.ai.scroll) {
+        let id = ScrollbarId::Ai;
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
+    }
 
     if let Some(inp_rect) = input_area {
         hits.push(Region::new(inp_rect, HitTarget::AiInput));
@@ -203,6 +209,8 @@ pub(super) fn draw_ai_panel(f: &mut Frame, app: &mut App, area: Rect, hits: &mut
 
 /// Draws `Overlay::ModelPicker` (`Space m`, `AiPanel m`, `:model`, or from Settings).
 pub(super) fn draw_model_picker(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
+    let scrollbars_on = app.cfg.ui.scrollbars;
+    let sb_active = app.is_dragging_scrollbar(ScrollbarId::ModelPicker);
     let Some(Overlay::ModelPicker(mp)) = &mut app.overlay else { return };
     let t = &app.theme;
     let w = 86.min(area.width.saturating_sub(4)).max(36);
@@ -262,15 +270,19 @@ pub(super) fn draw_model_picker(f: &mut Frame, app: &mut App, area: Rect, hits: 
     }
     let vh = list_rect.height as usize;
     mp.sel = mp.sel.min(rows.len() - 1);
-    if mp.sel < mp.scroll {
-        mp.scroll = mp.sel;
-    } else if mp.sel >= mp.scroll + vh {
-        mp.scroll = mp.sel + 1 - vh;
+    if !mp.manual_scroll {
+        if mp.sel < mp.scroll {
+            mp.scroll = mp.sel;
+        } else if mp.sel >= mp.scroll + vh {
+            mp.scroll = mp.sel + 1 - vh;
+        }
     }
+    mp.scroll = mp.scroll.min(rows.len().saturating_sub(vh));
     hits.push(Region::new(list_rect, HitTarget::ModelPickerList { first: mp.scroll }));
 
+    let sb = ScrollbarMetrics::compute(scrollbars_on, list_rect, rows.len(), vh, mp.scroll);
     let active = app.ai.active_model.as_deref();
-    let iw = list_rect.width as usize;
+    let iw = (list_rect.width as usize).saturating_sub(usize::from(sb.is_some()));
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(vh);
     for (idx, row) in rows.iter().enumerate().skip(mp.scroll).take(vh) {
         let selected = idx == mp.sel;
@@ -289,7 +301,11 @@ pub(super) fn draw_model_picker(f: &mut Frame, app: &mut App, area: Rect, hits: 
         };
         lines.push(Line::from(Span::styled(clip(&line_text, iw), st)));
     }
-    f.render_widget(Paragraph::new(lines), list_rect);
+    let text_area = Rect::new(list_rect.x, list_rect.y, iw as u16, list_rect.height);
+    f.render_widget(Paragraph::new(lines), text_area);
+    if let Some(m) = sb {
+        draw_scrollbar(f, t, t.popup, ScrollbarId::ModelPicker, m, sb_active, hits);
+    }
 }
 
 /// Draws `Overlay::ConfirmAiSend` embedding the real Context Manifest.
@@ -404,6 +420,8 @@ pub(super) fn draw_settings_modal(f: &mut Frame, app: &mut App, area: Rect, hits
         .as_ref()
         .map(|p| text::sanitize_inline(&p.display().to_string()))
         .unwrap_or_else(|| "(no config.toml path)".into());
+    let scrollbars_on = app.cfg.ui.scrollbars;
+    let sb_active = app.is_dragging_scrollbar(ScrollbarId::Settings);
     let Some(Overlay::Settings(s)) = &mut app.overlay else { return };
     let t = &app.theme;
     let w = 92.min(area.width.saturating_sub(4)).max(36);
@@ -450,16 +468,20 @@ pub(super) fn draw_settings_modal(f: &mut Frame, app: &mut App, area: Rect, hits
     }
 
     let vh = list_rect.height as usize;
-    if sel_vidx < s.scroll {
-        s.scroll = sel_vidx.saturating_sub(1);
-    } else if sel_vidx >= s.scroll + vh {
-        s.scroll = sel_vidx + 1 - vh;
+    if !s.manual_scroll {
+        if sel_vidx < s.scroll {
+            s.scroll = sel_vidx.saturating_sub(1);
+        } else if sel_vidx >= s.scroll + vh {
+            s.scroll = sel_vidx + 1 - vh;
+        }
     }
     let max_scroll = vrows.len().saturating_sub(vh);
     s.scroll = s.scroll.min(max_scroll);
 
-    let label_col = 25usize.min(iw / 2);
-    let val_col = iw.saturating_sub(label_col + 2).max(6);
+    let sb = ScrollbarMetrics::compute(scrollbars_on, list_rect, vrows.len(), vh, s.scroll);
+    let row_w = iw.saturating_sub(usize::from(sb.is_some()));
+    let label_col = 25usize.min(row_w / 2);
+    let val_col = row_w.saturating_sub(label_col + 2).max(6);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(vh);
     let mut cursor_pos: Option<(u16, u16)> = None;
 
@@ -468,12 +490,12 @@ pub(super) fn draw_settings_modal(f: &mut Frame, app: &mut App, area: Rect, hits
         match vr {
             VRow::Header(sec) => {
                 lines.push(Line::from(Span::styled(
-                    clip(&format!("── {sec} ──"), iw),
+                    clip(&format!("── {sec} ──"), row_w),
                     t.info.add_modifier(Modifier::BOLD),
                 )));
             }
             VRow::Field(idx, field) => {
-                let row_rect = Rect::new(list_rect.x, y, list_rect.width, 1);
+                let row_rect = Rect::new(list_rect.x, y, row_w as u16, 1);
                 hits.push(Region::new(row_rect, HitTarget::SettingsRow { row: *idx }));
                 let selected = *idx == s.sel;
                 let base_st = if selected { t.list_selected } else { t.popup };
@@ -495,7 +517,11 @@ pub(super) fn draw_settings_modal(f: &mut Frame, app: &mut App, area: Rect, hits
             }
         }
     }
-    f.render_widget(Paragraph::new(lines), list_rect);
+    let text_area = Rect::new(list_rect.x, list_rect.y, row_w as u16, list_rect.height);
+    f.render_widget(Paragraph::new(lines), text_area);
+    if let Some(m) = sb {
+        draw_scrollbar(f, t, t.popup, ScrollbarId::Settings, m, sb_active, hits);
+    }
     if let Some((cx, cy)) = cursor_pos {
         f.set_cursor_position((cx, cy));
     }

@@ -9,6 +9,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use super::render::{clip, draw_drawer_graph_tree, pane_block, spinner};
+use super::scrollbar::{ScrollbarId, ScrollbarMetrics, draw_scrollbar};
 use crate::graph::layout::{CanvasLayout, CellStyle, WIDE_CONT};
 use crate::graph::model::GraphKind;
 use crate::text;
@@ -113,6 +114,7 @@ pub(super) fn draw_graph_canvas_inner(
     hits.push(Region::new(body_rect, HitTarget::GraphCanvas { tab, full_screen, pan_x, pan_y }));
 
     let Some(lay) = &pane.canvas else { return };
+    let lay_h = lay.height;
     let buf = f.buffer_mut();
     let vw = body_rect.width as usize;
     let vh = body_rect.height as usize;
@@ -154,6 +156,10 @@ pub(super) fn draw_graph_canvas_inner(
                 vx += 1;
             }
         }
+    }
+    if let Some(m) = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, body_rect, lay_h, vh, pan_y) {
+        let id = ScrollbarId::GraphCanvas(tab);
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
     }
 }
 
@@ -247,15 +253,18 @@ fn map_cell_style(t: &Theme, style: CellStyle) -> Style {
 
 /// Draws `Overlay::ContextMenu` (root popup plus optional 1-level submenu) clamped between
 /// `top_reserved` (the top menu bar) and the bottom status line.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_context_menu(
     f: &mut Frame,
     theme: &Theme,
     menu: &mut ContextMenuState,
     area: Rect,
     top_reserved: u16,
+    scrollbars: bool,
+    dragging_depth: Option<usize>,
     hits: &mut Vec<Region>,
 ) {
-    let root_rect = compute_menu_rect(area, menu.anchor_x, menu.anchor_y, &menu.entries, top_reserved);
+    let root_rect = compute_menu_rect(area, menu.anchor_x, menu.anchor_y, &menu.entries, top_reserved, scrollbars);
     menu.last_rect = root_rect;
     draw_menu_popup(
         f,
@@ -265,16 +274,32 @@ pub(super) fn draw_context_menu(
         &menu.entries,
         menu.sel,
         &mut menu.scroll,
+        menu.manual_scroll,
         0,
+        scrollbars,
+        dragging_depth == Some(0),
         hits,
     );
     if let Some(sub) = &mut menu.sub {
         sub.parent_rect = root_rect;
         let row_y = root_rect.y.saturating_add(1).saturating_add(sub.parent_idx.saturating_sub(menu.scroll) as u16);
         sub.parent_row_y = row_y;
-        let sub_rect = compute_submenu_rect(area, root_rect, row_y, &sub.entries, top_reserved);
+        let sub_rect = compute_submenu_rect(area, root_rect, row_y, &sub.entries, top_reserved, scrollbars);
         sub.last_rect = sub_rect;
-        draw_menu_popup(f, theme, &sub.title, sub_rect, &sub.entries, sub.sel, &mut sub.scroll, 1, hits);
+        draw_menu_popup(
+            f,
+            theme,
+            &sub.title,
+            sub_rect,
+            &sub.entries,
+            sub.sel,
+            &mut sub.scroll,
+            sub.manual_scroll,
+            1,
+            scrollbars,
+            dragging_depth == Some(1),
+            hits,
+        );
     }
 }
 
@@ -287,7 +312,10 @@ fn draw_menu_popup(
     entries: &[MenuEntry],
     sel: usize,
     scroll: &mut usize,
+    manual_scroll: bool,
     depth: usize,
+    scrollbars: bool,
+    sb_active: bool,
     hits: &mut Vec<Region>,
 ) {
     if rect.width < 4 || rect.height < 3 {
@@ -305,16 +333,24 @@ fn draw_menu_popup(
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     let vh = inner.height as usize;
-    let iw = inner.width as usize;
-    if vh == 0 || iw == 0 {
+    if vh == 0 || inner.width == 0 {
         return;
     }
-    if sel < *scroll {
-        *scroll = sel;
-    } else if sel >= *scroll + vh {
-        *scroll = sel + 1 - vh;
+    if !manual_scroll {
+        if sel < *scroll {
+            *scroll = sel;
+        } else if sel >= *scroll + vh {
+            *scroll = sel + 1 - vh;
+        }
     }
+    *scroll = (*scroll).min(entries.len().saturating_sub(vh));
     hits.push(Region::new(inner, HitTarget::ContextMenuList { depth, first: *scroll }));
+
+    let sb = ScrollbarMetrics::compute(scrollbars, inner, entries.len(), vh, *scroll);
+    let iw = (inner.width as usize).saturating_sub(usize::from(sb.is_some()));
+    if iw == 0 {
+        return;
+    }
 
     let show_checks = has_toggle_column(entries);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(vh);
@@ -383,5 +419,9 @@ fn draw_menu_popup(
             }
         }
     }
-    f.render_widget(Paragraph::new(lines), inner);
+    let text_area = Rect::new(inner.x, inner.y, iw as u16, inner.height);
+    f.render_widget(Paragraph::new(lines), text_area);
+    if let Some(m) = sb {
+        draw_scrollbar(f, theme, theme.popup, ScrollbarId::ContextMenu { depth }, m, sb_active, hits);
+    }
 }

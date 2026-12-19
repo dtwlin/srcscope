@@ -61,6 +61,8 @@ pub struct UiConfig {
     pub markdown_preview: bool,
     /// Show the 1-row top application menu bar (`:menubar`).
     pub menu_bar: bool,
+    /// Show minimal auto-hiding vertical scrollbars on overflowing panels and modals (`:scrollbars`).
+    pub scrollbars: bool,
     /// Per-token/slot color overrides (e.g. `keyword = "#ff79c6 bold"`, `bg = "#101018"`).
     pub theme_overrides: HashMap<String, String>,
 }
@@ -76,6 +78,7 @@ impl Default for UiConfig {
             mouse: true,
             markdown_preview: true,
             menu_bar: true,
+            scrollbars: true,
             theme_overrides: HashMap::new(),
         }
     }

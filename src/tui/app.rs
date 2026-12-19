@@ -61,6 +61,7 @@ pub use self::drawer::{Drawer, RefFilter, ResultList, Tab};
 pub use self::graph::{DRAWER_CANVAS_MIN_HEIGHT, GraphCanvasState, GraphPaneState, GraphViewMode, PendingExport};
 pub use self::menu_bar::MenuBarItem;
 pub use self::mouse::{Edge, HitTarget, Region};
+pub use super::scrollbar::{ScrollbarHit, ScrollbarId};
 pub use self::navigation::{Alternates, Hover, PreviewState, PreviewTarget};
 pub use self::picker::{PickItem, Picker, PickerKind, PickerPreview, PreviewFile, preview_window};
 pub use self::search::SearchState;
@@ -401,6 +402,7 @@ pub struct App {
     pub focus: Focus,
     pub tree: FileTree,
     pub outline_sel: usize,
+    pub outline_top: Option<usize>,
     pub drawer: Drawer,
     pub blame: BlameState,
     pub preview: PreviewState,
@@ -553,6 +555,7 @@ impl App {
             focus: Focus::Code,
             tree: FileTree::default(),
             outline_sel: 0,
+            outline_top: None,
             drawer: Drawer::default(),
             blame: BlameState::default(),
             preview: PreviewState::default(),
@@ -728,6 +731,7 @@ impl App {
                 {
                     p.items = items;
                     p.sel = 0;
+                    p.view_top = None;
                     p.busy = false;
                     p.preview_scroll = 0;
                     self.dirty = true;

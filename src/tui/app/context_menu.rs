@@ -46,6 +46,8 @@ pub enum MenuCommand {
     ToggleRelativeNumbers,
     /// Toggle top menu bar visibility (`:menubar`).
     ToggleMenuBar,
+    /// Toggle vertical scrollbars visibility (`:scrollbars`).
+    ToggleScrollbars,
     /// Toggle the bottom results drawer.
     ToggleDrawer,
     /// Toggle the AI assistant panel visibility (strict open/close, unlike focus-or-close `Space i`).
@@ -216,11 +218,13 @@ pub struct MenuPopup {
     pub entries: Vec<MenuEntry>,
     pub sel: usize,
     pub scroll: usize,
+    pub manual_scroll: bool,
     pub last_rect: Rect,
 }
 
 impl MenuPopup {
     pub fn step(&mut self, delta: isize) {
+        self.manual_scroll = false;
         step_entries(&self.entries, &mut self.sel, delta);
     }
 
@@ -245,6 +249,7 @@ pub struct ContextMenuState {
     pub entries: Vec<MenuEntry>,
     pub sel: usize,
     pub scroll: usize,
+    pub manual_scroll: bool,
     /// Last rendered rectangle of the root popup (used to anchor submenus).
     pub last_rect: Rect,
     /// Optional 1-level cascading submenu.
@@ -272,6 +277,7 @@ impl ContextMenuState {
             entries,
             sel,
             scroll: 0,
+            manual_scroll: false,
             last_rect: Rect::default(),
             sub: None,
             prior_canvas,
@@ -279,6 +285,7 @@ impl ContextMenuState {
     }
 
     pub fn step(&mut self, delta: isize) {
+        self.manual_scroll = false;
         step_entries(&self.entries, &mut self.sel, delta);
     }
 
@@ -320,10 +327,12 @@ pub fn has_toggle_column(entries: &[MenuEntry]) -> bool {
     entries.iter().any(|e| matches!(e, MenuEntry::Item { checked: Some(_), .. }))
 }
 
-fn popup_dimensions(area: Rect, entries: &[MenuEntry], top_reserved: u16) -> (u16, u16, u16, u16) {
+fn popup_dimensions(area: Rect, entries: &[MenuEntry], top_reserved: u16, scrollbars: bool) -> (u16, u16, u16, u16) {
     let min_y = if area.height > top_reserved.saturating_add(3) { area.y.saturating_add(top_reserved) } else { area.y };
     let bottom = if area.height > 3 { area.y + area.height - 1 } else { area.y + area.height };
     let usable_h = bottom.saturating_sub(min_y).max(3.min(area.height));
+    let height = (entries.len().saturating_add(2).min(u16::MAX as usize) as u16).min(usable_h).max(3);
+    let has_sb = scrollbars && entries.len() > usize::from(height.saturating_sub(2)) && height >= 4;
     let check_w = if has_toggle_column(entries) { 2 } else { 0 };
     let content_w = entries
         .iter()
@@ -337,20 +346,27 @@ fn popup_dimensions(area: Rect, entries: &[MenuEntry], top_reserved: u16) -> (u1
             MenuEntry::Submenu { label, .. } => check_w + text::line_width(label, 4) + 5,
         })
         .max()
-        .unwrap_or(14);
+        .unwrap_or(14)
+        .saturating_add(usize::from(has_sb));
     let max_w = area.width.saturating_sub(2).max(4);
     let width = (content_w.saturating_add(2).min(u16::MAX as usize) as u16).max(18.min(max_w)).min(max_w);
-    let height = (entries.len().saturating_add(2).min(u16::MAX as usize) as u16).min(usable_h).max(3);
     (width, height, min_y, bottom)
 }
 
 /// Computes the viewport-clamped popup rectangle anchored at `(anchor_x, anchor_y)`,
 /// staying below `top_reserved` (the top menu bar) and above the bottom status line.
-pub fn compute_menu_rect(area: Rect, anchor_x: u16, anchor_y: u16, entries: &[MenuEntry], top_reserved: u16) -> Rect {
+pub fn compute_menu_rect(
+    area: Rect,
+    anchor_x: u16,
+    anchor_y: u16,
+    entries: &[MenuEntry],
+    top_reserved: u16,
+    scrollbars: bool,
+) -> Rect {
     if area.width < 4 || area.height < 3 {
         return Rect::default();
     }
-    let (width, height, min_y, bottom) = popup_dimensions(area, entries, top_reserved);
+    let (width, height, min_y, bottom) = popup_dimensions(area, entries, top_reserved, scrollbars);
     let x = if anchor_x.saturating_add(width) <= area.x + area.width {
         anchor_x
     } else {
@@ -377,11 +393,12 @@ pub fn compute_submenu_rect(
     parent_row_y: u16,
     entries: &[MenuEntry],
     top_reserved: u16,
+    scrollbars: bool,
 ) -> Rect {
     if area.width < 4 || area.height < 3 {
         return Rect::default();
     }
-    let (width, height, min_y, bottom) = popup_dimensions(area, entries, top_reserved);
+    let (width, height, min_y, bottom) = popup_dimensions(area, entries, top_reserved, scrollbars);
     let right_x = parent_rect.x.saturating_add(parent_rect.width);
     let x = if right_x.saturating_add(width) <= area.x + area.width {
         right_x
@@ -721,6 +738,7 @@ impl App {
                         && let Some(sub) = &mut m.sub
                     {
                         sub.sel = sub.first_item();
+                        sub.manual_scroll = false;
                     }
                 }
                 KeyCode::Char('G') | KeyCode::End => {
@@ -728,6 +746,7 @@ impl App {
                         && let Some(sub) = &mut m.sub
                     {
                         sub.sel = sub.last_item();
+                        sub.manual_scroll = false;
                     }
                 }
                 KeyCode::Char('h') | KeyCode::Left => {
@@ -755,11 +774,13 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => {
                 if let Some(Overlay::ContextMenu(m)) = &mut self.overlay {
                     m.sel = m.first_item();
+                    m.manual_scroll = false;
                 }
             }
             KeyCode::Char('G') | KeyCode::End => {
                 if let Some(Overlay::ContextMenu(m)) = &mut self.overlay {
                     m.sel = m.last_item();
+                    m.manual_scroll = false;
                 }
             }
             KeyCode::Char('l') | KeyCode::Right => {
@@ -898,7 +919,7 @@ impl App {
         } else {
             let area = Rect::new(0, 0, self.last_width.max(40), self.last_height.max(12));
             let top_reserved = if self.cfg.ui.menu_bar && m.prior_canvas.is_none() { 1 } else { 0 };
-            compute_menu_rect(area, m.anchor_x, m.anchor_y, &m.entries, top_reserved)
+            compute_menu_rect(area, m.anchor_x, m.anchor_y, &m.entries, top_reserved, self.cfg.ui.scrollbars)
         };
         let row_y = click_row_y.unwrap_or_else(|| {
             parent_rect.y.saturating_add(1).saturating_add(idx.saturating_sub(m.scroll) as u16)
@@ -912,6 +933,7 @@ impl App {
             entries,
             sel,
             scroll: 0,
+            manual_scroll: false,
             last_rect: Rect::default(),
         });
         true
@@ -1041,6 +1063,7 @@ impl App {
                 self.toast(Level::Info, format!("relative line numbers {state}"));
             }
             MenuCommand::ToggleMenuBar => self.set_menu_bar_mode("toggle"),
+            MenuCommand::ToggleScrollbars => self.set_scrollbars_mode("toggle"),
             MenuCommand::ToggleDrawer => {
                 self.layout.drawer = !self.layout.drawer;
                 if self.layout.drawer {
@@ -1234,15 +1257,15 @@ mod tests {
             act("Open in editor", "Space E", Action::Edit),
         ];
         // Bottom-right corner flips left & up and stays above status line (row 23).
-        let br = compute_menu_rect(area, 79, 22, &entries, 1);
+        let br = compute_menu_rect(area, 79, 22, &entries, 1, true);
         assert!(br.x + br.width <= area.width);
         assert!(br.y + br.height < area.height);
         assert!(br.y >= 1, "must stay below top menu bar");
         // Top-left stays below menu bar when top_reserved == 1.
-        let tl = compute_menu_rect(area, 0, 0, &entries, 1);
+        let tl = compute_menu_rect(area, 0, 0, &entries, 1, true);
         assert_eq!((tl.x, tl.y), (0, 1));
         // Tiny terminal clamps gracefully.
-        let tiny = compute_menu_rect(Rect::new(0, 0, 40, 12), 39, 11, &entries, 1);
+        let tiny = compute_menu_rect(Rect::new(0, 0, 40, 12), 39, 11, &entries, 1, true);
         assert!(tiny.x + tiny.width <= 40);
         assert!(tiny.y + tiny.height <= 11);
     }
@@ -1252,7 +1275,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 12);
         let entries = vec![act("Callers", "", Action::Help), act("Callees", "", Action::Quit)];
         let parent = Rect::new(25, 2, 14, 6);
-        let sub = compute_submenu_rect(area, parent, 4, &entries, 1);
+        let sub = compute_submenu_rect(area, parent, 4, &entries, 1, true);
         assert!(sub.x + sub.width <= 40);
         assert!(sub.x < parent.x, "expected submenu to flip left of parent, got {sub:?}");
         assert!(sub.y >= 1 && sub.y + sub.height < 12);

@@ -41,6 +41,7 @@ pub struct GraphPaneState {
     pub graph: Option<Graph>,
     pub rows: Vec<GraphRow>,
     pub sel: usize,
+    pub tree_top: Option<usize>,
     pub view_mode: GraphViewMode,
     pub canvas: Option<CanvasLayout>,
     pub canvas_focus: Option<usize>,
@@ -67,6 +68,7 @@ impl GraphPaneState {
             None => Vec::new(),
         };
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+        self.tree_top = None;
     }
 
     pub fn selected(&self) -> Option<&GraphRow> {
@@ -736,15 +738,23 @@ impl App {
                 let n = self.drawer.graph(tab).rows.len();
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
+                p.tree_top = None;
             }
             (KeyCode::Char('k') | KeyCode::Up, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(1);
+                p.tree_top = None;
             }
-            (KeyCode::Char('g'), false) if !in_canvas => self.drawer.graph_mut(tab).sel = 0,
+            (KeyCode::Char('g'), false) if !in_canvas => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = 0;
+                p.tree_top = None;
+            }
             (KeyCode::Char('G'), false) if !in_canvas => {
                 let n = self.drawer.graph(tab).rows.len();
-                self.drawer.graph_mut(tab).sel = n.saturating_sub(1);
+                let p = self.drawer.graph_mut(tab);
+                p.sel = n.saturating_sub(1);
+                p.tree_top = None;
             }
             (KeyCode::Char('d'), false) if tab == Tab::CallGraph => self.graph_cycle_dir(),
             (KeyCode::Char('m'), false) if tab == Tab::Uml => self.graph_cycle_uml_detail(),
@@ -825,21 +835,33 @@ impl App {
             (KeyCode::Char('j') | KeyCode::Down, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
+                p.tree_top = None;
             }
             (KeyCode::Char('k') | KeyCode::Up, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(1);
+                p.tree_top = None;
             }
             (KeyCode::Char('d'), true) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + page.max(1) / 2).min(n.saturating_sub(1));
+                p.tree_top = None;
             }
             (KeyCode::Char('u'), true) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(page.max(1) / 2);
+                p.tree_top = None;
             }
-            (KeyCode::Char('g'), false) => self.drawer.graph_mut(tab).sel = 0,
-            (KeyCode::Char('G'), false) => self.drawer.graph_mut(tab).sel = n.saturating_sub(1),
+            (KeyCode::Char('g'), false) => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = 0;
+                p.tree_top = None;
+            }
+            (KeyCode::Char('G'), false) => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = n.saturating_sub(1);
+                p.tree_top = None;
+            }
             (KeyCode::Enter, false) => self.open_selected_graph_row(tab, true),
             (KeyCode::Char('d'), false) if tab == Tab::CallGraph => self.graph_cycle_dir(),
             (KeyCode::Char('m'), false) if tab == Tab::Uml => self.graph_cycle_uml_detail(),

@@ -120,6 +120,7 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `]q` / `[q` | next / previous result without leaving the code |
 | `Space E` | open the current position in your editor |
 | `F10`, `:menubar [on\|off]` | open the top menu bar, or show/hide it |
+| `:scrollbars [on\|off]` | show or hide auto-hiding vertical scrollbars |
 | `v`, `V`, `yy` | select and copy |
 | `:q` or `ZQ` | quit |
 
@@ -130,6 +131,7 @@ Mouse support is on by default. Every mouse action has a keyboard equivalent.
 | Mouse | Action |
 | :--- | :--- |
 | Top menu bar | click `File`, `Go`, `Search`, `View`, `Tools`, or `Help` for dropdown menus (`F10` opens from keyboard; `:menubar` toggles) |
+| Scrollbars | drag thumb to scrub, click track above/below thumb to page, `Shift`+click track to jump directly (auto-hidden when content fits; `:scrollbars` toggles) |
 | Wheel | scroll the code (`Shift`+wheel scrolls sideways); move the selection in lists |
 | Click | focus a pane, place the cursor, switch tabs, open an item, or focus a 2D canvas node |
 | Right-click | open a context menu for code, selection, sidebar, drawer, graph, preview, or AI panel (includes `Show menu bar` when the top bar is hidden) |
@@ -175,6 +177,7 @@ sticky_headers = true
 relative_line_numbers = false
 markdown_preview = true     # render .md/.markdown/.mdown/.mkd files in preview by default
 menu_bar = true             # show the 1-row top menu bar (toggle at runtime with :menubar)
+scrollbars = true           # auto-hiding vertical scrollbars on overflowing panels/modals (:scrollbars)
 mouse = true                # wheel, click, right-click, drag; false keeps the terminal's own selection
 # [ui.theme_overrides]      # optional per-slot overrides (e.g. "#RRGGBB [bold|italic|dim|underline] [bg:#RRGGBB]")
 # keyword = "#ff79c6 bold"

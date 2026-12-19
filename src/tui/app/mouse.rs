@@ -8,6 +8,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
+use super::super::scrollbar::{ScrollbarHit, ScrollbarId, offset_to_scroll};
 use super::context_menu::{ContextMenuState, build_menu};
 use super::graph::{GraphCanvasState, GraphViewMode};
 use super::menu_bar::MenuBarItem;
@@ -98,6 +99,8 @@ pub enum HitTarget {
     StatusHelp,
     /// Draggable seam between two adjacent panes (left-drag resizes; wheel/right-click pass through).
     Divider(Edge),
+    /// Minimal 1-column vertical scrollbar (drag thumb, page track, Shift+Click jump; wheel/right-click pass through).
+    Scrollbar(ScrollbarHit),
     AiFrame,
     AiModelBadge,
     AiBody {
@@ -159,16 +162,41 @@ impl Region {
     }
 }
 
-/// An active left-button drag (text selection, 2D canvas pan, or pane border resize).
+/// An active left-button drag (text selection, 2D canvas pan, pane border resize, or scrollbar thumb).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DragState {
     Code { anchor: Cursor, rect: Rect, gutter: u16, rev: u64 },
     Canvas { tab: Tab, last_x: u16, last_y: u16 },
     Resize { edge: Edge },
+    Scrollbar {
+        id: ScrollbarId,
+        track_y: u16,
+        track_h: u16,
+        thumb_len: u16,
+        grab_offset: u16,
+        max_scroll: usize,
+        start_y: u16,
+        moved: bool,
+    },
 }
 
 fn step(sel: usize, delta: isize, len: usize) -> usize {
     if len == 0 { 0 } else { (sel as isize + delta).clamp(0, len as isize - 1) as usize }
+}
+
+fn is_panel_scrollbar(id: ScrollbarId) -> bool {
+    matches!(
+        id,
+        ScrollbarId::Code { .. }
+            | ScrollbarId::Markdown { .. }
+            | ScrollbarId::SidebarFiles
+            | ScrollbarId::SidebarOutline
+            | ScrollbarId::DrawerList(_)
+            | ScrollbarId::DrawerGraphTree(_)
+            | ScrollbarId::DrawerCommit
+            | ScrollbarId::GraphCanvas(_)
+            | ScrollbarId::Ai
+    )
 }
 
 impl App {
@@ -177,9 +205,18 @@ impl App {
         self.hits.iter().rev().find(|r| r.contains(x, y)).copied()
     }
 
-    /// Topmost non-divider region under `(x, y)` so wheel scrolling passes through pane borders.
-    fn hit_non_divider(&self, x: u16, y: u16) -> Option<Region> {
-        self.hits.iter().rev().find(|r| r.contains(x, y) && !matches!(r.target, HitTarget::Divider(_))).copied()
+    /// Topmost non-divider, non-scrollbar region under `(x, y)` so wheel scrolling passes through.
+    fn hit_passthrough(&self, x: u16, y: u16) -> Option<Region> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|r| r.contains(x, y) && !matches!(r.target, HitTarget::Divider(_) | HitTarget::Scrollbar(_)))
+            .copied()
+    }
+
+    /// True while the user is actively dragging `id`'s scrollbar thumb.
+    pub fn is_dragging_scrollbar(&self, id: ScrollbarId) -> bool {
+        matches!(self.drag, Some(DragState::Scrollbar { id: cur, .. }) if cur == id)
     }
 
     /// Turns mouse support on or off (`:mouse [on|off]`); the run loop applies it.
@@ -217,6 +254,14 @@ impl App {
         self.dirty = true;
         self.keys.clear();
         let hit = self.hit(x, y);
+        let is_wheel = matches!(
+            ev.kind,
+            MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        );
+        let overlay_hit = if is_wheel { self.hit_passthrough(x, y) } else { hit };
         let down = matches!(ev.kind, MouseEventKind::Down(_));
         if down && let Some(p) = self.prompt.take() {
             // A click leaves the command line: a live filter keeps what was typed,
@@ -225,10 +270,25 @@ impl App {
                 self.apply_filter(p.text);
             }
         }
+        if matches!(ev.kind, MouseEventKind::Down(MouseButton::Left))
+            && let Some(Region { rect, target: HitTarget::Scrollbar(sb) }) = hit
+        {
+            if self.scrollbar_belongs_to_overlay(sb.id) {
+                self.scrollbar_down(sb, rect, y, ev.modifiers);
+                return;
+            }
+            if matches!(self.overlay, None | Some(Overlay::Hover(_))) && is_panel_scrollbar(sb.id) {
+                self.overlay = None;
+                self.scrollbar_down(sb, rect, y, ev.modifiers);
+                self.preview_touch();
+                self.sync_blame_viewport();
+                return;
+            }
+        }
         match &self.overlay {
-            Some(Overlay::Picker(_)) => return self.picker_mouse(ev, hit),
-            Some(Overlay::Help { .. }) => return self.help_mouse(ev, hit),
-            Some(Overlay::LspStatus { .. }) => return self.lsp_status_mouse(ev, hit),
+            Some(Overlay::Picker(_)) => return self.picker_mouse(ev, overlay_hit),
+            Some(Overlay::Help { .. }) => return self.help_mouse(ev, overlay_hit),
+            Some(Overlay::LspStatus { .. }) => return self.lsp_status_mouse(ev, overlay_hit),
             Some(Overlay::ConfirmExport(_)) => {
                 if down {
                     let left = matches!(ev.kind, MouseEventKind::Down(MouseButton::Left));
@@ -243,16 +303,16 @@ impl App {
                 }
                 return;
             }
-            Some(Overlay::ModelPicker(_)) => return self.model_picker_mouse(ev, hit),
-            Some(Overlay::ConfirmAiSend(_)) => return self.confirm_ai_mouse(ev, hit),
-            Some(Overlay::Settings(_)) => return self.settings_mouse(ev, hit),
+            Some(Overlay::ModelPicker(_)) => return self.model_picker_mouse(ev, overlay_hit),
+            Some(Overlay::ConfirmAiSend(_)) => return self.confirm_ai_mouse(ev, overlay_hit),
+            Some(Overlay::Settings(_)) => return self.settings_mouse(ev, overlay_hit),
             Some(Overlay::GraphCanvas(state)) => {
                 let state = *state;
-                return self.graph_canvas_mouse(ev, hit, state);
+                return self.graph_canvas_mouse(ev, overlay_hit, state);
             }
-            Some(Overlay::ContextMenu(_)) => return self.context_menu_mouse(ev, hit),
+            Some(Overlay::ContextMenu(_)) => return self.context_menu_mouse(ev, overlay_hit),
             Some(Overlay::Hover(_)) => {
-                if let Some(Region { target: HitTarget::Hover { max_scroll }, .. }) = hit {
+                if let Some(Region { target: HitTarget::Hover { max_scroll }, .. }) = overlay_hit {
                     return self.hover_mouse(ev, max_scroll);
                 }
                 // Like any key, using the mouse elsewhere closes the hover.
@@ -262,12 +322,12 @@ impl App {
         }
         let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
         match ev.kind {
-            MouseEventKind::ScrollDown if shift => self.wheel_cols(self.hit_non_divider(x, y), WHEEL_COLS),
-            MouseEventKind::ScrollUp if shift => self.wheel_cols(self.hit_non_divider(x, y), -WHEEL_COLS),
-            MouseEventKind::ScrollDown => self.wheel(self.hit_non_divider(x, y), WHEEL_LINES),
-            MouseEventKind::ScrollUp => self.wheel(self.hit_non_divider(x, y), -WHEEL_LINES),
-            MouseEventKind::ScrollRight => self.wheel_cols(self.hit_non_divider(x, y), WHEEL_COLS),
-            MouseEventKind::ScrollLeft => self.wheel_cols(self.hit_non_divider(x, y), -WHEEL_COLS),
+            MouseEventKind::ScrollDown if shift => self.wheel_cols(self.hit_passthrough(x, y), WHEEL_COLS),
+            MouseEventKind::ScrollUp if shift => self.wheel_cols(self.hit_passthrough(x, y), -WHEEL_COLS),
+            MouseEventKind::ScrollDown => self.wheel(self.hit_passthrough(x, y), WHEEL_LINES),
+            MouseEventKind::ScrollUp => self.wheel(self.hit_passthrough(x, y), -WHEEL_LINES),
+            MouseEventKind::ScrollRight => self.wheel_cols(self.hit_passthrough(x, y), WHEEL_COLS),
+            MouseEventKind::ScrollLeft => self.wheel_cols(self.hit_passthrough(x, y), -WHEEL_COLS),
             MouseEventKind::Down(MouseButton::Left) => self.click(hit, x, y, ev.modifiers),
             MouseEventKind::Down(MouseButton::Right) => self.open_context_menu_at(x, y, None),
             _ => {}
@@ -326,10 +386,14 @@ impl App {
             }
             HitTarget::SidebarFrame | HitTarget::SidebarTab(_) | HitTarget::SidebarList { .. } => {
                 match self.layout.side_tab {
-                    SideTab::Files => self.tree.sel = step(self.tree.sel, delta, self.tree.rows.len()),
+                    SideTab::Files => {
+                        self.tree.sel = step(self.tree.sel, delta, self.tree.rows.len());
+                        self.tree.view_top = None;
+                    }
                     SideTab::Outline => {
                         let n = self.outline().len();
                         self.outline_sel = step(self.outline_sel, delta, n);
+                        self.outline_top = None;
                     }
                 }
             }
@@ -338,10 +402,12 @@ impl App {
                     Tab::References | Tab::Grep => {
                         let list = self.drawer.list_mut(self.drawer.active());
                         list.sel = step(list.sel, delta, list.view.len());
+                        list.view_top = None;
                     }
                     t @ (Tab::CallGraph | Tab::Uml) => {
                         let pane = self.drawer.graph_mut(t);
                         pane.sel = step(pane.sel, delta, pane.rows.len());
+                        pane.tree_top = None;
                     }
                     Tab::Commit => {
                         let c = &mut self.drawer.commit;
@@ -400,10 +466,19 @@ impl App {
     /// Scrolls the code view like `Ctrl-e`/`Ctrl-y`: the cursor stays on its line unless
     /// that line leaves the window.
     pub(super) fn scroll_code_lines(&mut self, delta: isize) {
+        let Some(buf) = self.code.buf.as_ref() else { return };
+        let last = buf.line_count().saturating_sub(1);
+        let top = (self.code.top as isize + delta).clamp(0, last as isize) as usize;
+        self.set_code_top(top);
+    }
+
+    /// Sets `code.top` directly (used by wheel scrolling and scrollbar drag/paging), clamping
+    /// `code.cur` onto the nearest visible line if it leaves the viewport.
+    fn set_code_top(&mut self, top: usize) {
         let Some(buf) = self.code.buf.clone() else { return };
         let last = buf.line_count().saturating_sub(1);
         let rows = self.code.rows.max(1);
-        let top = (self.code.top as isize + delta).clamp(0, last as isize) as usize;
+        let top = top.min(last);
         self.code.top = top;
         let (lo, hi) = (top, (top + rows - 1).min(last));
         let c = self.code.cur;
@@ -577,6 +652,7 @@ impl App {
             HitTarget::PickerFrame
             | HitTarget::PickerList { .. }
             | HitTarget::PickerPreview
+            | HitTarget::Scrollbar(_)
             | HitTarget::Hover { .. }
             | HitTarget::Help { .. }
             | HitTarget::LspStatus { .. }
@@ -710,19 +786,374 @@ impl App {
                     }
                 }
             }
+            DragState::Scrollbar { id, track_y, track_h, thumb_len, grab_offset, max_scroll, start_y, moved } => {
+                if !self.scrollbar_is_valid_for_drag(id) {
+                    self.drag = None;
+                    return;
+                }
+                if !moved && y == start_y {
+                    return;
+                }
+                self.drag = Some(DragState::Scrollbar {
+                    id,
+                    track_y,
+                    track_h,
+                    thumb_len,
+                    grab_offset,
+                    max_scroll,
+                    start_y,
+                    moved: true,
+                });
+                let live_max = self.scrollbar_live_max(id, max_scroll);
+                let pos = offset_to_scroll(track_y, track_h, thumb_len, grab_offset, y, live_max);
+                self.set_scrollbar_pos(id, pos, live_max);
+                if matches!(id, ScrollbarId::Code { .. }) {
+                    self.sync_blame_viewport();
+                }
+                self.dirty = true;
+            }
         }
     }
 
     fn end_drag(&mut self) {
-        if let Some(DragState::Code { .. }) = self.drag.take()
-            && self.code.visual.is_some()
-        {
-            // The status bar shows VISUAL; explain the keys once per session.
-            if !self.drag_hint_shown {
-                self.drag_hint_shown = true;
-                self.toast(Level::Info, "selection: y copies, Esc clears".into());
+        match self.drag.take() {
+            Some(DragState::Code { .. }) if self.code.visual.is_some() => {
+                // The status bar shows VISUAL; explain the keys once per session.
+                if !self.drag_hint_shown {
+                    self.drag_hint_shown = true;
+                    self.toast(Level::Info, "selection: y copies, Esc clears".into());
+                }
+                self.dirty = true;
             }
-            self.dirty = true;
+            Some(DragState::Scrollbar { .. }) => {
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    // ----- scrollbars --------------------------------------------------------------------
+
+    fn scrollbar_belongs_to_overlay(&self, id: ScrollbarId) -> bool {
+        match (&self.overlay, id) {
+            (Some(Overlay::Picker(_)), ScrollbarId::PickerList | ScrollbarId::PickerPreview) => true,
+            (Some(Overlay::ModelPicker(_)), ScrollbarId::ModelPicker) => true,
+            (Some(Overlay::Settings(_)), ScrollbarId::Settings) => true,
+            (Some(Overlay::Help { .. }), ScrollbarId::Help) => true,
+            (Some(Overlay::LspStatus { .. }), ScrollbarId::LspStatus) => true,
+            (Some(Overlay::Hover(_)), ScrollbarId::Hover) => true,
+            (Some(Overlay::ContextMenu(_)), ScrollbarId::ContextMenu { .. }) => true,
+            (Some(Overlay::GraphCanvas(st)), ScrollbarId::GraphCanvas(t) | ScrollbarId::DrawerGraphTree(t)) => {
+                st.tab == t
+            }
+            _ => false,
+        }
+    }
+
+    fn scrollbar_is_valid_for_drag(&self, id: ScrollbarId) -> bool {
+        let context_ok = match &self.overlay {
+            None => is_panel_scrollbar(id),
+            _ => self.scrollbar_belongs_to_overlay(id),
+        };
+        if !context_ok {
+            return false;
+        }
+        match id {
+            ScrollbarId::Code { rev } => self.raw_code_rev_matches(rev),
+            ScrollbarId::Markdown { rev } => {
+                self.is_markdown_preview()
+                    && self.code.buf.as_ref().is_some_and(|b| b.rev == rev)
+                    && self.code.md_cache.rev() == rev
+            }
+            _ => true,
+        }
+    }
+
+    fn scrollbar_live_max(&self, id: ScrollbarId, captured_max: usize) -> usize {
+        match id {
+            ScrollbarId::Code { .. } => {
+                self.code.buf.as_ref().map_or(0, |b| captured_max.min(b.line_count().saturating_sub(1)))
+            }
+            ScrollbarId::Markdown { .. } => {
+                captured_max.min(self.code.md_cache.total_lines().saturating_sub(self.code.rows.max(1)))
+            }
+            ScrollbarId::SidebarFiles => captured_max.min(self.tree.rows.len().saturating_sub(1)),
+            ScrollbarId::SidebarOutline => captured_max.min(self.outline().len().saturating_sub(1)),
+            ScrollbarId::DrawerList(tab) => captured_max.min(self.drawer.list(tab).view.len().saturating_sub(1)),
+            ScrollbarId::DrawerGraphTree(tab) => {
+                captured_max.min(self.drawer.graph(tab).rows.len().saturating_sub(1))
+            }
+            ScrollbarId::DrawerCommit => captured_max.min(self.drawer.commit.lines.len().saturating_sub(1)),
+            ScrollbarId::GraphCanvas(tab) => self
+                .drawer
+                .graph(tab)
+                .canvas
+                .as_ref()
+                .map_or(0, |lay| lay.height.saturating_sub(self.drawer.graph(tab).canvas_view.1 as usize)),
+            _ => captured_max,
+        }
+    }
+
+    fn scrollbar_current_pos(&self, id: ScrollbarId, max_scroll: usize) -> Option<usize> {
+        match id {
+            ScrollbarId::Code { rev } => self.raw_code_rev_matches(rev).then_some(self.code.top.min(max_scroll)),
+            ScrollbarId::Markdown { rev } => (self.is_markdown_preview()
+                && self.code.buf.as_ref().is_some_and(|b| b.rev == rev)
+                && self.code.md_cache.rev() == rev)
+                .then_some(self.code.md_scroll.min(max_scroll)),
+            ScrollbarId::SidebarFiles => {
+                let first = self.tree.view_top.or_else(|| {
+                    self.last_frame(|t| match t {
+                        HitTarget::SidebarList { first } => Some(first),
+                        _ => None,
+                    })
+                });
+                Some(first.unwrap_or(0).min(max_scroll))
+            }
+            ScrollbarId::SidebarOutline => {
+                let first = self.outline_top.or_else(|| {
+                    self.last_frame(|t| match t {
+                        HitTarget::SidebarList { first } => Some(first),
+                        _ => None,
+                    })
+                });
+                Some(first.unwrap_or(0).min(max_scroll))
+            }
+            ScrollbarId::DrawerList(tab) => {
+                let first = self.drawer.list(tab).view_top.or_else(|| {
+                    self.last_frame(|t| match t {
+                        HitTarget::DrawerList { first } => Some(first),
+                        _ => None,
+                    })
+                });
+                Some(first.unwrap_or(0).min(max_scroll))
+            }
+            ScrollbarId::DrawerGraphTree(tab) => {
+                let first = self.drawer.graph(tab).tree_top.or_else(|| {
+                    self.last_frame(|t| match t {
+                        HitTarget::DrawerList { first } => Some(first),
+                        _ => None,
+                    })
+                });
+                Some(first.unwrap_or(0).min(max_scroll))
+            }
+            ScrollbarId::DrawerCommit => Some(self.drawer.commit.scroll.min(max_scroll)),
+            ScrollbarId::GraphCanvas(tab) => Some(self.drawer.graph(tab).canvas_pan.1.min(max_scroll)),
+            ScrollbarId::Ai => Some(self.ai.scroll.min(max_scroll)),
+            ScrollbarId::PickerList => match &self.overlay {
+                Some(Overlay::Picker(p)) => {
+                    let first = p.view_top.or_else(|| {
+                        self.last_frame(|t| match t {
+                            HitTarget::PickerList { first } => Some(first),
+                            _ => None,
+                        })
+                    });
+                    Some(first.unwrap_or(0).min(max_scroll))
+                }
+                _ => None,
+            },
+            ScrollbarId::PickerPreview => {
+                let (first, _) = self.picker_preview_pos_and_base()?;
+                Some(first.min(max_scroll))
+            }
+            ScrollbarId::ModelPicker => match &self.overlay {
+                Some(Overlay::ModelPicker(mp)) => Some(mp.scroll.min(max_scroll)),
+                _ => None,
+            },
+            ScrollbarId::Settings => match &self.overlay {
+                Some(Overlay::Settings(s)) => Some(s.scroll.min(max_scroll)),
+                _ => None,
+            },
+            ScrollbarId::Help => match &self.overlay {
+                Some(Overlay::Help { scroll }) => Some((*scroll).min(max_scroll)),
+                _ => None,
+            },
+            ScrollbarId::LspStatus => match &self.overlay {
+                Some(Overlay::LspStatus { scroll, .. }) => Some((*scroll).min(max_scroll)),
+                _ => None,
+            },
+            ScrollbarId::Hover => match &self.overlay {
+                Some(Overlay::Hover(h)) => Some(h.scroll.min(max_scroll)),
+                _ => None,
+            },
+            ScrollbarId::ContextMenu { depth } => match &self.overlay {
+                Some(Overlay::ContextMenu(m)) if depth == 0 => Some(m.scroll.min(max_scroll)),
+                Some(Overlay::ContextMenu(m)) => m.sub.as_ref().map(|s| s.scroll.min(max_scroll)),
+                _ => None,
+            },
+        }
+    }
+
+    fn picker_preview_pos_and_base(&self) -> Option<(usize, isize)> {
+        let Some(Overlay::Picker(p)) = &self.overlay else { return None };
+        let pane = self.hits.iter().rev().find(|r| r.target == HitTarget::PickerPreview)?;
+        let rows = usize::from(pane.rect.height.saturating_sub(2));
+        let item = p.items.get(p.sel)?;
+        let path = item.path.as_ref()?;
+        let buf = self.buffers.peek(path).or_else(|| match &self.picker_preview {
+            Some(super::PickerPreview { path: pp, file: super::PreviewFile::Ready(b) }) if pp == path => {
+                Some(b.clone())
+            }
+            _ => None,
+        })?;
+        if buf.binary {
+            return None;
+        }
+        let target = item.pos.map(|(l, _)| l);
+        let base = target.unwrap_or(0).saturating_sub(rows / 3) as isize;
+        let (first, _) = super::preview_window(target, rows, buf.line_count(), p.preview_scroll);
+        Some((first, base))
+    }
+
+    fn scrollbar_down(&mut self, sb: ScrollbarHit, rect: Rect, y: u16, mods: KeyModifiers) {
+        self.ai.input_focused = false;
+        match sb.id {
+            ScrollbarId::Code { .. } | ScrollbarId::Markdown { .. } => self.focus = Focus::Code,
+            ScrollbarId::SidebarFiles | ScrollbarId::SidebarOutline => self.focus = Focus::Sidebar,
+            ScrollbarId::DrawerList(_) | ScrollbarId::DrawerCommit => self.focus = Focus::Drawer,
+            ScrollbarId::DrawerGraphTree(_) | ScrollbarId::GraphCanvas(_)
+                if !matches!(self.overlay, Some(Overlay::GraphCanvas(_))) =>
+            {
+                self.focus = Focus::Drawer;
+            }
+            ScrollbarId::Ai => self.focus = Focus::Ai,
+            ScrollbarId::Hover => {
+                if let Some(Overlay::Hover(h)) = &mut self.overlay {
+                    h.focused = true;
+                }
+            }
+            ScrollbarId::Settings => {
+                if let Some(Overlay::Settings(s)) = &mut self.overlay {
+                    s.editing = false;
+                }
+            }
+            _ => {}
+        }
+        let Some(cur_pos) = self.scrollbar_current_pos(sb.id, sb.max_scroll) else { return };
+        let rel_y = y.saturating_sub(rect.y);
+        if mods.contains(KeyModifiers::SHIFT) {
+            let grab_offset = sb.thumb_len / 2;
+            let pos = offset_to_scroll(rect.y, rect.height, sb.thumb_len, grab_offset, y, sb.max_scroll);
+            self.set_scrollbar_pos(sb.id, pos, sb.max_scroll);
+            self.drag = Some(DragState::Scrollbar {
+                id: sb.id,
+                track_y: rect.y,
+                track_h: rect.height,
+                thumb_len: sb.thumb_len,
+                grab_offset,
+                max_scroll: sb.max_scroll,
+                start_y: y,
+                moved: true,
+            });
+        } else if rel_y >= sb.thumb_offset && rel_y < sb.thumb_offset.saturating_add(sb.thumb_len) {
+            let grab_offset = rel_y.saturating_sub(sb.thumb_offset);
+            self.drag = Some(DragState::Scrollbar {
+                id: sb.id,
+                track_y: rect.y,
+                track_h: rect.height,
+                thumb_len: sb.thumb_len,
+                grab_offset,
+                max_scroll: sb.max_scroll,
+                start_y: y,
+                moved: false,
+            });
+        } else if rel_y < sb.thumb_offset {
+            let page = sb.viewport.saturating_sub(1).max(1);
+            self.set_scrollbar_pos(sb.id, cur_pos.saturating_sub(page), sb.max_scroll);
+        } else {
+            let page = sb.viewport.saturating_sub(1).max(1);
+            self.set_scrollbar_pos(sb.id, cur_pos.saturating_add(page).min(sb.max_scroll), sb.max_scroll);
+        }
+        self.dirty = true;
+    }
+
+    fn set_scrollbar_pos(&mut self, id: ScrollbarId, pos: usize, max_scroll: usize) {
+        let pos = pos.min(max_scroll);
+        match id {
+            ScrollbarId::Code { rev } => {
+                if self.raw_code_rev_matches(rev) {
+                    self.set_code_top(pos);
+                }
+            }
+            ScrollbarId::Markdown { rev } => {
+                if self.is_markdown_preview()
+                    && self.code.buf.as_ref().is_some_and(|b| b.rev == rev)
+                    && self.code.md_cache.rev() == rev
+                {
+                    self.code.md_pending_line = None;
+                    self.code.md_scroll = pos;
+                    if let Some(buf) = &self.code.buf {
+                        let src = self.code.md_cache.source_line_for_row(pos).min(buf.line_count().saturating_sub(1));
+                        self.code.cur = Cursor::new(src, 0);
+                    }
+                }
+            }
+            ScrollbarId::SidebarFiles => self.tree.view_top = Some(pos),
+            ScrollbarId::SidebarOutline => self.outline_top = Some(pos),
+            ScrollbarId::DrawerList(tab) => self.drawer.list_mut(tab).view_top = Some(pos),
+            ScrollbarId::DrawerGraphTree(tab) => self.drawer.graph_mut(tab).tree_top = Some(pos),
+            ScrollbarId::DrawerCommit => self.drawer.commit.scroll = pos,
+            ScrollbarId::GraphCanvas(tab) => {
+                let pane = self.drawer.graph_mut(tab);
+                pane.canvas_auto_center = false;
+                pane.canvas_pan.1 = pos;
+                pane.clamp_pan();
+            }
+            ScrollbarId::Ai => {
+                self.ai.scroll = pos;
+                self.ai.stick_bottom = pos >= max_scroll;
+            }
+            ScrollbarId::PickerList => {
+                if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                    p.view_top = Some(pos);
+                }
+            }
+            ScrollbarId::PickerPreview => {
+                if let Some((_, base)) = self.picker_preview_pos_and_base()
+                    && let Some(Overlay::Picker(p)) = &mut self.overlay
+                {
+                    p.preview_scroll = (pos as isize) - base;
+                }
+            }
+            ScrollbarId::ModelPicker => {
+                if let Some(Overlay::ModelPicker(mp)) = &mut self.overlay {
+                    mp.scroll = pos;
+                    mp.manual_scroll = true;
+                }
+            }
+            ScrollbarId::Settings => {
+                if let Some(Overlay::Settings(s)) = &mut self.overlay {
+                    s.editing = false;
+                    s.scroll = pos;
+                    s.manual_scroll = true;
+                }
+            }
+            ScrollbarId::Help => {
+                if let Some(Overlay::Help { scroll }) = &mut self.overlay {
+                    *scroll = pos;
+                }
+            }
+            ScrollbarId::LspStatus => {
+                if let Some(Overlay::LspStatus { scroll, .. }) = &mut self.overlay {
+                    *scroll = pos;
+                }
+            }
+            ScrollbarId::Hover => {
+                if let Some(Overlay::Hover(h)) = &mut self.overlay {
+                    h.scroll = pos;
+                }
+            }
+            ScrollbarId::ContextMenu { depth } => {
+                if let Some(Overlay::ContextMenu(m)) = &mut self.overlay {
+                    if depth == 0 {
+                        m.scroll = pos;
+                        m.manual_scroll = true;
+                    } else if let Some(sub) = &mut m.sub {
+                        sub.scroll = pos;
+                        sub.manual_scroll = true;
+                    }
+                }
+            }
         }
     }
 
@@ -771,10 +1202,12 @@ impl App {
             MouseEventKind::ScrollDown => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = step(p.sel, WHEEL_LINES, p.rows.len());
+                p.tree_top = None;
             }
             MouseEventKind::ScrollUp => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = step(p.sel, -WHEEL_LINES, p.rows.len());
+                p.tree_top = None;
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(r) = hit {
@@ -815,8 +1248,14 @@ impl App {
 
     pub(super) fn open_context_menu_at(&mut self, x: u16, y: u16, prior_canvas: Option<GraphCanvasState>) {
         self.drag = None;
-        // Skip stale context-menu regions and pane resize dividers so right-clicking always
-        // targets the pane beneath.
+        let on_scrollbar = self
+            .hits
+            .iter()
+            .rev()
+            .find(|r| r.contains(x, y))
+            .is_some_and(|r| matches!(r.target, HitTarget::Scrollbar(_)));
+        // Skip stale context-menu regions, resize dividers, and scrollbars so right-clicking
+        // always targets the pane beneath.
         let hit = self
             .hits
             .iter()
@@ -825,7 +1264,10 @@ impl App {
                 r.contains(x, y)
                     && !matches!(
                         r.target,
-                        HitTarget::ContextMenuFrame | HitTarget::ContextMenuList { .. } | HitTarget::Divider(_)
+                        HitTarget::ContextMenuFrame
+                            | HitTarget::ContextMenuList { .. }
+                            | HitTarget::Divider(_)
+                            | HitTarget::Scrollbar(_)
                     )
             })
             .copied();
@@ -840,7 +1282,8 @@ impl App {
         match r.target {
             HitTarget::CodeText { gutter, rev } => {
                 self.focus = Focus::Code;
-                if self.raw_code_rev_matches(rev)
+                if !on_scrollbar
+                    && self.raw_code_rev_matches(rev)
                     && let Some(pos) = self.code_pos(r.rect, gutter, x, y)
                 {
                     if self.cursor_in_visual(pos) {
@@ -861,11 +1304,13 @@ impl App {
             HitTarget::SidebarFrame | HitTarget::SidebarTab(_) => self.focus = Focus::Sidebar,
             HitTarget::SidebarList { first } => {
                 self.focus = Focus::Sidebar;
-                let i = first + r.row(y);
-                match self.layout.side_tab {
-                    SideTab::Files if i < self.tree.rows.len() => self.tree.sel = i,
-                    SideTab::Outline if i < self.outline().len() => self.outline_sel = i,
-                    _ => {}
+                if !on_scrollbar {
+                    let i = first + r.row(y);
+                    match self.layout.side_tab {
+                        SideTab::Files if i < self.tree.rows.len() => self.tree.sel = i,
+                        SideTab::Outline if i < self.outline().len() => self.outline_sel = i,
+                        _ => {}
+                    }
                 }
             }
             HitTarget::DrawerFrame | HitTarget::DrawerTab(_) => self.focus = Focus::Drawer,
@@ -873,32 +1318,36 @@ impl App {
                 if prior_canvas.is_none() {
                     self.focus = Focus::Drawer;
                 }
-                let active = prior_canvas.map(|c| c.tab).unwrap_or_else(|| self.drawer.active());
-                let i = first + r.row(y);
-                match active {
-                    Tab::References | Tab::Grep => {
-                        let list = self.drawer.list_mut(active);
-                        if i < list.view.len() {
-                            list.sel = i;
+                if !on_scrollbar {
+                    let active = prior_canvas.map(|c| c.tab).unwrap_or_else(|| self.drawer.active());
+                    let i = first + r.row(y);
+                    match active {
+                        Tab::References | Tab::Grep => {
+                            let list = self.drawer.list_mut(active);
+                            if i < list.view.len() {
+                                list.sel = i;
+                            }
                         }
-                    }
-                    Tab::CallGraph | Tab::Uml => {
-                        let pane = self.drawer.graph_mut(active);
-                        if i < pane.rows.len() {
-                            pane.sel = i;
+                        Tab::CallGraph | Tab::Uml => {
+                            let pane = self.drawer.graph_mut(active);
+                            if i < pane.rows.len() {
+                                pane.sel = i;
+                            }
                         }
+                        Tab::Commit => {}
                     }
-                    Tab::Commit => {}
                 }
             }
             HitTarget::GraphCanvas { tab, full_screen, pan_x, pan_y } => {
                 if !full_screen {
                     self.focus = Focus::Drawer;
                 }
-                let cx = pan_x + x.saturating_sub(r.rect.x) as usize;
-                let cy = pan_y + y.saturating_sub(r.rect.y) as usize;
-                if let Some(nid) = self.drawer.graph(tab).canvas.as_ref().and_then(|lay| lay.node_at(cx, cy)) {
-                    self.drawer.graph_mut(tab).set_canvas_focus(nid);
+                if !on_scrollbar {
+                    let cx = pan_x + x.saturating_sub(r.rect.x) as usize;
+                    let cy = pan_y + y.saturating_sub(r.rect.y) as usize;
+                    if let Some(nid) = self.drawer.graph(tab).canvas.as_ref().and_then(|lay| lay.node_at(cx, cy)) {
+                        self.drawer.graph_mut(tab).set_canvas_focus(nid);
+                    }
                 }
             }
             HitTarget::AiFrame | HitTarget::AiBody { .. } | HitTarget::AiModelBadge | HitTarget::AiInput => {
@@ -956,6 +1405,7 @@ impl App {
             }
             (_, Some(_)) if wheel != 0 => {
                 p.sel = step(p.sel, wheel, p.items.len());
+                p.view_top = None;
                 p.preview_scroll = 0;
                 self.picker_preview_theme();
             }

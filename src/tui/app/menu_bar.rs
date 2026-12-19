@@ -190,6 +190,7 @@ pub fn build_bar_menu(app: &App, which: MenuBarItem) -> Vec<MenuEntry> {
             act_toggle("Zoom pane", "Ctrl-w z", Action::Zoom, app.layout.zoom, true),
             act("Theme…", "Space T", Action::ThemePicker),
             toggle("Menu bar", "", MenuCommand::ToggleMenuBar, app.cfg.ui.menu_bar, true),
+            toggle("Scrollbars", "", MenuCommand::ToggleScrollbars, app.cfg.ui.scrollbars, true),
         ],
         MenuBarItem::Tools => {
             let has_graph = app.drawer.call_graph.graph.is_some() || app.drawer.uml.graph.is_some();
@@ -304,6 +305,24 @@ impl App {
             "menu bar on (save in :settings or [ui] menu_bar in config.toml to keep it)"
         } else {
             "menu bar hidden — F10 or right-click → Show menu bar to restore"
+        };
+        self.toast(Level::Info, msg.into());
+        self.dirty = true;
+    }
+
+    /// Toggles or explicitly sets vertical scrollbars for this session (`:scrollbars [on|off]`).
+    pub(super) fn set_scrollbars_mode(&mut self, arg: &str) {
+        let on = match arg.to_ascii_lowercase().as_str() {
+            "" | "toggle" => !self.cfg.ui.scrollbars,
+            "on" | "1" | "true" => true,
+            "off" | "0" | "false" => false,
+            other => return self.toast(Level::Warn, format!("usage: :scrollbars [on|off] (got '{other}')")),
+        };
+        self.cfg.ui.scrollbars = on;
+        let msg = if on {
+            "scrollbars on (save in :settings or [ui] scrollbars in config.toml to keep it)"
+        } else {
+            "scrollbars off (:scrollbars on or View → Scrollbars to restore)"
         };
         self.toast(Level::Info, msg.into());
         self.dirty = true;

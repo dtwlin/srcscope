@@ -143,6 +143,7 @@ impl App {
             "theme" => self.set_theme(arg),
             "mouse" => self.set_mouse_mode(arg),
             "menubar" => self.set_menu_bar_mode(arg),
+            "scrollbars" | "scrollbar" => self.set_scrollbars_mode(arg),
             "markdown" | "md" => self.set_markdown_mode(arg),
             "sticky" => {
                 self.cfg.ui.sticky_headers = !self.cfg.ui.sticky_headers;
