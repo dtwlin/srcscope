@@ -983,6 +983,14 @@ fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>)
             Tab::Uml if app.drawer.uml.awaiting_yank_format => {
                 " yank: m:Mermaid p:PlantUML d:DOT u:Unicode Esc:cancel ".into()
             }
+            Tab::CallGraph
+                if app.drawer.call_graph.is_entry_path() && app.graph_is_canvas_active(Tab::CallGraph, false) =>
+            {
+                " ,/.:route Tab:node hjkl/drag:pan Enter:jump s:show o:sites p:pin v:tree R:refresh ".into()
+            }
+            Tab::CallGraph if app.drawer.call_graph.is_entry_path() => {
+                " ,/.:route Enter:jump s:show o:sites p:pin v:canvas y:yank x:export R:refresh q:close ".into()
+            }
             Tab::CallGraph if app.graph_is_canvas_active(Tab::CallGraph, false) => {
                 " Tab:node hjkl/drag:pan Enter:jump s:show p:pin n:noise v:tree R:refresh [ ]:tab ".into()
             }
@@ -1102,34 +1110,109 @@ fn draw_drawer_graph(f: &mut Frame, app: &mut App, tab: Tab, inner: Rect, drawer
     if app.graph_is_canvas_active(tab, false) {
         super::render_graph::draw_graph_canvas_inner(f, app, tab, inner, false, hits);
     } else {
-        draw_drawer_graph_tree(f, app, tab, inner, hits);
+        draw_drawer_graph_tree(f, app, tab, inner, false, hits);
     }
 }
 
-pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: Rect, hits: &mut Vec<Region>) {
+/// Renders an Entry Path `‹ Route X/N ›` selector (with clickable arrows when `total > 1`)
+/// at the end of `status_rect`, returning `(spans, total_width)`.
+pub(super) fn entry_route_selector_spans(
+    theme: &Theme,
+    active_route: usize,
+    total_routes: usize,
+    status_rect: Rect,
+    right_x: u16,
+    full_screen: bool,
+    hits: &mut Vec<Region>,
+) -> (Vec<Span<'static>>, usize) {
+    if total_routes == 0 {
+        return (Vec::new(), 0);
+    }
+    let ord = active_route.min(total_routes - 1) + 1;
+    let label = format!("Route {ord}/{total_routes}");
+    if total_routes > 1 {
+        let prev = " ‹ ";
+        let next = " › ";
+        let pw = text::line_width(prev, 4);
+        let lw = text::line_width(&label, 4);
+        let nw = text::line_width(next, 4);
+        let total_w = 1 + pw + lw + nw;
+        if right_x as usize >= status_rect.x as usize + total_w {
+            let start_x = right_x - total_w as u16 + 1;
+            hits.push(Region::new(
+                Rect::new(start_x, status_rect.y, pw as u16, 1),
+                HitTarget::GraphRoutePrev { full_screen },
+            ));
+            hits.push(Region::new(
+                Rect::new(start_x + (pw + lw) as u16, status_rect.y, nw as u16, 1),
+                HitTarget::GraphRouteNext { full_screen },
+            ));
+        }
+        (
+            vec![
+                Span::styled(" ", theme.dim),
+                Span::styled(prev, theme.matched.add_modifier(Modifier::BOLD)),
+                Span::styled(label, theme.info),
+                Span::styled(next, theme.matched.add_modifier(Modifier::BOLD)),
+            ],
+            total_w,
+        )
+    } else {
+        let text = format!("  {label}");
+        let w = text::line_width(&text, 4);
+        (vec![Span::styled(text, theme.dim)], w)
+    }
+}
+
+pub(super) fn draw_drawer_graph_tree(
+    f: &mut Frame,
+    app: &App,
+    tab: Tab,
+    inner: Rect,
+    full_screen: bool,
+    hits: &mut Vec<Region>,
+) {
     let t = &app.theme;
     let pane = app.drawer.graph(tab);
     let width = inner.width as usize;
     let status = if pane.busy {
-        format!("{} building graph…", spinner())
+        format!("{} {}", spinner(), pane.busy_label.unwrap_or("building graph…"))
     } else if let Some(e) = &pane.error {
         format!("error: {e}")
     } else if let Some(g) = &pane.graph {
         let mode = match g.kind {
             GraphKind::CallGraph { dir } => format!("dir:{} · depth:{}", dir.label(), g.depth),
             GraphKind::Uml { detail, .. } => format!("detail:{} · depth:{}", detail.label(), g.depth),
+            GraphKind::EntryPath => "static paths".into(),
         };
         let notes = if g.notes.is_empty() { String::new() } else { format!(" · {}", g.notes.join(" · ")) };
         format!("{} · {mode}{notes}", g.title)
     } else if tab == Tab::CallGraph {
-        "gc on a function builds its call graph".into()
+        "gc builds a call graph · g p traces paths from entry points".into()
     } else {
         "gu on a type (or Space g for the file) builds a UML class diagram".into()
     };
+    let status_rect = Rect::new(inner.x, inner.y, inner.width, 1);
     let stale_badge = if pane.stale && pane.graph.is_some() { "  [Stale · Refresh (R)]" } else { "" };
+    let route_count = if tab == Tab::CallGraph && !pane.busy { pane.entry_route_count() } else { 0 };
     let stale_w = text::line_width(stale_badge, 4).min(width / 2);
-    let status_w = width.saturating_sub(stale_w);
-    let mut status_spans = vec![Span::styled(clip(&status, status_w), t.dim)];
+    let route_right_x = status_rect.x.saturating_add(inner.width).saturating_sub(stale_w as u16);
+    let (route_spans, route_w) = if route_count > 0 && width >= stale_w + 18 {
+        entry_route_selector_spans(t, pane.active_route, route_count, status_rect, route_right_x, full_screen, hits)
+    } else {
+        (Vec::new(), 0)
+    };
+    let status_w = width.saturating_sub(stale_w + route_w);
+    let left_txt = clip(&status, status_w);
+    let left_used = text::line_width(&left_txt, 4);
+    let mut status_spans = vec![Span::styled(left_txt, t.dim)];
+    if !route_spans.is_empty() {
+        let pad = width.saturating_sub(left_used + route_w + stale_w);
+        if pad > 0 {
+            status_spans.push(Span::styled(" ".repeat(pad), t.dim));
+        }
+        status_spans.extend(route_spans);
+    }
     if !stale_badge.is_empty() && stale_w > 0 {
         status_spans.push(Span::styled(clip(stale_badge, stale_w), t.warn));
     }
@@ -1140,28 +1223,73 @@ pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: 
         let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
         hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
     }
-    for (row_idx, row) in pane.rows.iter().enumerate().skip(start).take(height) {
+    for (vis_idx, (row_idx, row)) in pane.rows.iter().enumerate().skip(start).take(height).enumerate() {
         let sel = row_idx == pane.sel;
         let base = if sel { t.base.patch(t.list_selected) } else { t.base };
         let main_style = match row.kind {
             RowKind::Root => base.add_modifier(Modifier::BOLD),
-            RowKind::Section => base.patch(t.dim),
+            RowKind::Section => {
+                if row.ambiguous_hop {
+                    base.patch(t.heuristic)
+                } else {
+                    base.patch(t.dim)
+                }
+            }
             RowKind::Ambiguous => base.patch(t.heuristic),
             RowKind::Cycle => base.patch(t.warn),
             RowKind::Member => base.patch(t.dim),
             RowKind::More => base.patch(t.matched),
-            RowKind::Node => base,
+            RowKind::Node => {
+                if row.ambiguous_hop {
+                    base.patch(t.heuristic)
+                } else {
+                    base
+                }
+            }
         };
         let is_here = tab == Tab::CallGraph && pane.here.is_some() && row.focus_node == pane.here;
         let here_badge = if is_here { " ◀ here" } else { "" };
         let here_w = if is_here { text::line_width(here_badge, 4).min(width / 3) } else { 0 };
+        let sites_badge = if row.site_count > 1 {
+            let plus = if row.sites_truncated { "+" } else { "" };
+            format!(" [{}{plus} sites (o)]", row.site_count)
+        } else {
+            String::new()
+        };
+        let sites_w = if !sites_badge.is_empty() {
+            text::line_width(&sites_badge, 4).min(width.saturating_sub(here_w) / 2)
+        } else {
+            0
+        };
         let detail = if row.detail.is_empty() { String::new() } else { format!("  {}", row.detail) };
-        let detail_w = text::line_width(&detail, 4).min(width.saturating_sub(here_w) / 2);
-        let main_w = width.saturating_sub(detail_w + here_w);
+        let detail_w = text::line_width(&detail, 4).min(width.saturating_sub(here_w + sites_w) / 2);
+        let main_w = width.saturating_sub(detail_w + here_w + sites_w);
         let main_txt = clip(&row.text, main_w);
+        let mut cur_x = text::line_width(&main_txt, 4);
         let mut spans = vec![Span::styled(main_txt, main_style)];
         if !detail.is_empty() && detail_w > 0 {
-            spans.push(Span::styled(clip(&detail, detail_w), base.patch(t.dim)));
+            let dtxt = clip(&detail, detail_w);
+            cur_x += text::line_width(&dtxt, 4);
+            let dstyle = if row.ambiguous_hop { base.patch(t.heuristic) } else { base.patch(t.dim) };
+            spans.push(Span::styled(dtxt, dstyle));
+        }
+        if !sites_badge.is_empty() && sites_w > 0 {
+            let stxt = clip(&sites_badge, sites_w);
+            let sw = text::line_width(&stxt, 4);
+            if let (Some(route_idx), Some(hop_idx)) = (row.route_idx, row.hop_idx)
+                && cur_x < width
+            {
+                hits.push(Region::new(
+                    Rect::new(
+                        inner.x.saturating_add(cur_x as u16),
+                        inner.y.saturating_add(1 + vis_idx as u16),
+                        (sw.min(width - cur_x)) as u16,
+                        1,
+                    ),
+                    HitTarget::GraphHopSites { route_idx, hop_idx, full_screen },
+                ));
+            }
+            spans.push(Span::styled(stxt, base.patch(t.matched)));
         }
         if is_here && here_w > 0 {
             spans.push(Span::styled(clip(here_badge, here_w), base.patch(t.matched)));
@@ -1493,6 +1621,8 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
         " Enter:follow Esc:cancel Ctrl-j/k:move "
     } else if p.kind == PickerKind::EntryPoints {
         " Enter:open Ctrl-g:flow Ctrl-x:unpin Esc:cancel Ctrl-j/k:move "
+    } else if p.kind == PickerKind::CallSites {
+        " Enter:use site Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview "
     } else {
         " Enter:open Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview "
     };
@@ -1743,20 +1873,21 @@ const HELP_WIDTH: u16 = 100;
 
 /// The help overlay's "In panes" section. Each line fits inside the overlay
 /// (`HELP_WIDTH` minus the borders).
-const PANE_HELP: [&str; 13] = [
+const PANE_HELP: [&str; 14] = [
     "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
     "  Drawer: j/k move · Enter open · / filter (!x) · w All/W/R · [ ] tab · ]q [q step · q close",
-    "  Graphs: d dir · m UML detail · +/- depth · f center · o drill/expand · n noise · p pin",
-    "          s show · R refresh · v canvas · y yank · x export · [ ] tab · q close",
-    "  2D Canvas (Space G): Tab/S-Tab node · hjkl/drag pan · Enter jump · 0 reset · Esc/q close",
+    "  Graphs: d dir · m UML detail · +/- depth · f center · o drill/sites · n noise · p pin",
+    "          ,/. route (Entry Path) · s show · R refresh · v canvas · y yank · x export · q close",
+    "  2D Canvas (Space G): Tab/S-Tab node · hjkl/drag pan · ,/. route · Enter jump · Esc/q close",
     "  AI panel: j/k/G/g scroll · r regen · c clear · y copy · m model · S settings · i ask · q close",
     "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
     "  Mouse: wheel scrolls · click focuses/opens · right-click menu · Ctrl/Alt+click = gd",
     "         drag selects code/diff (y copies) or pans canvas · Shift+drag terminal select",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
-    "            :entries[!]  :entry-pin  :entry-unpin  :entry-flow  :graph-pin  :graph-refresh",
-    "            :trust  :untrust  :lsp  :ai-config  :settings  :model [id]  :ai-clear",
-    "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]  :markdown",
+    "            :entries[!]  :entry-pin  :entry-unpin  :entry-flow  :entry-path  :export-routes[!]",
+    "            :graph-pin  :graph-refresh  :trust  :untrust  :lsp  :ai-config  :settings",
+    "            :model [id]  :ai-clear  :sticky  :rnu  :noh  :theme [name]  :mouse  :markdown",
+    "  Entry Path (g p): static possible paths · ,/. switch route · o pick call site · ]q/[q wrap",
 ];
 
 #[cfg(test)]

@@ -1752,14 +1752,13 @@ fn pick_unique_nearest(cands: &[&(DefKey, Option<i64>)], want_line: u32) -> File
     if best.len() == 1 { FileDefMatch::Found(best[0].0.clone(), best[0].1) } else { FileDefMatch::Ambiguous }
 }
 
-/// Resolves a [`DefKey`] strictly within `def.rel_path` against `reader` (used by graph
-/// root validation and stale-jump revalidation).
-pub fn resolve_def_in_file(reader: &IndexReader, def: &DefKey) -> Result<FileDefMatch, String> {
-    let syms = reader.symbols_in_file(&def.rel_path).map_err(|e| format!("index read failed: {e}"))?;
+/// Pure file-scoped definition matcher shared by [`resolve_def_in_file`] and consistent
+/// [`crate::index::store::ReadSnapshot`] lookups.
+pub fn match_def_in_file_rows(def: &DefKey, syms: &[StoredSymbol]) -> FileDefMatch {
     let defs: Vec<(DefKey, Option<i64>)> = syms
-        .into_iter()
+        .iter()
         .filter(|s| !s.is_declaration && is_entry_symbol_kind(s.kind))
-        .map(|s| (DefKey::from_stored(&s), Some(s.id)))
+        .map(|s| (DefKey::from_stored(s), Some(s.id)))
         .collect();
     let pin = PinnedEntry {
         rel_path: def.rel_path.clone(),
@@ -1768,7 +1767,36 @@ pub fn resolve_def_in_file(reader: &IndexReader, def: &DefKey) -> Result<FileDef
         name: def.name.clone(),
         qualified_name: def.qualified_name.clone(),
     };
-    Ok(match_pin_in_defs(&pin, &defs))
+    match_pin_in_defs(&pin, &defs)
+}
+
+/// Resolves a [`DefKey`] strictly within `def.rel_path` against `reader` (used by graph
+/// root validation and stale-jump revalidation).
+pub fn resolve_def_in_file(reader: &IndexReader, def: &DefKey) -> Result<FileDefMatch, String> {
+    let syms = reader.symbols_in_file(&def.rel_path).map_err(|e| format!("index read failed: {e}"))?;
+    Ok(match_def_in_file_rows(def, &syms))
+}
+
+/// Filters a completed [`Discovery`] down to resolved, non-heuristic entry keys eligible for
+/// reverse Entry Path matching (`g p` / `:entry-path`).
+///
+/// Includes resolved pins (including pinned tests), config, linker, link-flag, build-target,
+/// and language entries; excludes file-only entries, unresolved symbols, unpinned tests, and
+/// candidates supported solely by [`EntrySource::CallRoot`].
+pub fn entry_keys_for_path(disc: &Discovery) -> Vec<crate::graph::model::EntryKey> {
+    let mut out = Vec::new();
+    for (picker_rank, ep) in disc.entries.iter().enumerate() {
+        let Some(def) = ep.def_key() else { continue };
+        if !ep.is_eligible_for_auto() {
+            continue;
+        }
+        let Some(tier) = ep.sources.iter().filter(|s| !matches!(s, EntrySource::CallRoot)).map(EntrySource::tier).min()
+        else {
+            continue;
+        };
+        out.push(crate::graph::model::EntryKey { def: def.clone(), tier, picker_rank, tag: ep.tags_label() });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

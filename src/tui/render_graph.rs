@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
-use super::render::{clip, draw_drawer_graph_tree, pane_block, spinner};
+use super::render::{clip, draw_drawer_graph_tree, entry_route_selector_spans, pane_block, spinner};
 use crate::graph::layout::{CanvasLayout, CellStyle, WIDE_CONT};
 use crate::graph::model::GraphKind;
 use crate::text;
@@ -72,18 +72,19 @@ pub(super) fn draw_graph_canvas_inner(
     let t = &app.theme;
     let pane = app.drawer.graph(tab);
     let status = if pane.busy {
-        format!("{} building graph…", spinner())
+        format!("{} {}", spinner(), pane.busy_label.unwrap_or("building graph…"))
     } else if let Some(e) = &pane.error {
         format!("error: {e}")
     } else if let Some(g) = &pane.graph {
         let mode = match g.kind {
             GraphKind::CallGraph { dir } => format!("dir:{} · depth:{}", dir.label(), g.depth),
             GraphKind::Uml { detail, .. } => format!("detail:{} · depth:{}", detail.label(), g.depth),
+            GraphKind::EntryPath => "static paths".into(),
         };
         let notes = if g.notes.is_empty() { String::new() } else { format!(" · {}", g.notes.join(" · ")) };
         format!("{} · {mode}{notes}", g.title)
     } else if tab == Tab::CallGraph {
-        "gc on a function builds its call graph".into()
+        "gc builds a call graph · g p traces paths from entry points".into()
     } else {
         "gu on a type (or Space g for the file) builds a UML class diagram".into()
     };
@@ -95,16 +96,34 @@ pub(super) fn draw_graph_canvas_inner(
     let stale_badge = if pane.stale && pane.graph.is_some() { "  [Stale · Refresh (R)]" } else { "" };
     let stale_w = text::line_width(stale_badge, 4).min(width / 3);
     let ind_w = text::line_width(&right_ind, 4).min(width.saturating_sub(stale_w) / 2);
-    let left_w = width.saturating_sub(ind_w + stale_w);
-    let mut status_spans = vec![Span::styled(clip(&status, left_w), t.dim)];
+    let route_count = if tab == Tab::CallGraph && !pane.busy { pane.entry_route_count() } else { 0 };
+    let route_right_x = status_rect.x.saturating_add(status_rect.width).saturating_sub((stale_w + ind_w) as u16);
+    let (route_spans, route_w) = if route_count > 0 && width >= stale_w + ind_w + 18 {
+        entry_route_selector_spans(t, pane.active_route, route_count, status_rect, route_right_x, full_screen, hits)
+    } else {
+        (Vec::new(), 0)
+    };
+    let has_route = !route_spans.is_empty();
+    let left_w = width.saturating_sub(ind_w + stale_w + route_w);
+    let left_txt = clip(&status, left_w);
+    let left_used = text::line_width(&left_txt, 4);
+    let mut status_spans = vec![Span::styled(left_txt, t.dim)];
+    if has_route {
+        let pad = width.saturating_sub(left_used + route_w + stale_w + ind_w);
+        if pad > 0 {
+            status_spans.push(Span::styled(" ".repeat(pad), t.dim));
+        }
+        status_spans.extend(route_spans);
+    }
     if !stale_badge.is_empty() && stale_w > 0 {
         status_spans.push(Span::styled(clip(stale_badge, stale_w), t.warn));
     }
     if ind_w > 0 {
-        let used = text::line_width(&status_spans[0].content, 4) + stale_w;
-        let pad = width.saturating_sub(used + ind_w);
-        if pad > 0 {
-            status_spans.push(Span::styled(" ".repeat(pad), t.dim));
+        if !has_route {
+            let pad = width.saturating_sub(left_used + stale_w + ind_w);
+            if pad > 0 {
+                status_spans.push(Span::styled(" ".repeat(pad), t.dim));
+            }
         }
         status_spans.push(Span::styled(clip(&right_ind, ind_w), t.info));
     }
@@ -161,7 +180,7 @@ pub(super) fn draw_graph_canvas_inner(
     }
     // Draw live `◀` cursor-location marker one column right of the matching node box.
     if tab == Tab::CallGraph
-        && let Some(here_nid) = pane.here
+        && let Some(here_nid) = pane.here.and_then(|orig| pane.canvas_node_for_original(orig))
         && let Some(b) = lay.box_for(here_nid)
     {
         let mx = b.x + b.width;
@@ -227,6 +246,12 @@ pub(super) fn draw_graph_canvas_overlay(f: &mut Frame, app: &mut App, area: Rect
     };
     let hint_text = if pane.awaiting_yank_format {
         " yank: m:Mermaid p:PlantUML d:DOT u:Unicode Esc:cancel "
+    } else if tab == Tab::CallGraph && pane.is_entry_path() {
+        if mode == GraphViewMode::Canvas {
+            " ,/.:route Tab:node hjkl/drag:pan Enter:jump o:sites v:tree R:refresh y:yank x:export Esc:close "
+        } else {
+            " ,/.:route j/k:move Enter:jump o:sites v:canvas R:refresh y:yank x:export Esc:close "
+        }
     } else if mode == GraphViewMode::Canvas {
         match tab {
             Tab::Uml => {
@@ -247,7 +272,7 @@ pub(super) fn draw_graph_canvas_overlay(f: &mut Frame, app: &mut App, area: Rect
     if mode == GraphViewMode::Canvas {
         draw_graph_canvas_inner(f, app, tab, inner, true, hits);
     } else {
-        draw_drawer_graph_tree(f, app, tab, inner, hits);
+        draw_drawer_graph_tree(f, app, tab, inner, true, hits);
     }
 }
 

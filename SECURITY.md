@@ -6,10 +6,12 @@ srcscope is designed for reading code you may not trust.
 
 - **Read-only by default; opt-in diagram export.** srcscope writes only to its own
   cache and state directories (created with owner-only permissions) unless you explicitly
-  pass a destination path to `:export-graph[!] <fmt> <path>`. File export unconditionally
-  refuses `.git/` paths, refuses symlinks (`O_NOFOLLOW`), refuses to overwrite existing
-  files without `!` (`O_EXCL`), and asks for confirmation before writing inside the active
-  workspace. Diagram serializers use opaque node IDs and escape format-specific directives
+  pass a destination path to `:export-graph[!] <fmt> <path>` or
+  `:export-routes[!] <fmt> <path>`. File export unconditionally refuses `.git/` paths,
+  refuses symlinks (`O_NOFOLLOW`), refuses to overwrite existing files without `!`
+  (`O_EXCL`), and asks for confirmation before writing inside the active workspace
+  (capturing the rendered payload before confirmation). Diagram serializers use opaque
+  node IDs (route-local IDs for Entry Path routes) and escape format-specific directives
   (PlantUML `!include`/`%getenv`/`@enduml`, Mermaid `%%{init}%%`/`click`/`javascript:`,
   Graphviz DOT quotes/HTML).
 - **Nothing from an untrusted repository is executed.** Indexing uses Tree-sitter

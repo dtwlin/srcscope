@@ -38,17 +38,23 @@ repository.
   results at 0 ms. Use `:lsp` to inspect/control servers and `srcscope eval` to measure
   local-vs-LSP accuracy.
 - **Structure views & Git Blame**: interactive call graphs (`gc`), pinned Startup Flow
-  (`Ctrl-g` in Entry Points or `:entry-flow`, pinning the bottom Call Graph drawer for
-  the session with utility-noise filtering `n`, per-node drill-down/collapse `o`, `s`
-  peek without leaving the drawer, `]q`/`[q` stepping from code, live `◀ here` cursor
-  tracking, and stale-graph detection with explicit `R` / `:graph-refresh` and jump
-  revalidation), and UML class/type diagrams (`gu` / `Space g`) rendered as compact
-  Unicode trees or as a pannable **2D box-and-arrow canvas** (`Space G` full-screen, or
-  `v` in a drawer at least 18 rows tall, with Sugiyama layered layout, `Tab`/`Shift-Tab`
-  node focus, mouse drag pan, and `[x/W, y/H]` indicator), cycle markers, expandable
-  heuristic candidates, clipboard yank (`y`), and injection-safe
-  `:export-graph[!] <fmt> [path]` (Mermaid, PlantUML, DOT, Unicode); read-only inline
-  `git blame` gutter (`gb`) and commit diff viewer (`gB`).
+  (`Ctrl-g` in Entry Points or `:entry-flow`), reverse **Entry Path** (`g p` /
+  `:entry-path`) tracing up to 5 possible static routes from discovered entry points to
+  the enclosing function, and UML class/type diagrams (`gu` / `Space g`). Views render
+  as compact Unicode trees or as a pannable **2D box-and-arrow canvas** (`Space G`
+  full-screen, or `v` in a drawer at least 18 rows tall, with Sugiyama layered layout,
+  `Tab`/`Shift-Tab` node focus, mouse drag pan, and `[x/W, y/H]` indicator; Entry Path
+  renders one complete route at a time in the canvas). Includes session-only drawer
+  pinning (`p` / `:graph-pin`), utility-noise filtering (`n`), per-node drill-down (`o`
+  in Startup Flow), call-site selection (`o` or clicking the site count in Entry Path),
+  route switching (`,` / `.` or clicking `‹` / `›`), `s` peek without leaving the
+  drawer, `]q`/`[q` stepping from code (wrapping within the active route in Entry Path),
+  live `◀ here` cursor tracking, stale-graph detection with explicit `R` /
+  `:graph-refresh` and jump revalidation, cycle markers, clipboard yank (`y`), and
+  injection-safe `:export-graph[!] <fmt> [path]` (active route for Entry Path) and
+  `:export-routes[!] <fmt> [path]` (all routes with route-local node IDs) in Mermaid,
+  PlantUML, DOT, and Unicode; plus read-only inline `git blame` gutter (`gb`) and commit
+  diff viewer (`gB`).
 - **Optional AI explanations (Gemini API)**: explain a symbol or visual selection (`ge` /
   `Space a`), explain the current file (`Space A`), or ask anchored follow-up questions
   (`Space q`) inside a Markdown-rendered streaming side panel (which auto-docks at the
@@ -123,6 +129,7 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `Space f` / `Ctrl-p`, `Space s`, `Space o` | find file, symbol, symbol in file |
 | `Space r`, `:entries[!]`, `:entry-pin` / `:entry-unpin` | entry points picker (static build/linker discovery; `Enter` opens, `Ctrl-g` opens pinned Startup Flow, `Ctrl-x` unpins), force refresh, persistent workspace pins |
 | `:entry-flow`, `p`/`:graph-pin`, `n`, `o`, `s`, `R`/`:graph-refresh` | pinned Startup Flow (session-only drawer pin; distinct from saved workspace entry pins), toggle utility-noise filter, drill/collapse callee, peek in code keeping focus, refresh stale graph |
+| `g p`, `:entry-path`, `,` / `.`, `o`, `:export-routes[!]` | trace up to 5 static Entry Paths to the enclosing function, switch routes, choose a call site on multi-site hops, export all routes separately (default `y`/`x`/`:export-graph` exports only the active route) |
 | `Space /` | grep the workspace (regex, smart case) |
 | `Space e`, `Space t`, `Space p` | file tree, outline, definition preview |
 | `ge` / `Space a`, `Space A`, `Space q` | AI explain symbol/selection, explain file, ask follow-up |
@@ -165,6 +172,44 @@ shows a picker. The status bar labels every such result `Heuristic`.
 Assembly labels are found in plain and macro-wrapped forms, including Linux
 `SYM_FUNC_START(name)`/`ENTRY(name)`, EDK2 `ASM_PFX(name):`, and Arm Trusted
 Firmware `func name`.
+
+### Entry Points, Startup Flow, and Entry Path
+
+All three views are **static analysis** over indexed source text and manifests — nothing
+from the workspace is executed, source order does not imply runtime execution order, and
+a build target tag does not prove that a specific binary calls a function.
+
+- **Workspace entry pins vs. transient drawer pins:** `:entry-pin` / `:entry-unpin`
+  (and `Ctrl-x` in `Space r`) persist up to 64 workspace starting points in your session
+  file. Pinning a test harness puts it in the same top tier as any other pin (in the
+  picker, `g p`, and `:entry-flow` defaults); unpinned tests stay at the end of the
+  picker and out of automatic entry matching. By contrast, `p` / `:graph-pin` pins the
+  currently displayed Call Graph tab in the bottom drawer for the current session only
+  so accidental navigation does not replace it.
+- **Definition jumps vs. call-site jumps:** Startup Flow (`Ctrl-g` / `:entry-flow`) and
+  Entry Path head rows jump to the symbol's **definition** (or top-level call site).
+  Entry Path hop rows jump to the caller's **incoming call site**, aggregating multiple
+  calls between the same caller and callee into one hop; press `o` or click `[N sites]`
+  to preview and choose a specific call site.
+- **Confidence, route ordering, and limits:** `g p` / `:entry-path` runs one bounded
+  reverse search (up to 1,000 visited definitions, 12 hops, 24 distinct eligible callers
+  per callee, 512 raw sites per callee, 20,000 path states, 512 candidates, and 32,768
+  retained sites) and publishes up to 5 routes together. Unambiguous routes always rank
+  ahead of routes with ambiguous hops (even if the ambiguous route starts at a manual
+  pin), then by entry tier (pin > linker/flag/config > build target > language name),
+  then fewer hops within the same confidence group and tier. Two-pass selection takes
+  the best route per distinct entry before filling spare slots with alternatives
+  (suppressing strict suffixes of higher-ranked routes). Uncertain hops are marked
+  visibly in tree, canvas, and exports; truncated searches are labeled `Partial — search
+  limit reached`.
+- **Route-local stepping, stale refresh, and export:** While an Entry Path is pinned in
+  the drawer, `]q` / `[q` from code wraps strictly within the active route. External
+  edits mark a pinned graph `Stale · Refresh (R)` and revalidate definition and
+  call-site jumps on disk before moving the cursor; `R` / `:graph-refresh` rebuilds the
+  saved root or target rather than the current cursor. In Entry Path, `y`+format, `x`,
+  and `:export-graph[!] <fmt> [path]` export only the active route; use **Export all
+  routes** or `:export-routes[!] <fmt> [path]` to export every route as separate
+  numbered sequences with route-local node IDs.
 
 ## Configuration
 

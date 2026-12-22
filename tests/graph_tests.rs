@@ -347,6 +347,7 @@ fn canvas_layout_and_adversarial_export_security() {
         exact_server: None,
         deepened: Default::default(),
         collapsed: Default::default(),
+        entry_paths: None,
     };
 
     let lay = CanvasLayout::build(&g, &HashSet::new(), Some(0));

@@ -62,7 +62,7 @@ pub use self::entries::EntriesState;
 pub use self::graph::{DRAWER_CANVAS_MIN_HEIGHT, GraphCanvasState, GraphPaneState, GraphViewMode, PendingExport};
 pub use self::mouse::{HitTarget, Region};
 pub use self::navigation::{Alternates, Hover, PreviewState, PreviewTarget};
-pub use self::picker::{PickItem, Picker, PickerKind, PickerPreview, PreviewFile, preview_window};
+pub use self::picker::{CallSitePickerCtx, PickItem, Picker, PickerKind, PickerPreview, PreviewFile, preview_window};
 pub use self::search::SearchState;
 pub use self::settings::SettingsState;
 pub use self::syntax_cache::SyntaxInfo;
@@ -131,6 +131,9 @@ pub enum AppEvent {
         owner_token: u64,
         expected_sel: usize,
         expected_focus: Option<usize>,
+        expected_route: usize,
+        expected_site: Option<(usize, usize, usize)>,
+        expected_content_rev: u64,
         focus_code: bool,
         from_overlay: Option<GraphCanvasState>,
         result: Result<(PathBuf, usize, usize), String>,
@@ -791,6 +794,9 @@ impl App {
                 owner_token,
                 expected_sel,
                 expected_focus,
+                expected_route,
+                expected_site,
+                expected_content_rev,
                 focus_code,
                 from_overlay,
                 result,
@@ -800,6 +806,9 @@ impl App {
                 owner_token,
                 expected_sel,
                 expected_focus,
+                expected_route,
+                expected_site,
+                expected_content_rev,
                 focus_code,
                 from_overlay,
                 result,

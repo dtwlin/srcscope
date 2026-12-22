@@ -1,21 +1,25 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use super::{App, AppEvent, Focus, Level, Overlay, Prompt, PromptKind, Tab};
+use super::{
+    App, AppEvent, CallSitePickerCtx, Focus, Level, Overlay, PickItem, Picker, PickerKind, Prompt, PromptKind, Tab,
+};
 use crate::entry::{self, DefKey};
-use crate::graph::export::{self, ExportFormat};
+use crate::graph::export::{self, EntryExportScope, ExportFormat};
 use crate::graph::layout::CanvasLayout;
 use crate::graph::model::{
-    self, CallDir, CallOpts, DEFAULT_DEPTH, Graph, GraphKind, GraphRequest, GraphRow, MAX_BRANCH_OVERRIDES, MAX_DEPTH,
-    MIN_DEPTH, RowKind, UmlDetail,
+    self, CallDir, CallOpts, DEFAULT_DEPTH, EntryKey, Graph, GraphEdgeKind, GraphKind, GraphRequest, GraphRow,
+    MAX_BRANCH_OVERRIDES, MAX_DEPTH, MIN_DEPTH, RowKind, UmlDetail,
 };
-use crate::model::LanguageId;
+use crate::model::{EdgeKind, LanguageId};
 use crate::nav::buffer::{MAX_PARSE_BYTES, read_regular_text};
 use crate::syntax::{asm, extract, languages};
+use crate::text;
+use crate::tui::render::clip;
 
 /// Minimum outer drawer height (rows) required to render the 2D box-and-arrow canvas inline.
 pub const DRAWER_CANVAS_MIN_HEIGHT: u16 = 18;
@@ -47,8 +51,15 @@ pub enum PendingGraphIntent {
     Standard { keep_pin: bool, preserve_branch: Option<Vec<(String, String)>> },
     /// Explicit Startup Flow (`Ctrl-g` / `:entry-flow`): pins the Call Graph tab on commit.
     StartupFlow,
+    /// Explicit Entry Path (`g p` / `:entry-path`).
+    EntryPath,
     /// Explicit `:graph-refresh` (`R`): rebuilds saved request without disturbing pin or root.
-    Refresh { keep_pin: bool, preserve_branch: Option<Vec<(String, String)>> },
+    Refresh {
+        keep_pin: bool,
+        preserve_branch: Option<Vec<(String, String)>>,
+        preserve_route_keys: Option<Vec<DefKey>>,
+        preserve_node_key: Option<DefKey>,
+    },
 }
 
 /// In-flight graph job tracked separately from committed pane state so a failed or canceled
@@ -78,10 +89,18 @@ pub struct GraphPaneState {
     /// Outer drawer rectangle height from the most recent render (`0` before first draw).
     pub last_drawer_height: u16,
     pub busy: bool,
+    /// Custom status text while busy (e.g. `"Waiting for index…"` or `"Finding routes…"`).
+    pub busy_label: Option<&'static str>,
     pub req: u64,
     pub error: Option<String>,
     pub request: Option<GraphRequest>,
     pub expanded: HashSet<usize>,
+    /// Active route index (`0..routes.len()`) when `graph.kind == GraphKind::EntryPath`.
+    pub active_route: usize,
+    /// Per-`(route_idx, hop_idx)` call-site selection chosen by the user (cleared when results change).
+    pub chosen_sites: HashMap<(usize, usize), usize>,
+    /// Mapping from projected single-route canvas node IDs (`0..len`) back to `graph.nodes` IDs.
+    pub projected_nodes: Vec<usize>,
     /// True when the Call Graph tab is pinned in the bottom drawer (session-only).
     pub pinned: bool,
     /// True when external edits or index updates occurred since this graph was built.
@@ -126,9 +145,101 @@ impl GraphPaneState {
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
     }
 
+    pub fn is_entry_path(&self) -> bool {
+        self.graph.as_ref().is_some_and(|g| g.kind == GraphKind::EntryPath)
+    }
+
+    pub fn entry_route_count(&self) -> usize {
+        self.graph.as_ref().and_then(|g| g.entry_paths.as_ref()).map_or(0, |ep| ep.routes.len())
+    }
+
+    /// Maps the currently focused 2D canvas node ID to its original `graph.nodes` ID.
+    pub fn original_node_id(&self, canvas_nid: usize) -> Option<usize> {
+        if self.is_entry_path() { self.projected_nodes.get(canvas_nid).copied() } else { Some(canvas_nid) }
+    }
+
+    /// Maps an original `graph.nodes` ID to its projected canvas node ID on the active route.
+    pub fn canvas_node_for_original(&self, orig_nid: usize) -> Option<usize> {
+        if self.is_entry_path() { self.projected_nodes.iter().position(|&id| id == orig_nid) } else { Some(orig_nid) }
+    }
+
+    /// Returns the `(route_idx, hop_idx)` currently highlighted in Tree or Canvas for Entry Path.
+    pub fn active_entry_hop(&self, in_canvas: bool) -> Option<(usize, usize)> {
+        let ep = self.graph.as_ref()?.entry_paths.as_ref()?;
+        if ep.routes.is_empty() {
+            return None;
+        }
+        if in_canvas {
+            let r = self.active_route.min(ep.routes.len() - 1);
+            let step = self.canvas_focus?;
+            if step == 0 {
+                return None;
+            }
+            let h = step - 1;
+            ep.routes.get(r)?.hops.get(h)?;
+            Some((r, h))
+        } else {
+            let row = self.selected()?;
+            Some((row.route_idx?, row.hop_idx?))
+        }
+    }
+
+    /// Returns true if the active Entry Path hop has more than one recorded call site.
+    pub fn active_entry_hop_has_multiple_sites(&self, in_canvas: bool) -> bool {
+        let Some((r, h)) = self.active_entry_hop(in_canvas) else { return false };
+        self.graph
+            .as_ref()
+            .and_then(|g| g.entry_paths.as_ref())
+            .and_then(|ep| ep.routes.get(r))
+            .and_then(|rt| rt.hops.get(h))
+            .is_some_and(|hop| hop.sites.len() > 1)
+    }
+
+    /// Synchronizes `active_route` and `canvas_focus` from the selected tree row in Entry Path
+    /// (rebuilding the single-route canvas if currently allocated). Never jumps code.
+    pub fn sync_active_route_from_tree_sel(&mut self) {
+        if !self.is_entry_path() {
+            return;
+        }
+        let Some(row) = self.rows.get(self.sel) else { return };
+        let Some(r_idx) = row.route_idx else { return };
+        let step_idx = match row.hop_idx {
+            Some(h) => h + 1,
+            None => 0,
+        };
+        let route_changed = r_idx != self.active_route;
+        self.active_route = r_idx;
+        self.canvas_focus = Some(step_idx);
+        if route_changed {
+            if self.canvas.is_some() {
+                self.rebuild_canvas();
+                self.canvas_auto_center = true;
+            } else {
+                self.projected_nodes.clear();
+            }
+        }
+    }
+
+    /// Synchronizes the tree row `sel` to match `(active_route, canvas_focus)` in Entry Path.
+    pub fn sync_tree_sel_from_canvas(&mut self) {
+        if !self.is_entry_path() {
+            return;
+        }
+        let want_hop = self.canvas_focus.and_then(|s| s.checked_sub(1));
+        if let Some(pos) = self.rows.iter().position(|r| {
+            r.route_idx == Some(self.active_route)
+                && match want_hop {
+                    Some(h) => r.hop_idx == Some(h),
+                    None => r.kind == RowKind::Root,
+                }
+        }) {
+            self.sel = pos;
+        }
+    }
+
     pub fn rebuild_rows(&mut self) {
         self.rows = match &self.graph {
-            Some(g) => g.to_tree_rows(&self.expanded),
+            Some(g) => g.to_tree_rows_with_sites(&self.expanded, &self.chosen_sites),
             None => Vec::new(),
         };
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
@@ -150,8 +261,36 @@ impl GraphPaneState {
         let Some(g) = &self.graph else {
             self.canvas = None;
             self.canvas_focus = None;
+            self.projected_nodes.clear();
             return;
         };
+        if g.kind == GraphKind::EntryPath {
+            let route_cnt = g.entry_paths.as_ref().map_or(0, |ep| ep.routes.len());
+            if route_cnt > 0 {
+                self.active_route = self.active_route.min(route_cnt - 1);
+            } else {
+                self.active_route = 0;
+            }
+            let Some((proj, orig_ids)) = g.project_entry_route(self.active_route, &self.chosen_sites) else {
+                self.canvas = None;
+                self.canvas_focus = None;
+                self.projected_nodes.clear();
+                return;
+            };
+            self.projected_nodes = orig_ids;
+            let focus = self.canvas_focus.filter(|&id| id < proj.nodes.len()).or(Some(0));
+            self.canvas_focus = focus;
+            let lay = CanvasLayout::build(&proj, &HashSet::new(), focus);
+            if let Some(fid) = focus
+                && lay.box_for(fid).is_none()
+            {
+                self.canvas_focus = lay.boxes.first().map(|b| b.node_id);
+            }
+            self.canvas = Some(lay);
+            self.clamp_pan();
+            return;
+        }
+        self.projected_nodes.clear();
         let valid_focus = self.canvas_focus.filter(|&id| id < g.nodes.len());
         let focus = valid_focus.or_else(|| g.roots.first().copied().filter(|&id| id < g.nodes.len()));
         self.canvas_focus = focus;
@@ -211,6 +350,7 @@ impl GraphPaneState {
         self.canvas_focus = Some(nid);
         if self.graph.is_some() {
             self.rebuild_canvas();
+            self.sync_tree_sel_from_canvas();
         }
     }
 
@@ -254,8 +394,10 @@ impl App {
         }
         pane.pending = None;
         pane.busy = false;
+        pane.busy_label = None;
         pane.jump_req = pane.jump_req.wrapping_add(1);
         self.entries.pending_flow = None;
+        self.entries.pending_path = None;
         pane.owner_token
     }
 
@@ -357,6 +499,32 @@ impl App {
         );
     }
 
+    /// Starts the single bounded reverse Entry Path worker job on `App::pool`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_entry_path_job(
+        &mut self,
+        strict_target: Option<DefKey>,
+        rel_path: String,
+        line: u32,
+        lang: LanguageId,
+        entries: Vec<EntryKey>,
+        is_refresh: bool,
+        keep_pin: bool,
+        preserve_route_keys: Option<Vec<DefKey>>,
+        preserve_node_key: Option<DefKey>,
+        existing_owner: Option<u64>,
+        open_and_focus: bool,
+    ) {
+        let req = GraphRequest::EntryPath { strict_target, rel_path, line, lang, entries };
+        let intent = if is_refresh {
+            PendingGraphIntent::Refresh { keep_pin, preserve_branch: None, preserve_route_keys, preserve_node_key }
+        } else {
+            PendingGraphIntent::EntryPath
+        };
+        self.drawer.call_graph.busy_label = Some("Finding routes…");
+        self.start_graph_with_intent(Tab::CallGraph, req, HashSet::new(), intent, existing_owner, open_and_focus);
+    }
+
     /// Toggles pinning of the Call Graph drawer tab (`p` or `:graph-pin`).
     pub(super) fn toggle_graph_pin(&mut self) {
         if self.drawer.call_graph.graph.is_none() {
@@ -366,12 +534,9 @@ impl App {
         self.drawer.call_graph.pinned = next;
         if next {
             // Cancel any in-flight unpinned replacement so a late job cannot overwrite the pin.
-            let should_cancel = self
-                .drawer
-                .call_graph
-                .pending
-                .as_ref()
-                .is_some_and(|p| matches!(p.intent, PendingGraphIntent::Standard { keep_pin: false, .. }));
+            let should_cancel = self.drawer.call_graph.pending.as_ref().is_some_and(|p| {
+                matches!(p.intent, PendingGraphIntent::Standard { keep_pin: false, .. } | PendingGraphIntent::EntryPath)
+            }) || self.entries.pending_path.as_ref().is_some_and(|pp| !pp.is_refresh);
             if should_cancel {
                 let _ = self.reserve_call_graph_owner();
             }
@@ -383,8 +548,11 @@ impl App {
     }
 
     /// Toggles utility-noise filtering (`n`) on the Call Graph tab (preserves root expansion,
-    /// strict root, and branch overrides).
+    /// strict root, and branch overrides). Disabled on Entry Path.
     pub(super) fn toggle_graph_noise(&mut self) {
+        if self.drawer.call_graph.is_entry_path() {
+            return self.toast(Level::Info, "utility noise filter does not apply to Entry Path".into());
+        }
         let Some(GraphRequest::CallGraph {
             name,
             rel_path,
@@ -434,6 +602,29 @@ impl App {
         let Some(req) = self.drawer.graph(tab).request.clone() else {
             return self.toast(Level::Info, "no graph to refresh".into());
         };
+        if let GraphRequest::EntryPath { strict_target, rel_path, line, lang, .. } = req {
+            let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
+            let (preserve_route_keys, preserve_node_key) = self.capture_entry_path_selection();
+            // Prefer the resolved target's `DefKey` from the existing graph if `strict_target` was None.
+            let resolved_target = strict_target.or_else(|| {
+                self.drawer
+                    .call_graph
+                    .graph
+                    .as_ref()
+                    .and_then(|g| g.entry_paths.as_ref().and_then(|ep| g.nodes.get(ep.target_node)))
+                    .and_then(|n| n.def_key())
+            });
+            self.queue_entry_path_refresh(
+                resolved_target,
+                rel_path,
+                line,
+                lang,
+                keep_pin,
+                preserve_route_keys,
+                preserve_node_key,
+            );
+            return;
+        }
         let expanded = self.drawer.graph(tab).expanded.clone();
         let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
         let preserve_branch =
@@ -442,10 +633,79 @@ impl App {
             tab,
             req,
             expanded,
-            PendingGraphIntent::Refresh { keep_pin, preserve_branch },
+            PendingGraphIntent::Refresh {
+                keep_pin,
+                preserve_branch,
+                preserve_route_keys: None,
+                preserve_node_key: None,
+            },
             None,
             false,
         );
+    }
+
+    /// Captures the active Entry Path route's definition sequence and selected node identity
+    /// for stable restoration across refresh or route switching.
+    fn capture_entry_path_selection(&self) -> (Option<Vec<DefKey>>, Option<DefKey>) {
+        let pane = &self.drawer.call_graph;
+        let Some(g) = &pane.graph else { return (None, None) };
+        let Some(ep) = &g.entry_paths else { return (None, None) };
+        let route_keys = ep.routes.get(pane.active_route).map(|r| {
+            r.node_ids.iter().filter_map(|&nid| g.nodes.get(nid).and_then(|n| n.def_key())).collect::<Vec<_>>()
+        });
+        let in_canvas = self.graph_is_canvas_active(
+            Tab::CallGraph,
+            matches!(self.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph),
+        );
+        let node_key = if in_canvas {
+            pane.canvas_focus
+                .and_then(|cid| pane.original_node_id(cid))
+                .and_then(|nid| g.nodes.get(nid))
+                .and_then(|n| n.def_key())
+        } else {
+            pane.selected().and_then(|r| r.focus_node).and_then(|nid| g.nodes.get(nid)).and_then(|n| n.def_key())
+        };
+        (route_keys, node_key)
+    }
+
+    /// Switches the active Entry Path route by `delta` (`-1` for `,`, `+1` for `.` or clickable arrows).
+    /// Preserves the same definition if present on the new route, otherwise highlights the new head.
+    /// Never jumps the code pane.
+    pub(super) fn select_entry_route(&mut self, delta: isize) {
+        let pane = &mut self.drawer.call_graph;
+        let Some(g) = &pane.graph else { return };
+        let Some(ep) = &g.entry_paths else { return };
+        let total = ep.routes.len();
+        if total <= 1 {
+            return;
+        }
+        let in_overlay = matches!(self.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph);
+        let in_canvas = pane.view_mode == GraphViewMode::Canvas
+            && (in_overlay || pane.drawer_can_show_canvas(self.layout.drawer_height, self.layout.zoom));
+        let prev_def = if in_canvas {
+            pane.canvas_focus
+                .and_then(|cid| pane.original_node_id(cid))
+                .and_then(|nid| g.nodes.get(nid))
+                .and_then(|n| n.def_key())
+        } else {
+            pane.selected().and_then(|r| r.focus_node).and_then(|nid| g.nodes.get(nid)).and_then(|n| n.def_key())
+        };
+        let next = ((pane.active_route as isize + delta).rem_euclid(total as isize)) as usize;
+        pane.active_route = next;
+        let new_route = &ep.routes[next];
+        let matched_step = prev_def.as_ref().and_then(|want| {
+            new_route.node_ids.iter().position(|&nid| g.nodes.get(nid).and_then(|n| n.def_key()).as_ref() == Some(want))
+        });
+        let step_idx = matched_step.unwrap_or(0);
+        pane.canvas_focus = Some(step_idx);
+        pane.sync_tree_sel_from_canvas();
+        if in_overlay || pane.view_mode == GraphViewMode::Canvas {
+            pane.rebuild_canvas();
+            pane.canvas_auto_center = true;
+        } else {
+            pane.canvas = None;
+        }
+        self.dirty = true;
     }
 
     pub(super) fn open_uml_symbol(&mut self) {
@@ -537,6 +797,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         if tab == Tab::CallGraph {
             self.entries.pending_flow = None;
+            self.entries.pending_path = None;
         }
         let pane = self.drawer.graph_mut(tab);
         if let Some(old) = pane.cancel.take() {
@@ -550,6 +811,10 @@ impl App {
             }
         };
         pane.busy = true;
+        pane.busy_label = match &request {
+            GraphRequest::EntryPath { .. } => Some("Finding routes…"),
+            _ => None,
+        };
         pane.req = req_id;
         pane.jump_req = pane.jump_req.wrapping_add(1);
         pane.awaiting_yank_format = false;
@@ -572,9 +837,11 @@ impl App {
         let req_lang = match &request {
             GraphRequest::CallGraph { lang, .. }
             | GraphRequest::UmlSymbol { lang, .. }
-            | GraphRequest::UmlFile { lang, .. } => *lang,
+            | GraphRequest::UmlFile { lang, .. }
+            | GraphRequest::EntryPath { lang, .. } => *lang,
         };
-        let lsp_client = self.lsp.ready_client(req_lang);
+        let lsp_client =
+            if matches!(request, GraphRequest::EntryPath { .. }) { None } else { self.lsp.ready_client(req_lang) };
         let lsp_timeout = self.lsp.request_timeout();
         let cursor_ctx = self.code.buf.as_ref().map(|b| {
             let line = self.code.cur.line;
@@ -611,52 +878,147 @@ impl App {
         }
         let job = pane.pending.take().unwrap();
         pane.busy = false;
+        pane.busy_label = None;
         pane.cancel = None;
 
         // Re-check pin policy before committing: never let a non-StartupFlow, non-Refresh
         // unpinned replacement overwrite a graph that was pinned while this job ran.
         if tab == Tab::CallGraph
             && pane.pinned
-            && matches!(job.intent, PendingGraphIntent::Standard { keep_pin: false, .. })
+            && matches!(
+                job.intent,
+                PendingGraphIntent::Standard { keep_pin: false, .. } | PendingGraphIntent::EntryPath
+            )
         {
             return;
         }
 
         match result {
             Ok(graph) => {
-                let (new_pin, preserve_branch, reset_sel_to_root) = match &job.intent {
-                    PendingGraphIntent::StartupFlow => (true, None, true),
+                let is_entry_path = graph.kind == GraphKind::EntryPath;
+                let (new_pin, preserve_branch, preserve_route, preserve_node, reset_sel_to_root) = match &job.intent {
+                    PendingGraphIntent::StartupFlow => (true, None, None, None, true),
+                    PendingGraphIntent::EntryPath => (false, None, None, None, true),
                     PendingGraphIntent::Standard { keep_pin, preserve_branch } => {
-                        (*keep_pin && tab == Tab::CallGraph, preserve_branch.clone(), false)
+                        (*keep_pin && tab == Tab::CallGraph, preserve_branch.clone(), None, None, false)
                     }
-                    PendingGraphIntent::Refresh { keep_pin, preserve_branch } => {
-                        (*keep_pin && tab == Tab::CallGraph, preserve_branch.clone(), false)
-                    }
+                    PendingGraphIntent::Refresh {
+                        keep_pin,
+                        preserve_branch,
+                        preserve_route_keys,
+                        preserve_node_key,
+                    } => (
+                        *keep_pin && tab == Tab::CallGraph,
+                        preserve_branch.clone(),
+                        preserve_route_keys.clone(),
+                        preserve_node_key.clone(),
+                        false,
+                    ),
                 };
-                pane.request = Some(job.request);
+                // Save strict resolved target onto `EntryPath` request so subsequent `:graph-refresh`
+                // always rebuilds the exact same target even when initial launch lacked cached syntax.
+                let mut saved_req = job.request;
+                if let GraphRequest::EntryPath { strict_target, .. } = &mut saved_req
+                    && strict_target.is_none()
+                    && let Some(def) = graph
+                        .entry_paths
+                        .as_ref()
+                        .and_then(|ep| graph.nodes.get(ep.target_node))
+                        .and_then(|n| n.def_key())
+                {
+                    *strict_target = Some(def);
+                }
+                pane.request = Some(saved_req);
                 pane.expanded = job.expanded;
                 pane.pinned = new_pin;
                 pane.built_rev = content_rev;
                 pane.stale = content_rev != self.index_content_rev;
                 pane.here = None;
                 pane.last_jump = None;
-                pane.canvas_focus = graph.roots.first().copied();
-                pane.canvas_auto_center = true;
-                pane.graph = Some(graph);
-                pane.error = None;
-                pane.rebuild_rows();
-                if reset_sel_to_root {
-                    pane.sel = 0;
-                } else if let Some(want_path) = preserve_branch {
-                    pane.restore_branch_selection(&want_path);
+                // Always clear per-hop site selections whenever the underlying graph changes.
+                pane.chosen_sites.clear();
+                pane.projected_nodes.clear();
+
+                let mut route_disappeared = false;
+                if is_entry_path {
+                    let routes = graph.entry_paths.as_ref().map(|ep| ep.routes.as_slice()).unwrap_or(&[]);
+                    let next_route = if let Some(want_route) = &preserve_route
+                        && !want_route.is_empty()
+                    {
+                        let exact = routes.iter().position(|r| {
+                            let keys: Vec<DefKey> = r
+                                .node_ids
+                                .iter()
+                                .filter_map(|&nid| graph.nodes.get(nid).and_then(|n| n.def_key()))
+                                .collect();
+                            keys == *want_route
+                        });
+                        let by_head = exact.or_else(|| {
+                            let head = want_route.first()?;
+                            routes.iter().position(|r| {
+                                r.node_ids
+                                    .first()
+                                    .and_then(|&nid| graph.nodes.get(nid))
+                                    .and_then(|n| n.def_key())
+                                    .as_ref()
+                                    == Some(head)
+                            })
+                        });
+                        if exact.is_none() {
+                            route_disappeared = true;
+                        }
+                        by_head.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    pane.active_route = if routes.is_empty() { 0 } else { next_route.min(routes.len() - 1) };
+                    let step_idx = if let Some(want_node) = &preserve_node
+                        && let Some(r) = routes.get(pane.active_route)
+                    {
+                        r.node_ids
+                            .iter()
+                            .position(|&nid| graph.nodes.get(nid).and_then(|n| n.def_key()).as_ref() == Some(want_node))
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    pane.canvas_focus = Some(step_idx);
+                    pane.canvas_auto_center = true;
+                    pane.graph = Some(graph);
+                    pane.error = None;
+                    pane.rebuild_rows();
+                    pane.sync_tree_sel_from_canvas();
+                    if pane.rows.get(pane.sel).is_some_and(|r| r.kind == RowKind::Section)
+                        && let Some(root_pos) = pane.rows.iter().position(|r| r.kind == RowKind::Root)
+                    {
+                        pane.sel = root_pos;
+                    }
+                } else {
+                    pane.active_route = 0;
+                    pane.canvas_focus = graph.roots.first().copied();
+                    pane.canvas_auto_center = true;
+                    pane.graph = Some(graph);
+                    pane.error = None;
+                    pane.rebuild_rows();
+                    if reset_sel_to_root {
+                        pane.sel = 0;
+                    } else if let Some(want_path) = preserve_branch {
+                        pane.restore_branch_selection(&want_path);
+                    }
                 }
+
                 if in_overlay || pane.view_mode == GraphViewMode::Canvas {
                     pane.rebuild_canvas();
                 } else {
                     pane.canvas = None;
                 }
                 if matches!(job.intent, PendingGraphIntent::Refresh { .. }) {
-                    self.toast(Level::Info, "graph refreshed".into());
+                    let msg = if route_disappeared {
+                        "graph refreshed — previous route changed"
+                    } else {
+                        "graph refreshed"
+                    };
+                    self.toast(Level::Info, msg.into());
                 }
             }
             Err(e) => {
@@ -808,6 +1170,52 @@ impl App {
         focus_code: bool,
         from_overlay: Option<GraphCanvasState>,
     ) -> bool {
+        let is_entry = tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path();
+        if is_entry {
+            let (target, validation, expected_focus, expected_site) = {
+                let pane = &self.drawer.call_graph;
+                let Some(fid) = pane.canvas_focus else { return false };
+                let Some(g) = &pane.graph else { return false };
+                let Some(ep) = &g.entry_paths else { return false };
+                if ep.routes.is_empty() {
+                    let Some(node) = g.nodes.get(ep.target_node) else { return false };
+                    let Some(t) = node.target.clone() else { return false };
+                    (t, JumpValidationKind::Definition(node.def_key()), Some(fid), None)
+                } else {
+                    let r_idx = pane.active_route.min(ep.routes.len() - 1);
+                    let route = &ep.routes[r_idx];
+                    if fid == 0 {
+                        let Some(&head_nid) = route.node_ids.first() else { return false };
+                        let Some(head) = g.nodes.get(head_nid) else { return false };
+                        let Some(t) = head.target.clone() else { return false };
+                        let val = entry_head_validation(g, route, head);
+                        (t, val, Some(fid), None)
+                    } else {
+                        let h_idx = fid - 1;
+                        let Some(hop) = route.hops.get(h_idx) else { return false };
+                        let site_idx = pane.chosen_sites.get(&(r_idx, h_idx)).copied().unwrap_or(0);
+                        let Some(site) = hop.active_site(Some(site_idx)) else { return false };
+                        let target = model::NodeTarget {
+                            rel_path: site.rel_path.clone(),
+                            line: site.line,
+                            col: site.col,
+                            symbol_id: None,
+                        };
+                        let val = entry_hop_validation(g, hop, site);
+                        (target, val, Some(fid), Some((r_idx, h_idx, site_idx)))
+                    }
+                }
+            };
+            return self.execute_graph_jump(
+                tab,
+                target,
+                validation,
+                focus_code,
+                expected_focus,
+                expected_site,
+                from_overlay,
+            );
+        }
         let (target, def_key, expected_focus) = {
             let pane = self.drawer.graph(tab);
             let Some(fid) = pane.canvas_focus else { return false };
@@ -819,7 +1227,15 @@ impl App {
             let Some(t) = node.target.clone() else { return false };
             (t, node.def_key(), Some(fid))
         };
-        self.execute_graph_jump(tab, target, def_key, focus_code, expected_focus, from_overlay)
+        self.execute_graph_jump(
+            tab,
+            target,
+            JumpValidationKind::Definition(def_key),
+            focus_code,
+            expected_focus,
+            None,
+            from_overlay,
+        )
     }
 
     pub(super) fn graph_recenter_active(&mut self, tab: Tab, full_screen: bool) {
@@ -827,6 +1243,42 @@ impl App {
             return;
         }
         let use_canvas = self.graph_is_canvas_active(tab, full_screen);
+        if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() {
+            // In Entry Path, unpinned `f` may start an ordinary call graph ONLY on a verified,
+            // non-ambiguous definition; never silently guess on an ambiguous hop or top-level call.
+            let check = {
+                let pane = &self.drawer.call_graph;
+                let Some(g) = &pane.graph else { return };
+                let Some(ep) = &g.entry_paths else { return };
+                if use_canvas {
+                    let Some(fid) = pane.canvas_focus else { return };
+                    let orig_nid = pane.original_node_id(fid);
+                    let ambig = ep
+                        .routes
+                        .get(pane.active_route)
+                        .and_then(|r| fid.checked_sub(1).and_then(|h| r.hops.get(h)))
+                        .is_some_and(|hop| {
+                            let chosen = pane.chosen_sites.get(&(pane.active_route, fid - 1)).copied();
+                            hop.active_site(chosen).is_some_and(|s| s.ambiguous)
+                        });
+                    (orig_nid, ambig)
+                } else {
+                    let Some(row) = pane.selected() else { return };
+                    (row.focus_node, row.ambiguous_hop)
+                }
+            };
+            if check.1 {
+                return self.toast(
+                    Level::Warn,
+                    "ambiguous hop — open the call site or choose an unambiguous site before re-centering".into(),
+                );
+            }
+            let Some(nid) = check.0 else {
+                return self.toast(Level::Info, "select a resolved function to re-center".into());
+            };
+            self.recenter_graph_node(tab, nid);
+            return;
+        }
         let nid = if use_canvas {
             self.drawer.graph(tab).canvas_focus
         } else {
@@ -839,6 +1291,18 @@ impl App {
 
     pub(super) fn graph_expand_active(&mut self, tab: Tab, full_screen: bool) {
         let use_canvas = self.graph_is_canvas_active(tab, full_screen);
+        if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() {
+            let prior_canvas = match self.overlay {
+                Some(Overlay::GraphCanvas(st)) => Some(st),
+                _ => None,
+            };
+            if let Some((r_idx, h_idx)) = self.drawer.call_graph.active_entry_hop(use_canvas) {
+                self.open_call_site_chooser(r_idx, h_idx, prior_canvas);
+            } else {
+                self.toast(Level::Info, "select a call hop with multiple sites to choose a call site".into());
+            }
+            return;
+        }
         if use_canvas {
             if let Some(nid) = self.drawer.graph(tab).canvas_focus {
                 self.expand_graph_node(tab, nid);
@@ -860,6 +1324,152 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Opens the Call-Site Chooser (`PickerKind::CallSites`) for `(route_idx, hop_idx)` when
+    /// the hop has multiple call sites (works from drawer tree, drawer canvas, and `Space G`).
+    pub(super) fn open_call_site_chooser(
+        &mut self,
+        route_idx: usize,
+        hop_idx: usize,
+        prior_canvas: Option<GraphCanvasState>,
+    ) {
+        let (title, items, active_site, owner_token, graph_req) = {
+            let pane = &self.drawer.call_graph;
+            let Some(g) = &pane.graph else { return };
+            let Some(ep) = &g.entry_paths else { return };
+            let Some(route) = ep.routes.get(route_idx) else { return };
+            let Some(hop) = route.hops.get(hop_idx) else { return };
+            if hop.sites.len() <= 1 {
+                self.toast(Level::Info, "this hop has a single call site".into());
+                return;
+            }
+            let caller_name = g.nodes.get(hop.caller_node).map(|n| n.name.as_str()).unwrap_or("?");
+            let callee_name = g.nodes.get(hop.callee_node).map(|n| n.name.as_str()).unwrap_or("?");
+            let plus = if hop.sites_truncated { "+" } else { "" };
+            let title = format!(
+                "Call sites: {} → {} ({}{plus})",
+                clip(&text::sanitize_inline(caller_name), 36),
+                clip(&text::sanitize_inline(callee_name), 36),
+                hop.sites.len()
+            );
+            let chosen = pane.chosen_sites.get(&(route_idx, hop_idx)).copied().unwrap_or(0);
+            let items: Vec<PickItem> = hop
+                .sites
+                .iter()
+                .enumerate()
+                .map(|(si, site)| {
+                    let loc = format!(
+                        "{}:{}:{}",
+                        text::sanitize_inline(&site.rel_path),
+                        u64::from(site.line) + 1,
+                        u64::from(site.col) + 1
+                    );
+                    let mut parts = vec![site.edge_kind.label().to_string()];
+                    if let Some(q) = &site.qualifier {
+                        parts.push(format!("via {}", text::sanitize_inline(q)));
+                    }
+                    if site.ambiguous {
+                        parts.push("⚠ ambiguous".into());
+                    }
+                    if si == chosen {
+                        parts.push("active".into());
+                    }
+                    PickItem {
+                        label: loc,
+                        detail: parts.join(" · "),
+                        path: entry::confined_workspace_file(&self.root, &site.rel_path),
+                        pos: Some((site.line as usize, site.col as usize)),
+                        theme: None,
+                        link_dest: None,
+                        entry_idx: None,
+                        site_idx: Some(si),
+                        matches: Vec::new(),
+                    }
+                })
+                .collect();
+            (title, items, chosen.min(hop.sites.len().saturating_sub(1)), pane.owner_token, pane.req)
+        };
+        let ctx =
+            CallSitePickerCtx { owner_token, graph_req, route_idx, hop_idx, prior_canvas, prior_focus: self.focus };
+        self.overlay = Some(Overlay::Picker(Picker {
+            kind: PickerKind::CallSites,
+            title,
+            input: String::new(),
+            all: items.clone(),
+            items,
+            sel: active_site,
+            req: 0,
+            busy: false,
+            preview_scroll: 0,
+            original_theme: None,
+            call_site_ctx: Some(ctx),
+        }));
+        self.sync_picker_preview();
+        self.dirty = true;
+    }
+
+    /// Commits a call-site choice from `PickerKind::CallSites`, rejecting stale selections
+    /// if the Entry Path results changed while the chooser was open.
+    pub(super) fn accept_call_site_picker_item(&mut self, ctx: &CallSitePickerCtx, item: &PickItem) {
+        let Some(site_idx) = item.site_idx else { return };
+        let valid_target = {
+            let pane = &self.drawer.call_graph;
+            if pane.owner_token != ctx.owner_token || pane.req != ctx.graph_req {
+                None
+            } else {
+                pane.graph.as_ref().and_then(|g| {
+                    let ep = g.entry_paths.as_ref()?;
+                    let route = ep.routes.get(ctx.route_idx)?;
+                    let hop = route.hops.get(ctx.hop_idx)?;
+                    let site = hop.sites.get(site_idx)?;
+                    let target = model::NodeTarget {
+                        rel_path: site.rel_path.clone(),
+                        line: site.line,
+                        col: site.col,
+                        symbol_id: None,
+                    };
+                    Some((target, entry_hop_validation(g, hop, site)))
+                })
+            }
+        };
+        let Some((target, validation)) = valid_target else {
+            self.overlay = ctx.prior_canvas.map(Overlay::GraphCanvas);
+            self.focus = ctx.prior_focus;
+            self.toast(Level::Warn, "entry path changed — reopen the call-site chooser on the updated path".into());
+            return;
+        };
+        {
+            let pane = &mut self.drawer.call_graph;
+            pane.chosen_sites.insert((ctx.route_idx, ctx.hop_idx), site_idx);
+            pane.active_route = ctx.route_idx;
+            pane.canvas_focus = Some(ctx.hop_idx + 1);
+            pane.rebuild_rows();
+            pane.sync_tree_sel_from_canvas();
+            if ctx.prior_canvas.is_some() || pane.view_mode == GraphViewMode::Canvas {
+                pane.rebuild_canvas();
+                pane.canvas_auto_center = true;
+            }
+        }
+        let expected_focus = ctx.prior_canvas.map(|_| ctx.hop_idx + 1);
+        let jumped = self.execute_graph_jump(
+            Tab::CallGraph,
+            target,
+            validation,
+            true,
+            expected_focus,
+            Some((ctx.route_idx, ctx.hop_idx, site_idx)),
+            ctx.prior_canvas,
+        );
+        if !jumped
+            && self.drawer.call_graph.stale
+            && let Some(c) = ctx.prior_canvas
+        {
+            // While stale revalidation runs asynchronously, restore the prior canvas overlay
+            // until validation completes (which will close it on success).
+            self.overlay = Some(Overlay::GraphCanvas(c));
+        }
+        self.dirty = true;
     }
 
     fn toggle_branch_override(&mut self, nid: usize, row_depth: usize, branch_path: Vec<(String, String)>) {
@@ -951,6 +1561,9 @@ impl App {
     }
 
     pub(super) fn graph_cycle_dir(&mut self) {
+        if self.drawer.call_graph.is_entry_path() {
+            return self.toast(Level::Info, "direction toggle does not apply to Entry Path".into());
+        }
         if let Some(GraphRequest::CallGraph { name, rel_path, line, col, lang, symbol_id, dir, depth, opts, .. }) =
             self.drawer.call_graph.request.clone()
         {
@@ -1009,11 +1622,39 @@ impl App {
         focus_code: bool,
         from_overlay: Option<GraphCanvasState>,
     ) -> bool {
-        let (row, def_key) = {
+        let (row, validation, expected_site) = {
             let pane = self.drawer.graph(tab);
             let Some(row) = pane.selected().cloned() else { return false };
-            let def = row.focus_node.and_then(|nid| pane.graph.as_ref()?.nodes.get(nid)).and_then(|n| n.def_key());
-            (row, def)
+            if tab == Tab::CallGraph && pane.is_entry_path() {
+                if let (Some(g), Some(r_idx)) = (&pane.graph, row.route_idx)
+                    && let Some(ep) = &g.entry_paths
+                    && let Some(route) = ep.routes.get(r_idx)
+                {
+                    if let Some(h_idx) = row.hop_idx
+                        && let Some(hop) = route.hops.get(h_idx)
+                    {
+                        let site_idx = pane.chosen_sites.get(&(r_idx, h_idx)).copied().unwrap_or(0);
+                        if let Some(site) = hop.active_site(Some(site_idx)) {
+                            (row, entry_hop_validation(g, hop, site), Some((r_idx, h_idx, site_idx)))
+                        } else {
+                            return false;
+                        }
+                    } else if let Some(&head_nid) = route.node_ids.first()
+                        && let Some(head) = g.nodes.get(head_nid)
+                    {
+                        (row, entry_head_validation(g, route, head), None)
+                    } else {
+                        return false;
+                    }
+                } else {
+                    let def =
+                        row.focus_node.and_then(|nid| pane.graph.as_ref()?.nodes.get(nid)).and_then(|n| n.def_key());
+                    (row, JumpValidationKind::Definition(def), None)
+                }
+            } else {
+                let def = row.focus_node.and_then(|nid| pane.graph.as_ref()?.nodes.get(nid)).and_then(|n| n.def_key());
+                (row, JumpValidationKind::Definition(def), None)
+            }
         };
         if matches!(row.kind, RowKind::More | RowKind::Ambiguous) {
             if let Some(nid) = row.expand_node {
@@ -1022,37 +1663,43 @@ impl App {
             return false;
         }
         let Some(target) = row.target else { return false };
-        self.execute_graph_jump(tab, target, def_key, focus_code, None, from_overlay)
+        self.execute_graph_jump(tab, target, validation, focus_code, None, expected_site, from_overlay)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_graph_jump(
         &mut self,
         tab: Tab,
         target: model::NodeTarget,
-        def_key: Option<DefKey>,
+        validation: JumpValidationKind,
         focus_code: bool,
         expected_focus: Option<usize>,
+        expected_site: Option<(usize, usize, usize)>,
         from_overlay: Option<GraphCanvasState>,
     ) -> bool {
         let stale = tab == Tab::CallGraph && self.drawer.call_graph.stale;
         if stale {
             let req = self.next_req();
-            let (owner_token, expected_sel) = {
+            let expected_content_rev = self.index_content_rev;
+            let (owner_token, expected_sel, expected_route) = {
                 let pane = self.drawer.graph_mut(tab);
                 pane.jump_req = req;
-                (pane.owner_token, pane.sel)
+                (pane.owner_token, pane.sel, pane.active_route)
             };
             let root = self.root.clone();
             let rules = self.macro_rules.clone();
             let tx = self.tx.clone();
             self.pool.spawn(move || {
-                let result = revalidate_def_target(&root, &target, def_key.as_ref(), &rules);
+                let result = revalidate_jump_target(&root, &target, &validation, &rules);
                 let _ = tx.send(AppEvent::GraphJumpValidated {
                     req,
                     tab,
                     owner_token,
                     expected_sel,
                     expected_focus,
+                    expected_route,
+                    expected_site,
+                    expected_content_rev,
                     focus_code,
                     from_overlay,
                     result,
@@ -1075,14 +1722,26 @@ impl App {
         owner_token: u64,
         expected_sel: usize,
         expected_focus: Option<usize>,
+        expected_route: usize,
+        expected_site: Option<(usize, usize, usize)>,
+        expected_content_rev: u64,
         focus_code: bool,
         from_overlay: Option<GraphCanvasState>,
         result: Result<(PathBuf, usize, usize), String>,
     ) {
+        if expected_content_rev != self.index_content_rev {
+            return;
+        }
         let matches_state = {
             let pane = self.drawer.graph(tab);
+            let site_ok = match expected_site {
+                Some((r, h, s)) => pane.chosen_sites.get(&(r, h)).copied().unwrap_or(0) == s,
+                None => true,
+            };
             pane.jump_req == req
                 && pane.owner_token == owner_token
+                && pane.active_route == expected_route
+                && site_ok
                 && match expected_focus {
                     Some(fid) => pane.canvas_focus == Some(fid),
                     None => pane.sel == expected_sel,
@@ -1128,14 +1787,20 @@ impl App {
     }
 
     /// Steps through navigable rows of a pinned Call Graph (`]q` / `[q` from code), wrapping
-    /// and keeping focus in code.
+    /// and keeping focus in code. For Entry Path, wraps strictly within the active route.
     pub(super) fn step_graph_row(&mut self, delta: isize) {
         let pane = &mut self.drawer.call_graph;
+        let is_entry = pane.is_entry_path();
+        let active_route = pane.active_route;
         let navigable: Vec<usize> = pane
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.target.is_some() && matches!(r.kind, RowKind::Root | RowKind::Node | RowKind::Cycle))
+            .filter(|(_, r)| {
+                r.target.is_some()
+                    && matches!(r.kind, RowKind::Root | RowKind::Node | RowKind::Cycle)
+                    && (!is_entry || pane.entry_route_count() == 0 || r.route_idx == Some(active_route))
+            })
             .map(|(i, _)| i)
             .collect();
         if navigable.is_empty() {
@@ -1150,7 +1815,14 @@ impl App {
             navigable.iter().rev().copied().find(|&i| i < pane.sel).unwrap_or(*navigable.last().unwrap())
         };
         pane.sel = next_idx;
-        if let Some(fid) = pane.rows[next_idx].focus_node {
+        if is_entry {
+            let step_idx = match pane.rows[next_idx].hop_idx {
+                Some(h) => h + 1,
+                None => 0,
+            };
+            pane.set_canvas_focus(step_idx);
+            pane.canvas_auto_center = true;
+        } else if let Some(fid) = pane.rows[next_idx].focus_node {
             pane.set_canvas_focus(fid);
             pane.canvas_auto_center = true;
         }
@@ -1161,6 +1833,7 @@ impl App {
 
     /// Updates `drawer.call_graph.here` from cached syntax and follows code navigation when
     /// pinned, code-focused, and the enclosing function changed (never queries SQLite).
+    /// In Entry Path, never switches `active_route` on cursor moves.
     pub fn sync_call_graph_here(&mut self) {
         let here_def = self.code_here_def();
         let cur_loc = self.current_location().map(|l| (l.path, l.line));
@@ -1170,6 +1843,7 @@ impl App {
             pane.here = None;
             return;
         };
+        let is_entry = g.kind == GraphKind::EntryPath;
         let here_nid = here_def.as_ref().and_then(|def| {
             g.nodes.iter().position(|n| {
                 !n.external
@@ -1186,11 +1860,20 @@ impl App {
                 pane.last_jump = None;
                 return;
             }
+            let active_route = pane.active_route;
+            let route_matches = |r: &GraphRow| !is_entry || r.route_idx == Some(active_route);
             if pane.selected().and_then(|r| r.focus_node) != here_nid
-                && let Some(row_idx) = pane.rows.iter().position(|r| r.focus_node == here_nid)
+                && let Some(row_idx) = pane.rows.iter().position(|r| route_matches(r) && r.focus_node == here_nid)
             {
                 pane.sel = row_idx;
-                if let Some(nid) = here_nid {
+                if is_entry {
+                    let step_idx = match pane.rows[row_idx].hop_idx {
+                        Some(h) => h + 1,
+                        None => 0,
+                    };
+                    pane.set_canvas_focus(step_idx);
+                    pane.canvas_auto_center = true;
+                } else if let Some(nid) = here_nid {
                     pane.set_canvas_focus(nid);
                     pane.canvas_auto_center = true;
                 }
@@ -1230,6 +1913,7 @@ impl App {
                     | GraphRequest::UmlFile { expanded, .. } => {
                         expanded.insert(nid);
                     }
+                    GraphRequest::EntryPath { .. } => {}
                 }
             }
             let branch = pane.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
@@ -1355,15 +2039,29 @@ impl App {
                 let n = self.drawer.graph(tab).rows.len();
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
+                p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('k') | KeyCode::Up, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(1);
+                p.sync_active_route_from_tree_sel();
             }
-            (KeyCode::Char('g'), false) if !in_canvas => self.drawer.graph_mut(tab).sel = 0,
+            (KeyCode::Char('g'), false) if !in_canvas => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = 0;
+                p.sync_active_route_from_tree_sel();
+            }
             (KeyCode::Char('G'), false) if !in_canvas => {
                 let n = self.drawer.graph(tab).rows.len();
-                self.drawer.graph_mut(tab).sel = n.saturating_sub(1);
+                let p = self.drawer.graph_mut(tab);
+                p.sel = n.saturating_sub(1);
+                p.sync_active_route_from_tree_sel();
+            }
+            (KeyCode::Char(','), false) if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() => {
+                self.select_entry_route(-1);
+            }
+            (KeyCode::Char('.'), false) if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() => {
+                self.select_entry_route(1);
             }
             (KeyCode::Char('d'), false) if tab == Tab::CallGraph => self.graph_cycle_dir(),
             (KeyCode::Char('n'), false) if tab == Tab::CallGraph => self.toggle_graph_noise(),
@@ -1449,21 +2147,39 @@ impl App {
             (KeyCode::Char('j') | KeyCode::Down, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
+                p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('k') | KeyCode::Up, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(1);
+                p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('d'), true) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + page.max(1) / 2).min(n.saturating_sub(1));
+                p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('u'), true) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(page.max(1) / 2);
+                p.sync_active_route_from_tree_sel();
             }
-            (KeyCode::Char('g'), false) => self.drawer.graph_mut(tab).sel = 0,
-            (KeyCode::Char('G'), false) => self.drawer.graph_mut(tab).sel = n.saturating_sub(1),
+            (KeyCode::Char('g'), false) => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = 0;
+                p.sync_active_route_from_tree_sel();
+            }
+            (KeyCode::Char('G'), false) => {
+                let p = self.drawer.graph_mut(tab);
+                p.sel = n.saturating_sub(1);
+                p.sync_active_route_from_tree_sel();
+            }
+            (KeyCode::Char(','), false) if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() => {
+                self.select_entry_route(-1);
+            }
+            (KeyCode::Char('.'), false) if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() => {
+                self.select_entry_route(1);
+            }
             (KeyCode::Enter, false) => {
                 self.open_selected_graph_row(tab, true);
             }
@@ -1496,6 +2212,9 @@ impl App {
     }
 
     fn adjust_graph_depth(&mut self, tab: Tab, delta: isize) {
+        if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() {
+            return self.toast(Level::Info, "depth adjustment does not apply to Entry Path".into());
+        }
         let Some(mut req) = self.drawer.graph(tab).request.clone() else { return };
         let keep_root_expanded = match &req {
             GraphRequest::CallGraph { opts, .. } => opts.root_expanded,
@@ -1505,6 +2224,7 @@ impl App {
             GraphRequest::CallGraph { depth, expanded, .. }
             | GraphRequest::UmlSymbol { depth, expanded, .. }
             | GraphRequest::UmlFile { depth, expanded, .. } => (depth, expanded),
+            GraphRequest::EntryPath { .. } => return,
         };
         let next = (*depth_ref as isize + delta).clamp(MIN_DEPTH as isize, MAX_DEPTH as isize) as usize;
         if next == *depth_ref {
@@ -1531,21 +2251,54 @@ impl App {
         );
     }
 
+    fn render_graph_for_export(&self, tab: Tab, fmt: ExportFormat, all_routes: bool) -> Option<String> {
+        let pane = self.drawer.graph(tab);
+        let g = pane.graph.as_ref()?;
+        if g.kind == GraphKind::EntryPath {
+            let scope =
+                if all_routes { EntryExportScope::AllRoutes } else { EntryExportScope::ActiveRoute(pane.active_route) };
+            Some(export::render_entry_path(g, &pane.chosen_sites, scope, pane.stale, fmt))
+        } else {
+            Some(export::render(g, fmt))
+        }
+    }
+
     pub(super) fn yank_graph(&mut self, tab: Tab, fmt: ExportFormat) {
-        let Some(g) = self.drawer.graph(tab).graph.as_ref() else {
+        let Some(text) = self.render_graph_for_export(tab, fmt, false) else {
             return self.toast(Level::Info, "no graph to copy".into());
         };
-        let text = export::render(g, fmt);
         self.clipboard_request = Some(text);
-        self.toast(Level::Info, format!("copied {} diagram to clipboard", fmt.label()));
+        let scope = if self.drawer.graph(tab).is_entry_path() { "active route " } else { "" };
+        self.toast(Level::Info, format!("copied {scope}{} diagram to clipboard", fmt.label()));
+    }
+
+    pub(super) fn yank_all_routes(&mut self, fmt: ExportFormat) {
+        if !self.drawer.call_graph.is_entry_path() {
+            return self.toast(Level::Info, "no entry path open — press g p or :entry-path first".into());
+        }
+        let Some(text) = self.render_graph_for_export(Tab::CallGraph, fmt, true) else {
+            return self.toast(Level::Info, "no entry path to copy".into());
+        };
+        self.clipboard_request = Some(text);
+        self.toast(Level::Info, format!("copied all routes ({}) to clipboard", fmt.label()));
     }
 
     pub(super) fn export_graph_command(&mut self, arg: &str, force: bool) {
+        self.export_graph_scoped(arg, force, false);
+    }
+
+    pub(super) fn export_routes_command(&mut self, arg: &str, force: bool) {
+        self.export_graph_scoped(arg, force, true);
+    }
+
+    fn export_graph_scoped(&mut self, arg: &str, force: bool, all_routes: bool) {
         let prior_canvas = match self.overlay {
             Some(Overlay::GraphCanvas(st)) => Some(st),
             _ => None,
         };
-        let active_tab =
+        let active_tab = if all_routes {
+            self.drawer.call_graph.is_entry_path().then_some(Tab::CallGraph)
+        } else {
             prior_canvas.map(|st| st.tab).filter(|&t| self.drawer.graph(t).graph.is_some()).or_else(|| {
                 match self.drawer.active() {
                     Tab::CallGraph if self.drawer.call_graph.graph.is_some() => Some(Tab::CallGraph),
@@ -1557,24 +2310,31 @@ impl App {
                         .or_else(|| self.drawer.call_graph.graph.is_some().then_some(Tab::CallGraph))
                         .or_else(|| self.drawer.uml.graph.is_some().then_some(Tab::Uml)),
                 }
-            });
-        let Some(tab) = active_tab else {
-            return self.toast(Level::Warn, "no graph open — press gc, gu, or Space g first".into());
+            })
         };
-        let (fmt, path_arg) = match export::parse_export_args(arg) {
+        let Some(tab) = active_tab else {
+            let msg = if all_routes {
+                "no entry path open — press g p or :entry-path first"
+            } else {
+                "no graph open — press gc, gu, or Space g first"
+            };
+            return self.toast(Level::Warn, msg.into());
+        };
+        let cmd_name = if all_routes { ":export-routes[!]" } else { ":export-graph[!]" };
+        let (fmt, path_arg) = match export::parse_export_args_for(cmd_name, arg) {
             Ok(v) => v,
             Err(e) => return self.toast(Level::Warn, e),
         };
-        let Some(g) = self.drawer.graph(tab).graph.as_ref() else { return };
-        let content = export::render(g, fmt);
+        let Some(content) = self.render_graph_for_export(tab, fmt, all_routes) else { return };
         let Some(raw_path) = path_arg else {
             self.clipboard_request = Some(content);
-            return self.toast(Level::Info, format!("copied {} diagram to clipboard", fmt.label()));
+            let what = if all_routes { "all routes" } else { "diagram" };
+            return self.toast(Level::Info, format!("copied {} {what} to clipboard", fmt.label()));
         };
         let cwd = std::env::current_dir().unwrap_or_else(|_| self.root.clone());
         let dest = match export::resolve_export_path_in_workspace(&raw_path, &cwd, Some(&self.root)) {
             Ok(p) => p,
-            Err(e) => return self.toast(Level::Error, format!("export-graph: {e}")),
+            Err(e) => return self.toast(Level::Error, format!("{cmd_name}: {e}")),
         };
         if export::is_inside_workspace(&dest, &self.root) {
             self.overlay = Some(Overlay::ConfirmExport(PendingExport {
@@ -1588,7 +2348,7 @@ impl App {
         }
         match export::write_export_file(&dest, &content, force) {
             Ok(()) => self.toast(Level::Info, format!("wrote {} diagram to {}", fmt.label(), dest.display())),
-            Err(e) => self.toast(Level::Error, format!("export-graph: {e}")),
+            Err(e) => self.toast(Level::Error, format!("{cmd_name}: {e}")),
         }
     }
 
@@ -1647,10 +2407,79 @@ fn resolve_request_target(
     Some((path, line as usize, col as usize, line_text))
 }
 
-fn revalidate_def_target(
+#[derive(Clone, Debug)]
+enum JumpValidationKind {
+    Definition(Option<DefKey>),
+    CallSite {
+        caller: Option<DefKey>,
+        callee_name: String,
+        edge_kind: GraphEdgeKind,
+        qualifier: Option<String>,
+        lang: LanguageId,
+    },
+}
+
+fn entry_head_validation(g: &Graph, route: &model::EntryRoute, head: &model::GraphNode) -> JumpValidationKind {
+    if head.external
+        && let Some(first_hop) = route.hops.first()
+        && let Some(site) = first_hop.sites.first()
+    {
+        return JumpValidationKind::CallSite {
+            caller: None,
+            callee_name: site.callee_name.clone(),
+            edge_kind: site.edge_kind,
+            qualifier: site.qualifier.clone(),
+            lang: head.lang,
+        };
+    }
+    let _ = g;
+    JumpValidationKind::Definition(head.def_key())
+}
+
+fn entry_hop_validation(g: &Graph, hop: &model::EntryHop, site: &model::CallSiteInfo) -> JumpValidationKind {
+    let caller_node = g.nodes.get(hop.caller_node);
+    let caller = caller_node.and_then(|n| n.def_key());
+    let lang = caller_node.map(|n| n.lang).unwrap_or_else(|| languages::detect(Path::new(&site.rel_path), &[]));
+    JumpValidationKind::CallSite {
+        caller,
+        callee_name: site.callee_name.clone(),
+        edge_kind: site.edge_kind,
+        qualifier: site.qualifier.clone(),
+        lang,
+    }
+}
+
+fn edge_kind_matches(raw: EdgeKind, graph_kind: GraphEdgeKind) -> bool {
+    match graph_kind {
+        GraphEdgeKind::Branches => raw == EdgeKind::Branch,
+        GraphEdgeKind::Calls => raw == EdgeKind::Call,
+        _ => false,
+    }
+}
+
+fn extract_for_revalidation(
+    lang: LanguageId,
+    bytes: &[u8],
+    rel_path: &str,
+    label: &str,
+    macro_rules: &[crate::model::MacroRule],
+) -> Result<crate::model::FileExtract, String> {
+    if lang == LanguageId::Assembly {
+        Ok(asm::scan(&String::from_utf8_lossy(bytes)))
+    } else if lang.has_tree_sitter() {
+        let Some(tree) = languages::parse(lang, bytes) else {
+            return Err(format!("could not parse {rel_path} to verify '{label}'"));
+        };
+        Ok(extract::extract(lang, &tree, bytes, &extract::ExtractOptions { macro_rules }))
+    } else {
+        Err(format!("cannot verify '{label}' in unsupported file {rel_path}"))
+    }
+}
+
+fn revalidate_jump_target(
     root: &Path,
     target: &model::NodeTarget,
-    def_key: Option<&DefKey>,
+    validation: &JumpValidationKind,
     macro_rules: &[crate::model::MacroRule],
 ) -> Result<(PathBuf, usize, usize), String> {
     let Some(canon) = entry::confined_workspace_file(root, &target.rel_path) else {
@@ -1659,35 +2488,63 @@ fn revalidate_def_target(
     let (bytes, _) = read_regular_text(&canon, MAX_PARSE_BYTES as u64)
         .map_err(|e| format!("cannot read {}: {e}", target.rel_path))?
         .ok_or_else(|| format!("{} is binary or too large to verify", target.rel_path))?;
-    let Some(def) = def_key else {
-        let line_count = bytes.split(|&b| b == b'\n').count();
-        if (target.line as usize) < line_count {
-            return Ok((canon, target.line as usize, target.col as usize));
+    match validation {
+        JumpValidationKind::Definition(None) => {
+            let line_count = bytes.split(|&b| b == b'\n').count();
+            if (target.line as usize) < line_count {
+                Ok((canon, target.line as usize, target.col as usize))
+            } else {
+                Err(format!("{}:{} no longer exists", target.rel_path, target.line + 1))
+            }
         }
-        return Err(format!("{}:{} no longer exists", target.rel_path, target.line + 1));
-    };
-    let extracted = if def.lang == LanguageId::Assembly {
-        asm::scan(&String::from_utf8_lossy(&bytes))
-    } else if def.lang.has_tree_sitter() {
-        let Some(tree) = languages::parse(def.lang, &bytes) else {
-            return Err(format!("could not parse {} to verify '{}'", def.rel_path, def.name));
-        };
-        extract::extract(def.lang, &tree, &bytes, &extract::ExtractOptions { macro_rules })
-    } else {
-        return Err(format!("cannot verify '{}' in unsupported file {}", def.name, def.rel_path));
-    };
-    let matched = extracted.symbols.iter().any(|s| {
-        !s.is_declaration
-            && s.name == def.name
-            && s.qualified_name == def.qualified_name
-            && s.kind == def.kind
-            && s.line == def.line
-            && s.col == def.col
-    });
-    if matched {
-        Ok((canon, def.line as usize, def.col as usize))
-    } else {
-        Err(format!("'{}' at {}:{} moved or disappeared", def.name, def.rel_path, def.line + 1))
+        JumpValidationKind::Definition(Some(def)) => {
+            let extracted = extract_for_revalidation(def.lang, &bytes, &def.rel_path, &def.name, macro_rules)?;
+            let matched = extracted.symbols.iter().any(|s| {
+                !s.is_declaration
+                    && s.name == def.name
+                    && s.qualified_name == def.qualified_name
+                    && s.kind == def.kind
+                    && s.line == def.line
+                    && s.col == def.col
+            });
+            if matched {
+                Ok((canon, def.line as usize, def.col as usize))
+            } else {
+                Err(format!("'{}' at {}:{} moved or disappeared", def.name, def.rel_path, def.line + 1))
+            }
+        }
+        JumpValidationKind::CallSite { caller, callee_name, edge_kind, qualifier, lang } => {
+            let extracted = extract_for_revalidation(*lang, &bytes, &target.rel_path, callee_name, macro_rules)?;
+            let matched = extracted.calls.iter().any(|c| {
+                c.line == target.line
+                    && c.col == target.col
+                    && c.callee == *callee_name
+                    && c.qualifier == *qualifier
+                    && edge_kind_matches(c.kind, *edge_kind)
+                    && match (caller, c.enclosing) {
+                        (Some(def), Some(idx)) => extracted.symbols.get(idx as usize).is_some_and(|s| {
+                            !s.is_declaration
+                                && s.name == def.name
+                                && s.qualified_name == def.qualified_name
+                                && s.kind == def.kind
+                                && s.line == def.line
+                                && s.col == def.col
+                        }),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            });
+            if matched {
+                Ok((canon, target.line as usize, target.col as usize))
+            } else {
+                Err(format!(
+                    "call site '{}' at {}:{} moved or disappeared",
+                    callee_name,
+                    target.rel_path,
+                    target.line + 1
+                ))
+            }
+        }
     }
 }
 
@@ -1698,7 +2555,7 @@ fn build_graph_hybrid(
     lsp_client: Option<&crate::lsp::client::LspClient>,
     cursor_ctx: Option<(PathBuf, usize, usize, String)>,
     timeout: std::time::Duration,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Graph, String> {
     if let (GraphRequest::CallGraph { lang, dir, depth, expanded, rel_path, line, col, opts, .. }, Some(client)) =
         (request, lsp_client)

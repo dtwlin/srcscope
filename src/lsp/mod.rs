@@ -1116,6 +1116,7 @@ pub fn build_lsp_call_graph(
         exact_server: (!incomplete).then_some(client.id().name()),
         deepened: HashSet::new(),
         collapsed: HashSet::new(),
+        entry_paths: None,
     }))
 }
 

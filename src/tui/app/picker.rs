@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use super::graph::GraphCanvasState;
 use super::{App, AppEvent, Focus, HitTarget, Level, Overlay};
 use crate::index::arena;
 use crate::nav::buffer::SourceBuffer;
@@ -20,7 +21,20 @@ pub struct PickItem {
     pub link_dest: Option<String>,
     /// Index into `App::entries.displayed` when this row belongs to `PickerKind::EntryPoints`.
     pub entry_idx: Option<usize>,
+    /// Index into `EntryHop::sites` when this row belongs to `PickerKind::CallSites`.
+    pub site_idx: Option<usize>,
     pub matches: Vec<usize>,
+}
+
+/// Ownership and restore context for `PickerKind::CallSites`.
+#[derive(Clone, Debug)]
+pub struct CallSitePickerCtx {
+    pub owner_token: u64,
+    pub graph_req: u64,
+    pub route_idx: usize,
+    pub hop_idx: usize,
+    pub prior_canvas: Option<GraphCanvasState>,
+    pub prior_focus: Focus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +46,7 @@ pub enum PickerKind {
     Themes,
     MarkdownLinks,
     EntryPoints,
+    CallSites,
 }
 
 pub struct Picker {
@@ -45,6 +60,7 @@ pub struct Picker {
     pub busy: bool,
     pub preview_scroll: isize,
     pub original_theme: Option<String>,
+    pub call_site_ctx: Option<CallSitePickerCtx>,
 }
 
 /// The file shown in the picker's preview pane.
@@ -149,6 +165,7 @@ impl App {
                         theme: None,
                         link_dest: None,
                         entry_idx: None,
+                        site_idx: None,
                         matches: Vec::new(),
                     })
                     .collect();
@@ -168,6 +185,7 @@ impl App {
                             theme: Some(t),
                             link_dest: None,
                             entry_idx: None,
+                            site_idx: None,
                             matches: Vec::new(),
                         }
                     })
@@ -200,13 +218,14 @@ impl App {
                             theme: None,
                             link_dest: Some(e.dest.clone()),
                             entry_idx: None,
+                            site_idx: None,
                             matches: Vec::new(),
                         }
                     })
                     .collect();
                 (format!("Links ({})", items.len()), items)
             }
-            PickerKind::Definitions | PickerKind::EntryPoints => return,
+            PickerKind::Definitions | PickerKind::EntryPoints | PickerKind::CallSites => return,
         };
         let original_theme = (kind == PickerKind::Themes).then(|| self.theme.name.clone());
         self.overlay = Some(Overlay::Picker(Picker {
@@ -220,6 +239,7 @@ impl App {
             busy: false,
             preview_scroll: 0,
             original_theme,
+            call_site_ctx: None,
         }));
         if kind == PickerKind::Symbols && self.arena.live_symbols() == 0 {
             let msg = if self.indexing() {
@@ -245,6 +265,7 @@ impl App {
                     theme: None,
                     link_dest: None,
                     entry_idx: None,
+                    site_idx: None,
                     matches: Vec::new(),
                 });
             }
@@ -291,6 +312,7 @@ impl App {
                                     theme: None,
                                     link_dest: None,
                                     entry_idx: None,
+                                    site_idx: None,
                                 }
                             })
                             .collect();
@@ -320,6 +342,7 @@ impl App {
                                     theme: None,
                                     link_dest: None,
                                     entry_idx: None,
+                                    site_idx: None,
                                 })
                             })
                             .collect();
@@ -371,7 +394,11 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('c') if key.code == KeyCode::Esc || ctrl => {
                 let orig = p.original_theme.clone();
-                self.overlay = None;
+                let ctx = p.call_site_ctx.clone();
+                self.overlay = ctx.as_ref().and_then(|c| c.prior_canvas).map(Overlay::GraphCanvas);
+                if let Some(c) = ctx {
+                    self.focus = c.prior_focus;
+                }
                 if let Some(t) = orig {
                     let (theme, _) = self.resolve_theme(&t);
                     self.theme = theme;
@@ -431,6 +458,10 @@ impl App {
     pub(super) fn picker_accept(&mut self) {
         let Some(Overlay::Picker(p)) = self.overlay.take() else { return };
         let Some(item) = p.items.get(p.sel).cloned() else {
+            if let Some(ctx) = p.call_site_ctx {
+                self.overlay = ctx.prior_canvas.map(Overlay::GraphCanvas);
+                self.focus = ctx.prior_focus;
+            }
             if let Some(orig) = p.original_theme {
                 self.theme = self.resolve_theme(&orig).0;
                 self.theme_gen += 1;
@@ -448,6 +479,12 @@ impl App {
         }
         if p.kind == PickerKind::EntryPoints {
             self.accept_entry_picker_item(&item);
+            return;
+        }
+        if p.kind == PickerKind::CallSites {
+            if let Some(ctx) = p.call_site_ctx {
+                self.accept_call_site_picker_item(&ctx, &item);
+            }
             return;
         }
         if let Some(path) = item.path {

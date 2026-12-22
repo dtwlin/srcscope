@@ -545,6 +545,7 @@ impl App {
                 theme: None,
                 link_dest: None,
                 entry_idx: None,
+                site_idx: None,
                 matches: Vec::new(),
             })
             .collect();
@@ -559,6 +560,7 @@ impl App {
             busy: false,
             preview_scroll: 0,
             original_theme: None,
+            call_site_ctx: None,
         }));
     }
 
@@ -653,6 +655,7 @@ impl App {
                         theme: None,
                         link_dest: None,
                         entry_idx: None,
+                        site_idx: None,
                         matches: Vec::new(),
                     })
                     .collect::<Vec<_>>();
@@ -667,6 +670,7 @@ impl App {
                     busy: false,
                     preview_scroll: 0,
                     original_theme: None,
+                    call_site_ctx: None,
                 }));
             }
         }

@@ -107,6 +107,20 @@ pub enum HitTarget {
         pan_x: usize,
         pan_y: usize,
     },
+    /// Clickable previous-route arrow (`‹`) in the Entry Path status bar.
+    GraphRoutePrev {
+        full_screen: bool,
+    },
+    /// Clickable next-route arrow (`›`) in the Entry Path status bar.
+    GraphRouteNext {
+        full_screen: bool,
+    },
+    /// Clickable multi-site count badge (`[N sites (o)]`) on an Entry Path tree row.
+    GraphHopSites {
+        route_idx: usize,
+        hop_idx: usize,
+        full_screen: bool,
+    },
     ContextMenuFrame,
     ContextMenuList {
         first: usize,
@@ -325,6 +339,7 @@ impl App {
                 t @ (Tab::CallGraph | Tab::Uml) => {
                     let pane = self.drawer.graph_mut(t);
                     pane.sel = step(pane.sel, delta, pane.rows.len());
+                    pane.sync_active_route_from_tree_sel();
                 }
                 Tab::Commit => self.scroll_commit_lines(delta, None),
             },
@@ -529,7 +544,9 @@ impl App {
                     Tab::CallGraph | Tab::Uml => {
                         let len = self.drawer.graph(active).rows.len();
                         if i < len {
-                            self.drawer.graph_mut(active).sel = i;
+                            let pane = self.drawer.graph_mut(active);
+                            pane.sel = i;
+                            pane.sync_active_route_from_tree_sel();
                             self.open_selected_graph_row(active, false);
                         }
                     }
@@ -555,6 +572,29 @@ impl App {
             HitTarget::GraphCanvas { tab, pan_x, pan_y, .. } => {
                 self.focus = Focus::Drawer;
                 self.click_graph_canvas(tab, r.rect, pan_x, pan_y, x, y, mods, None);
+            }
+            HitTarget::GraphRoutePrev { .. } => {
+                self.focus = Focus::Drawer;
+                self.select_entry_route(-1);
+            }
+            HitTarget::GraphRouteNext { .. } => {
+                self.focus = Focus::Drawer;
+                self.select_entry_route(1);
+            }
+            HitTarget::GraphHopSites { route_idx, hop_idx, .. } => {
+                self.focus = Focus::Drawer;
+                if let Some(pos) = self
+                    .drawer
+                    .call_graph
+                    .rows
+                    .iter()
+                    .position(|row| row.route_idx == Some(route_idx) && row.hop_idx == Some(hop_idx))
+                {
+                    let pane = &mut self.drawer.call_graph;
+                    pane.sel = pos;
+                    pane.sync_active_route_from_tree_sel();
+                }
+                self.open_call_site_chooser(route_idx, hop_idx, None);
             }
             HitTarget::PickerFrame
             | HitTarget::PickerList { .. }
@@ -756,14 +796,36 @@ impl App {
             MouseEventKind::ScrollDown => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = step(p.sel, WHEEL_LINES, p.rows.len());
+                p.sync_active_route_from_tree_sel();
             }
             MouseEventKind::ScrollUp => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = step(p.sel, -WHEEL_LINES, p.rows.len());
+                p.sync_active_route_from_tree_sel();
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(r) = hit {
                     match r.target {
+                        HitTarget::GraphRoutePrev { .. } if tab == Tab::CallGraph => {
+                            self.select_entry_route(-1);
+                        }
+                        HitTarget::GraphRouteNext { .. } if tab == Tab::CallGraph => {
+                            self.select_entry_route(1);
+                        }
+                        HitTarget::GraphHopSites { route_idx, hop_idx, .. } if tab == Tab::CallGraph => {
+                            if let Some(pos) = self
+                                .drawer
+                                .call_graph
+                                .rows
+                                .iter()
+                                .position(|row| row.route_idx == Some(route_idx) && row.hop_idx == Some(hop_idx))
+                            {
+                                let pane = &mut self.drawer.call_graph;
+                                pane.sel = pos;
+                                pane.sync_active_route_from_tree_sel();
+                            }
+                            self.open_call_site_chooser(route_idx, hop_idx, Some(state));
+                        }
                         HitTarget::GraphCanvas { tab: ht, pan_x, pan_y, .. } => {
                             self.click_graph_canvas(
                                 ht,
@@ -779,7 +841,9 @@ impl App {
                         HitTarget::DrawerList { first } if !in_canvas => {
                             let i = first + r.row(ev.row);
                             if i < self.drawer.graph(tab).rows.len() {
-                                self.drawer.graph_mut(tab).sel = i;
+                                let pane = self.drawer.graph_mut(tab);
+                                pane.sel = i;
+                                pane.sync_active_route_from_tree_sel();
                                 self.open_selected_graph_row_with_overlay(tab, true, Some(state));
                             }
                         }
@@ -863,9 +927,31 @@ impl App {
                         let pane = self.drawer.graph_mut(active);
                         if i < pane.rows.len() {
                             pane.sel = i;
+                            pane.sync_active_route_from_tree_sel();
                         }
                     }
                     Tab::Commit => {}
+                }
+            }
+            HitTarget::GraphHopSites { route_idx, hop_idx, .. } => {
+                if prior_canvas.is_none() {
+                    self.focus = Focus::Drawer;
+                }
+                if let Some(pos) = self
+                    .drawer
+                    .call_graph
+                    .rows
+                    .iter()
+                    .position(|row| row.route_idx == Some(route_idx) && row.hop_idx == Some(hop_idx))
+                {
+                    let pane = &mut self.drawer.call_graph;
+                    pane.sel = pos;
+                    pane.sync_active_route_from_tree_sel();
+                }
+            }
+            HitTarget::GraphRoutePrev { .. } | HitTarget::GraphRouteNext { .. } => {
+                if prior_canvas.is_none() {
+                    self.focus = Focus::Drawer;
                 }
             }
             HitTarget::GraphCanvas { tab, full_screen, pan_x, pan_y } => {
@@ -885,9 +971,18 @@ impl App {
             _ => {}
         }
         let target_for_menu = match r.target {
-            HitTarget::DrawerList { .. } | HitTarget::DrawerFrame if prior_canvas.is_some() => {
+            HitTarget::DrawerList { .. }
+            | HitTarget::DrawerFrame
+            | HitTarget::GraphRoutePrev { .. }
+            | HitTarget::GraphRouteNext { .. }
+            | HitTarget::GraphHopSites { .. }
+                if prior_canvas.is_some() =>
+            {
                 let tab = prior_canvas.unwrap().tab;
                 HitTarget::GraphCanvas { tab, full_screen: true, pan_x: 0, pan_y: 0 }
+            }
+            HitTarget::GraphRoutePrev { .. } | HitTarget::GraphRouteNext { .. } | HitTarget::GraphHopSites { .. } => {
+                HitTarget::DrawerFrame
             }
             other => other,
         };

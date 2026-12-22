@@ -1128,6 +1128,200 @@ impl IndexReader {
         let mut stmt = conn.prepare_cached(&sql)?;
         collect_type_relations(&mut stmt, params![target_type, limit])
     }
+
+    /// Borrows one pooled SQLite reader connection pinned to a consistent WAL read snapshot
+    /// with progress-handler cancellation. Never call other `IndexReader` methods while
+    /// holding a [`ReadSnapshot`] (to avoid holding one pooled reader while waiting for another).
+    pub fn snapshot(&self, cancel: &Arc<AtomicBool>) -> Result<Option<ReadSnapshot<'_>>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(interrupted_err());
+        }
+        let Some(mut conn) = self.pool.get()? else { return Ok(None) };
+        let c = cancel.clone();
+        conn.progress_handler(1024, Some(move || c.load(Ordering::Relaxed)))?;
+        if let Err(e) = conn.execute_batch("BEGIN DEFERRED;") {
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
+            return Err(e.into());
+        }
+        // Acquire the WAL read snapshot immediately via a lightweight table probe so all
+        // subsequent queries inside this snapshot see one frozen point-in-time view.
+        if let Err(e) = conn.query_row("SELECT id FROM files LIMIT 1", [], |r| r.get::<_, i64>(0)).optional() {
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
+            if conn.execute_batch("ROLLBACK").is_err() || !conn.is_autocommit() {
+                conn.retire = true;
+            }
+            return Err(e.into());
+        }
+        Ok(Some(ReadSnapshot { conn, cancel: cancel.clone() }))
+    }
+}
+
+/// Consistent point-in-time read transaction on a single pooled WAL reader connection.
+pub struct ReadSnapshot<'a> {
+    conn: PooledConn<'a>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+        if self.conn.execute_batch("ROLLBACK").is_err() || !self.conn.is_autocommit() {
+            self.conn.retire = true;
+        }
+    }
+}
+
+impl ReadSnapshot<'_> {
+    fn check_cancel(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) { Err(interrupted_err()) } else { Ok(()) }
+    }
+
+    pub fn symbol_by_id(&self, id: i64) -> Result<Option<StoredSymbol>> {
+        self.check_cancel()?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?1"
+        ))?;
+        Ok(stmt.query_row(params![id], |r| row_to_symbol(r, 0)).optional()?.flatten())
+    }
+
+    pub fn symbols_by_name_in_file(&self, rel_path: &str, name: &str) -> Result<Vec<StoredSymbol>> {
+        self.check_cancel()?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.rel_path = ?1 AND s.name = ?2
+             ORDER BY s.is_declaration ASC, s.line, s.col, s.id"
+        ))?;
+        let rows = stmt.query_map(params![rel_path, name], |r| row_to_symbol(r, 0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(sym) = row? {
+                out.push(sym);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Innermost non-declaration Function/Method/Label enclosing `line` (0-based) in `rel_path`.
+    pub fn enclosing_entry_symbol(&self, rel_path: &str, line: u32) -> Result<Option<StoredSymbol>> {
+        self.check_cancel()?;
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.rel_path = ?1
+               AND s.is_declaration = 0
+               AND s.kind IN (1, 2, 8)
+               AND s.start_line <= ?2
+               AND s.end_line >= ?2
+             ORDER BY (s.end_line - s.start_line) ASC, s.line DESC, s.col DESC, s.id DESC
+             LIMIT 1"
+        ))?;
+        Ok(stmt.query_row(params![rel_path, line], |r| row_to_symbol(r, 0)).optional()?.flatten())
+    }
+
+    /// Callable symbols (`Function`, `Method`, `Macro`, `Label`) matching `name` in languages
+    /// compatible with `lang`, optionally filtered by `owner_type` and `defs_only` (`!is_declaration`),
+    /// returning `(rows_up_to_limit, truncated)`.
+    pub fn callable_symbols_by_name(
+        &self,
+        name: &str,
+        owner_type: Option<&str>,
+        defs_only: bool,
+        lang: LanguageId,
+        limit: usize,
+    ) -> Result<(Vec<StoredSymbol>, bool)> {
+        self.check_cancel()?;
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let decl_clause = if defs_only { " AND s.is_declaration = 0" } else { "" };
+        let owner_clause = if owner_type.is_some() { " AND s.owner_type = ?3" } else { "" };
+        let sql = format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1
+               AND s.kind IN (1, 2, 7, 8)
+               AND f.lang IN ({}){decl_clause}{owner_clause}
+             ORDER BY s.is_declaration ASC, f.rel_path, s.line, s.col, s.id
+             LIMIT ?2",
+            lang_in_clause(lang)
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        let mut collect = |row: rusqlite::Result<Option<StoredSymbol>>| -> rusqlite::Result<bool> {
+            if let Some(sym) = row? {
+                if out.len() >= limit {
+                    truncated = true;
+                    return Ok(false);
+                }
+                out.push(sym);
+            }
+            Ok(true)
+        };
+        if let Some(owner) = owner_type {
+            let rows = stmt.query_map(params![name, fetch, owner], |r| row_to_symbol(r, 0))?;
+            for row in rows {
+                if !collect(row)? {
+                    break;
+                }
+            }
+        } else {
+            let rows = stmt.query_map(params![name, fetch], |r| row_to_symbol(r, 0))?;
+            for row in rows {
+                if !collect(row)? {
+                    break;
+                }
+            }
+        }
+        Ok((out, truncated))
+    }
+
+    /// Reads one ordered page of incoming call/branch sites to `callee` across languages
+    /// compatible with `lang`. Returns `(page_rows, has_more)`.
+    pub fn incoming_calls_page(
+        &self,
+        callee: &str,
+        lang: LanguageId,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<IncomingCall>, bool)> {
+        self.check_cancel()?;
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let off = i64::try_from(offset).unwrap_or(i64::MAX);
+        let sql = format!(
+            "SELECT ef.rel_path, ef.lang, e.line, e.col, e.qualifier, e.edge_kind,
+                    s.id, s.file_id, f.rel_path, f.lang, s.name, s.qualified_name, s.owner_type,
+                    s.kind, s.visibility, s.is_declaration, s.line, s.col, s.start_line, s.end_line,
+                    s.signature, s.parent_symbol_id
+             FROM call_edges e
+             JOIN files ef ON ef.id = e.file_id
+             LEFT JOIN symbols s ON s.id = e.enclosing_symbol_id
+             LEFT JOIN files f ON f.id = s.file_id
+             WHERE e.callee_name = ?1 AND e.edge_kind IN (1, 2) AND ef.lang IN ({})
+             ORDER BY ef.rel_path, e.line, e.col, e.id
+             LIMIT ?2 OFFSET ?3",
+            lang_in_clause(lang)
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![callee, fetch, off], |r| {
+            let rel_path: String = r.get(0)?;
+            let call_lang = LanguageId::from_u8(r.get::<_, i64>(1)? as u8);
+            let line = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+            let col = u32::try_from(r.get::<_, i64>(3)?).unwrap_or(0);
+            let qualifier: Option<String> = r.get(4)?;
+            let kind_raw: i64 = r.get(5)?;
+            let caller = if r.get::<_, Option<i64>>(6)?.is_some() { row_to_symbol(r, 6)? } else { None };
+            Ok((rel_path, call_lang, line, col, qualifier, kind_raw, caller))
+        })?;
+        let mut out = Vec::new();
+        let mut has_more = false;
+        for row in rows {
+            let (rel_path, call_lang, line, col, qualifier, kind_raw, caller) = row?;
+            let Some(kind) = u8::try_from(kind_raw).ok().and_then(EdgeKind::from_u8) else { continue };
+            if out.len() >= limit {
+                has_more = true;
+                break;
+            }
+            out.push(IncomingCall { rel_path, lang: call_lang, line, col, qualifier, kind, caller });
+        }
+        Ok((out, has_more))
+    }
 }
 
 fn collect_type_relations(
@@ -1896,5 +2090,96 @@ mod tests {
         cancel.store(true, Ordering::Relaxed);
         let err = reader.call_root_candidates(2, 4000, 50, &cancel).unwrap_err();
         assert!(is_interrupted_sqlite_error(&err), "{err:#}");
+    }
+
+    #[test]
+    fn read_snapshot_pages_incoming_calls_and_isolates_writes() {
+        use crate::model::ExtractedCall;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        let mut w = store.writer().unwrap();
+
+        let mk_fn = |name: &str, line: u32, end_line: u32| crate::model::ExtractedSymbol {
+            name: name.into(),
+            qualified_name: name.into(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            is_declaration: false,
+            owner_type: None,
+            line,
+            col: 0,
+            start_line: line,
+            end_line,
+            signature: format!("void {name}()"),
+            parent: None,
+        };
+        let calls: Vec<ExtractedCall> = (0..5u32)
+            .map(|i| ExtractedCall {
+                callee: "target".into(),
+                qualifier: None,
+                line: 2 + i,
+                col: 4,
+                kind: EdgeKind::Call,
+                enclosing: Some(0),
+            })
+            .collect();
+        w.write_batch(&[IndexedFile {
+            rel_path: "src/app.c".into(),
+            lang: LanguageId::C,
+            stamp: DiskStamp { mtime_ns: 1, size: 100 },
+            line_count: 30,
+            extract: FileExtract {
+                symbols: vec![mk_fn("caller", 1, 12), mk_fn("target", 15, 20)],
+                calls,
+                ..Default::default()
+            },
+        }])
+        .unwrap();
+        w.finish().unwrap();
+
+        let reader = store.reader();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let snap = reader.snapshot(&cancel).unwrap().unwrap();
+
+        // Concurrent write committed after `snap` opened must not alter `snap`'s view.
+        let mut w2 = store.writer().unwrap();
+        w2.write_batch(&[IndexedFile {
+            rel_path: "src/extra.c".into(),
+            lang: LanguageId::C,
+            stamp: DiskStamp { mtime_ns: 2, size: 50 },
+            line_count: 10,
+            extract: FileExtract {
+                symbols: vec![mk_fn("late_caller", 1, 5)],
+                calls: vec![ExtractedCall {
+                    callee: "target".into(),
+                    qualifier: None,
+                    line: 2,
+                    col: 4,
+                    kind: EdgeKind::Call,
+                    enclosing: Some(0),
+                }],
+                ..Default::default()
+            },
+        }])
+        .unwrap();
+        w2.finish().unwrap();
+
+        let (p1, more1) = snap.incoming_calls_page("target", LanguageId::C, 2, 0).unwrap();
+        assert_eq!(p1.len(), 2);
+        assert!(more1);
+        let (p2, more2) = snap.incoming_calls_page("target", LanguageId::C, 2, 2).unwrap();
+        assert_eq!(p2.len(), 2);
+        assert!(more2);
+        let (p3, more3) = snap.incoming_calls_page("target", LanguageId::C, 2, 4).unwrap();
+        assert_eq!(p3.len(), 1);
+        assert!(!more3, "snapshot must stay isolated from writes committed after BEGIN");
+        drop(snap);
+
+        // Fresh snapshot sees the new caller.
+        let snap2 = reader.snapshot(&cancel).unwrap().unwrap();
+        let (all, more) = snap2.incoming_calls_page("target", LanguageId::C, 10, 0).unwrap();
+        assert_eq!(all.len(), 6);
+        assert!(!more);
     }
 }

@@ -74,6 +74,14 @@ pub enum MenuCommand {
     GraphToggleNoise,
     /// Rebuild the active graph with its saved request and options.
     GraphRefresh(Tab),
+    /// Switch Entry Path route (`-1` previous, `+1` next).
+    GraphRouteStep(isize),
+    /// Open the Call-Site Chooser for the active Entry Path hop.
+    GraphChooseCallSite { full_screen: bool },
+    /// Pre-fill `:export-routes mermaid ` in the command prompt.
+    GraphExportAllRoutesPrompt,
+    /// Copy all Entry Path routes to clipboard in the chosen format.
+    GraphYankAllRoutes(ExportFormat),
     /// Close the currently focused/targeted pane or overlay.
     CloseTarget(CloseKind),
 }
@@ -261,6 +269,7 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 } else {
                     item("Pin as entry point", ":entry-pin", MenuCommand::EntryPin)
                 },
+                act("Path from entry point", "g p", Action::EntryPath),
             ]);
             ("Code", v)
         }
@@ -434,6 +443,19 @@ fn graph_menu(app: &App, tab: Tab, full_screen: bool) -> (&'static str, Vec<Menu
             MenuCommand::GraphToggleNoise,
         ));
         v.push(item("Refresh graph", "R", MenuCommand::GraphRefresh(tab)));
+        if app.drawer.call_graph.is_entry_path() {
+            let in_canvas = app.graph_is_canvas_active(Tab::CallGraph, full_screen);
+            v.push(MenuEntry::Separator);
+            if app.drawer.call_graph.active_entry_hop_has_multiple_sites(in_canvas) {
+                v.push(item("Choose call site", "o", MenuCommand::GraphChooseCallSite { full_screen }));
+            }
+            if app.drawer.call_graph.entry_route_count() > 1 {
+                v.push(item("Previous route", ",", MenuCommand::GraphRouteStep(-1)));
+                v.push(item("Next route", ".", MenuCommand::GraphRouteStep(1)));
+            }
+            v.push(item("Export all routes…", ":export-routes", MenuCommand::GraphExportAllRoutesPrompt));
+            v.push(item("Copy all routes (Mermaid)", "", MenuCommand::GraphYankAllRoutes(ExportFormat::Mermaid)));
+        }
     } else {
         v.push(MenuEntry::Separator);
         v.push(item("Refresh graph", "R", MenuCommand::GraphRefresh(tab)));
@@ -532,6 +554,12 @@ impl App {
                 | MenuCommand::GraphCycleUmlDetail
                 | MenuCommand::GraphYank { .. }
                 | MenuCommand::GraphExportPrompt
+                | MenuCommand::GraphToggleNoise
+                | MenuCommand::GraphRefresh(_)
+                | MenuCommand::GraphRouteStep(_)
+                | MenuCommand::GraphChooseCallSite { full_screen: true }
+                | MenuCommand::GraphExportAllRoutesPrompt
+                | MenuCommand::GraphYankAllRoutes(_)
         );
         if keep_canvas && let Some(c) = prior_canvas {
             self.overlay = Some(Overlay::GraphCanvas(c));
@@ -612,6 +640,12 @@ impl App {
             MenuCommand::GraphTogglePin => self.toggle_graph_pin(),
             MenuCommand::GraphToggleNoise => self.toggle_graph_noise(),
             MenuCommand::GraphRefresh(tab) => self.refresh_graph(tab),
+            MenuCommand::GraphRouteStep(delta) => self.select_entry_route(delta),
+            MenuCommand::GraphChooseCallSite { full_screen } => self.graph_expand_active(Tab::CallGraph, full_screen),
+            MenuCommand::GraphExportAllRoutesPrompt => {
+                self.prompt = Some(Prompt::with_text(PromptKind::Command, "export-routes mermaid ".into()));
+            }
+            MenuCommand::GraphYankAllRoutes(fmt) => self.yank_all_routes(fmt),
             MenuCommand::CloseTarget(kind) => match kind {
                 CloseKind::Sidebar => {
                     self.layout.sidebar = false;

@@ -788,3 +788,313 @@ fn stale_pinned_graph_revalidates_jumps_refreshes_and_ignores_late_events() {
     assert!(!h2.app.drawer.call_graph.pinned, "drawer pin must be session-only and not survive restart");
     h2.app.shutdown();
 }
+
+fn make_entry_path_workspace() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    write(&root, "Makefile", "bin_PROGRAMS = app\napp_SOURCES = src/main.c src/routes.c\n");
+    write(
+        &root,
+        "src/routes.c",
+        "void deep_target(void) {\n\
+             int x = 1;\n\
+         }\n\
+         void shared_tail(void) {\n\
+             deep_target();\n\
+         }\n\
+         void hop_a(void) {\n\
+             shared_tail();\n\
+             shared_tail();\n\
+             shared_tail();\n\
+         }\n\
+         void hop_b(void) { shared_tail(); }\n\
+         void hop_c(void) { shared_tail(); }\n\
+         void hop_d(void) { shared_tail(); }\n\
+         void hop_e(void) { shared_tail(); }\n\
+         void pin_multi(void) {\n\
+             hop_a();\n\
+             hop_b();\n\
+             hop_c();\n\
+             hop_d();\n\
+             hop_e();\n\
+         }\n",
+    );
+    write(
+        &root,
+        "src/main.c",
+        "void hop_b(void);\n\
+         int main(void) {\n\
+             hop_b();\n\
+             return 0;\n\
+         }\n",
+    );
+    write(&root, "README.md", "# Guide\n\nSome markdown text.\n");
+    (dir, root)
+}
+
+#[test]
+fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use srcscope::tui::app::{Focus, GraphViewMode, HitTarget, Overlay, PickerKind, Tab};
+
+    let (ws, root) = make_entry_path_workspace();
+    let data = tempfile::tempdir().unwrap();
+    let data_dir = data.path().to_path_buf();
+    let mut h =
+        Harness::open_with_data(Some(ws), root.clone(), None, data_dir, "src/routes.c", Config::default(), true);
+
+    // Pin `pin_multi` (line 15) so it generates 5 alternatives alongside production `main`.
+    h.app.open_path(&root.join("src/routes.c"), Some(srcscope::tui::view::Cursor::new(15, 5)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.command("entry-pin");
+
+    // Open `deep_target` (line 1) and run `g p` (first-use queued behind discovery -> single result set!).
+    h.app.open_path(&root.join("src/routes.c"), Some(srcscope::tui::view::Cursor::new(1, 4)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.keys("gp");
+    assert!(
+        h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.is_entry_path(), 15),
+        "Entry Path did not finish"
+    );
+    assert_eq!(h.app.drawer.call_graph.entry_route_count(), 5, "should deliver 5 routes together");
+    assert_eq!(h.app.drawer.call_graph.active_route, 0);
+
+    // Render narrow 60-col screen to confirm `Route 1/5` selector and `[3 sites (o)]` badge appear.
+    let screen = h.render();
+    assert!(screen.contains("Route 1/5"), "route selector must render:\n{screen}");
+    assert!(screen.contains("[3 sites (o)]"), "multi-site hop badge must render:\n{screen}");
+
+    // Switching routes with `.` and `,` (and clickable arrows) never jumps code!
+    let code_line_before = h.app.code.cur.line;
+    let code_path_before = h.app.code.buf.as_ref().unwrap().path.clone();
+    h.key(KeyCode::Char('.'));
+    assert_eq!(h.app.drawer.call_graph.active_route, 1);
+    assert_eq!(h.app.code.cur.line, code_line_before, "switching routes must never jump code");
+    assert_eq!(h.app.code.buf.as_ref().unwrap().path, code_path_before);
+
+    // Click the clickable `‹` arrow region to go back to Route 1/5.
+    let _ = h.render();
+    let prev_rect = h
+        .app
+        .hits
+        .iter()
+        .rev()
+        .find(|r| matches!(r.target, HitTarget::GraphRoutePrev { full_screen: false }))
+        .expect("clickable prev route arrow")
+        .rect;
+    h.app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: prev_rect.x,
+        row: prev_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(h.app.drawer.call_graph.active_route, 0);
+
+    // Open full-screen `Space G` 2D Canvas: must render ONLY the single active route (<= 13 cards,
+    // including `deep_target`, and ZERO nodes from other routes).
+    h.app.focus = Focus::Code;
+    h.key(KeyCode::Char(' '));
+    h.key(KeyCode::Char('G'));
+    assert!(matches!(h.app.overlay, Some(Overlay::GraphCanvas(_))));
+    let _ = h.render();
+    let lay = h.app.drawer.call_graph.canvas.as_ref().expect("canvas built");
+    let route0_len =
+        h.app.drawer.call_graph.graph.as_ref().unwrap().entry_paths.as_ref().unwrap().routes[0].node_ids.len();
+    assert_eq!(lay.boxes.len(), route0_len, "2D canvas must show exactly the 1 active complete route");
+    assert_eq!(lay.omitted_nodes, 0, "destination must never be omitted");
+    // Switch route inside full-screen `Space G` via `.` and back via `,`.
+    h.key(KeyCode::Char('.'));
+    assert_eq!(h.app.drawer.call_graph.active_route, 1);
+    h.key(KeyCode::Char(','));
+    assert_eq!(h.app.drawer.call_graph.active_route, 0);
+    h.key(KeyCode::Esc);
+    assert!(h.app.overlay.is_none());
+
+    // Multi-site hop (`hop_a -> shared_tail`, 3 sites at lines 7, 8, 9): default is first site (line 7).
+    let hop_row = h
+        .app
+        .drawer
+        .call_graph
+        .rows
+        .iter()
+        .position(|r| r.route_idx == Some(0) && r.site_count == 3)
+        .expect("3-site hop row on Route 1");
+    h.app.focus = Focus::Drawer;
+    h.app.drawer.call_graph.view_mode = GraphViewMode::Tree;
+    h.app.drawer.call_graph.sel = hop_row;
+    h.key(KeyCode::Char('s'));
+    assert_eq!(h.app.code.cur.line, 7, "default site jump must visit first site in source order");
+
+    // Open call-site chooser via `o`, verify preview & 3 items, cancel with `Esc` without jumping!
+    h.key(KeyCode::Char('o'));
+    assert!(
+        matches!(&h.app.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::CallSites && p.items.len() == 3)
+    );
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Esc);
+    assert!(h.app.overlay.is_none());
+    assert_eq!(h.app.code.cur.line, 7, "Esc from call-site chooser must not jump");
+
+    // Click `[3 sites (o)]` badge to open chooser, pick the 3rd site (line 9), verify jump & persistence!
+    let _ = h.render();
+    let badge_rect = h
+        .app
+        .hits
+        .iter()
+        .rev()
+        .find(|r| matches!(r.target, HitTarget::GraphHopSites { route_idx: 0, .. }))
+        .expect("clickable site badge")
+        .rect;
+    h.app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: badge_rect.x,
+        row: badge_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(&h.app.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::CallSites));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    assert!(h.app.overlay.is_none());
+    assert_eq!(h.app.code.cur.line, 9, "choosing 3rd site must jump to line 9");
+
+    // Pin the Entry Path and verify `]q` / `[q` wraps STRICTLY within active route 0 without switching routes!
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('p'));
+    assert!(h.app.drawer.call_graph.pinned);
+    h.app.focus = Focus::Code;
+    for _ in 0..8 {
+        h.keys("]q");
+        assert_eq!(h.app.focus, Focus::Code);
+        assert_eq!(h.app.drawer.call_graph.active_route, 0, "]q must wrap only within active route");
+        assert_eq!(h.app.drawer.call_graph.selected().and_then(|r| r.route_idx), Some(0));
+    }
+    for _ in 0..8 {
+        h.keys("[q");
+        assert_eq!(h.app.drawer.call_graph.active_route, 0, "[q must wrap only within active route");
+    }
+    // Verify the chosen 3rd site (line 9) is reused when stepping back onto `shared_tail`!
+    let mut saw_line_9 = false;
+    for _ in 0..5 {
+        h.keys("]q");
+        if h.app.code.cur.line == 9 {
+            saw_line_9 = true;
+        }
+    }
+    assert!(saw_line_9, "chosen 3rd site must be reused by ]q stepping");
+
+    // Export active route (`y` + `m`) vs `:export-routes mermaid` (all routes) + workspace confirmation freeze!
+    h.app.focus = Focus::Drawer;
+    h.keys("ym");
+    let active_mmd = h.app.clipboard_request.take().expect("active route copied");
+    assert!(active_mmd.contains("Route 1/5") && !active_mmd.contains("Route 2/5"), "{active_mmd}");
+    assert!(active_mmd.contains("src/routes.c:10"), "active export must reflect chosen 3rd site:\n{active_mmd}");
+
+    h.command("export-routes mermaid");
+    let all_mmd = h.app.clipboard_request.take().expect("all routes copied");
+    assert!(all_mmd.contains("Route 1/5") && all_mmd.contains("Route 5/5"), "{all_mmd}");
+    assert!(all_mmd.contains("r1_n") && all_mmd.contains("r2_n"), "route-local IDs required:\n{all_mmd}");
+
+    // ConfirmExport captures payload before confirmation: switching routes afterwards does not alter it.
+    let export_path = root.join("out.mmd");
+    h.command(&format!("export-graph mermaid {}", export_path.display()));
+    assert!(
+        matches!(&h.app.overlay, Some(Overlay::ConfirmExport(p)) if p.content.contains("Route 1/5") && !p.content.contains("Route 2/5"))
+    );
+    h.key(KeyCode::Char('n'));
+    assert!(h.app.overlay.is_none());
+    assert!(!export_path.exists());
+
+    // ConfirmExport for `:export-routes` captures all 5 routes before confirmation.
+    let all_export_path = root.join("all_routes.mmd");
+    h.command(&format!("export-routes mermaid {}", all_export_path.display()));
+    assert!(
+        matches!(&h.app.overlay, Some(Overlay::ConfirmExport(p)) if p.content.contains("Route 1/5") && p.content.contains("Route 5/5"))
+    );
+    h.key(KeyCode::Char('y'));
+    assert!(h.app.overlay.is_none());
+    let written = std::fs::read_to_string(&all_export_path).expect("all_routes.mmd written after confirmation");
+    assert!(written.contains("r1_n0") && written.contains("r5_n0"), "{written}");
+
+    // `[` and `]` drawer tab shortcuts stay unchanged.
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char(']'));
+    assert_eq!(h.app.drawer.active(), Tab::Uml);
+    h.key(KeyCode::Char('['));
+    assert_eq!(h.app.drawer.active(), Tab::CallGraph);
+
+    // Stale call-site jump revalidation: shift `hop_a` down by 4 lines, verify moved call site is blocked,
+    // then reload + refresh (`R`) clears stale and resets `chosen_sites`!
+    let orig = std::fs::read_to_string(root.join("src/routes.c")).unwrap();
+    let shifted = orig.replacen("void hop_a", "\n\n\n\nvoid hop_a", 1);
+    std::fs::write(root.join("src/routes.c"), shifted).unwrap();
+    h.app.drawer.call_graph.stale = true;
+    h.app.drawer.call_graph.sel = hop_row;
+    let cur_before = h.app.code.cur.line;
+    h.key(KeyCode::Char('s'));
+    assert!(
+        h.pump(|a| a.toast.as_ref().is_some_and(|t| t.text.contains("moved or disappeared")), 10),
+        "stale moved call site must be blocked without moving cursor"
+    );
+    assert_eq!(h.app.code.cur.line, cur_before);
+
+    let rev_before = h.app.index_content_rev;
+    h.app.open_path(&root.join("src/routes.c"), None, false);
+    h.app.reload_active(false);
+    assert!(h.pump(|a| a.index_content_rev > rev_before, 10));
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('R'));
+    assert!(h.pump(|a| !a.drawer.call_graph.busy && !a.drawer.call_graph.stale, 15));
+    assert!(h.app.drawer.call_graph.chosen_sites.is_empty(), "refresh must clear stale site choices");
+
+    // Unpin, open Markdown preview, and verify `g p` is rejected in Markdown preview!
+    h.key(KeyCode::Char('p'));
+    h.app.open_path(&root.join("README.md"), None, false);
+    assert!(h.app.is_markdown_preview());
+    h.app.focus = Focus::Code;
+    h.keys("gp");
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("raw view")),
+        "g p must be rejected in Markdown preview"
+    );
+    h.app.shutdown();
+}
+
+#[test]
+fn entry_path_ownership_waits_for_index_and_respects_pin_and_cancel() {
+    use srcscope::tui::app::Focus;
+
+    let (ws, root) = make_entry_path_workspace();
+    let data = tempfile::tempdir().unwrap();
+    let data_dir = data.path().to_path_buf();
+    // Open WITHOUT waiting for initial index so `g p` hits the `Waiting for index…` path!
+    let mut h =
+        Harness::open_with_data(Some(ws), root.clone(), None, data_dir, "src/routes.c", Config::default(), false);
+    h.app.open_path(&root.join("src/routes.c"), Some(srcscope::tui::view::Cursor::new(1, 4)), false);
+    h.keys("gp");
+    assert!(h.app.drawer.call_graph.busy, "g p before index completion must queue as busy");
+    // Once index & discovery finish, the queued single Entry Path search delivers results cleanly.
+    assert!(
+        h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.is_entry_path(), 20),
+        "queued g p did not finish after index completion"
+    );
+    assert!(h.app.drawer.call_graph.entry_route_count() >= 1);
+
+    // Pin Entry Path -> subsequent `g p` is blocked by pin guard.
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('p'));
+    h.app.focus = Focus::Code;
+    h.keys("gp");
+    assert!(h.app.toast.as_ref().is_some_and(|t| t.text.contains("pinned")));
+
+    // Unpin and cancel via Ctrl-c clears busy cleanly.
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('p'));
+    h.app.focus = Focus::Code;
+    h.keys("gp");
+    h.app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(!h.app.drawer.call_graph.busy);
+    h.app.shutdown();
+}

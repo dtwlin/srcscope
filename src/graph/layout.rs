@@ -752,6 +752,45 @@ fn build_card(
             clip_sanitized(&format!("[{} candidates — o]", node.candidates.len()), max_inner),
             CellStyle::BoxWarn,
         ));
+    } else if graph.kind == GraphKind::EntryPath {
+        if let Some(ep) = &graph.entry_paths
+            && let Some(route) = ep.routes.first()
+        {
+            if node.id == 0 {
+                if node.external {
+                    rows.push(CardRow::Text("[top-level]".into(), CellStyle::BoxDim));
+                } else if let Some(t) = &node.target {
+                    let base = t.rel_path.rsplit('/').next().unwrap_or(&t.rel_path);
+                    rows.push(CardRow::Text(
+                        clip_sanitized(&format!("{base}:{}", t.line + 1), max_inner),
+                        CellStyle::BoxDim,
+                    ));
+                }
+                let tag_style = if ep.is_fallback_roots { CellStyle::BoxWarn } else { CellStyle::BoxDim };
+                rows.push(CardRow::Text(clip_sanitized(&format!("[{}]", route.head_tag), max_inner), tag_style));
+            } else if let Some(hop) = route.hops.get(node.id - 1) {
+                if let Some(site) = hop.active_site(None) {
+                    let base = site.rel_path.rsplit('/').next().unwrap_or(&site.rel_path);
+                    rows.push(CardRow::Text(
+                        clip_sanitized(&format!("at {base}:{}", site.line + 1), max_inner),
+                        CellStyle::BoxDim,
+                    ));
+                    if site.ambiguous {
+                        rows.push(CardRow::Text("⚠ ambiguous".into(), CellStyle::BoxWarn));
+                    }
+                }
+                if hop.sites.len() > 1 {
+                    let plus = if hop.sites_truncated { "+" } else { "" };
+                    rows.push(CardRow::Text(
+                        clip_sanitized(&format!("[{}{plus} sites — o]", hop.sites.len()), max_inner),
+                        CellStyle::BoxWarn,
+                    ));
+                }
+            }
+        } else if let Some(t) = &node.target {
+            let base = t.rel_path.rsplit('/').next().unwrap_or(&t.rel_path);
+            rows.push(CardRow::Text(clip_sanitized(&format!("{base}:{}", t.line + 1), max_inner), CellStyle::BoxDim));
+        }
     } else if node.external {
         rows.push(CardRow::Text("[external]".into(), CellStyle::BoxDim));
     } else if !is_uml && let Some(t) = &node.target {
@@ -1071,6 +1110,7 @@ mod tests {
             exact_server: None,
             deepened: HashSet::new(),
             collapsed: HashSet::new(),
+            entry_paths: None,
         }
     }
 

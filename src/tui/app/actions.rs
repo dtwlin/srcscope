@@ -84,6 +84,7 @@ impl App {
                     | Action::Hover
                     | Action::SearchWord(_)
                     | Action::CallGraph
+                    | Action::EntryPath
                     | Action::UmlSymbol
                     | Action::ShowCommit
                     | Action::AiExplain
@@ -127,6 +128,7 @@ impl App {
             Action::ToggleHeader => self.toggle_header(),
             Action::References => self.find_references(),
             Action::CallGraph => self.open_call_graph(None),
+            Action::EntryPath => self.open_entry_path(),
             Action::UmlSymbol => self.open_uml_symbol(),
             Action::UmlFile => self.open_uml_file(),
             Action::GraphCanvas => self.open_graph_canvas(),
@@ -771,6 +773,7 @@ fn is_code_action(a: &Action) -> bool {
             | Action::ToggleHeader
             | Action::References
             | Action::CallGraph
+            | Action::EntryPath
             | Action::UmlSymbol
             | Action::ToggleBlame
             | Action::ToggleMarkdownPreview

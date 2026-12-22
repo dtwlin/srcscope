@@ -4,11 +4,13 @@
 //! edge carries heuristic provenance; ambiguous callees with multiple definitions are never
 //! silently collapsed to a single target.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::entry::{self, DefKey, FileDefMatch};
-use crate::index::store::{IndexReader, StoredSymbol, StoredTypeRelation};
+use crate::index::store::{IndexReader, ReadSnapshot, StoredSymbol, StoredTypeRelation, is_interrupted_sqlite_error};
 use crate::model::{EdgeKind, LanguageId, RelationKind, SymbolKind, Visibility};
 
 pub const MIN_DEPTH: usize = 1;
@@ -25,6 +27,122 @@ pub const MAX_NOISE_SCAN_SITES: usize = 512;
 /// Hard cap on flattened tree rows emitted by [`Graph::to_tree_rows`] to prevent
 /// exponential blowup on dense DAGs and mutually connected type graphs.
 pub const MAX_TREE_ROWS: usize = 4_096;
+
+/// Entry Path traversal and enumeration budgets.
+pub const ENTRY_PATH_MAX_HOPS: usize = 12;
+pub const ENTRY_PATH_MAX_ROUTES: usize = 5;
+pub const ENTRY_PATH_MAX_VISITED_DEFS: usize = 1_000;
+pub const ENTRY_PATH_MAX_CALLERS_PER_DEF: usize = 24;
+pub const ENTRY_PATH_SITE_PAGE_SIZE: usize = 128;
+pub const ENTRY_PATH_MAX_RAW_SITES_PER_DEF: usize = 512;
+pub const ENTRY_PATH_MAX_PATH_STATES: usize = 20_000;
+pub const ENTRY_PATH_MAX_CANDIDATE_ROUTES: usize = 512;
+pub const ENTRY_PATH_MAX_RETAINED_SITES: usize = 32_768;
+pub const ENTRY_PATH_CANDIDATE_LIMIT: usize = 16;
+
+/// Configurable budgets for Entry Path traversal (defaults match the `ENTRY_PATH_*` constants).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EntryPathBudgets {
+    pub max_hops: usize,
+    pub max_routes: usize,
+    pub max_visited_defs: usize,
+    pub max_callers_per_def: usize,
+    pub site_page_size: usize,
+    pub max_raw_sites_per_def: usize,
+    pub max_path_states: usize,
+    pub max_candidate_routes: usize,
+    pub max_retained_sites: usize,
+    pub candidate_lookup_limit: usize,
+}
+
+impl Default for EntryPathBudgets {
+    fn default() -> Self {
+        EntryPathBudgets {
+            max_hops: ENTRY_PATH_MAX_HOPS,
+            max_routes: ENTRY_PATH_MAX_ROUTES,
+            max_visited_defs: ENTRY_PATH_MAX_VISITED_DEFS,
+            max_callers_per_def: ENTRY_PATH_MAX_CALLERS_PER_DEF,
+            site_page_size: ENTRY_PATH_SITE_PAGE_SIZE,
+            max_raw_sites_per_def: ENTRY_PATH_MAX_RAW_SITES_PER_DEF,
+            max_path_states: ENTRY_PATH_MAX_PATH_STATES,
+            max_candidate_routes: ENTRY_PATH_MAX_CANDIDATE_ROUTES,
+            max_retained_sites: ENTRY_PATH_MAX_RETAINED_SITES,
+            candidate_lookup_limit: ENTRY_PATH_CANDIDATE_LIMIT,
+        }
+    }
+}
+
+/// Compact resolved entry-point descriptor passed into [`GraphRequest::EntryPath`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryKey {
+    pub def: DefKey,
+    /// Priority tier: `0` = Pin (incl. pinned tests), `1` = Linker/LinkFlag/Config,
+    /// `2` = Build target, `3` = Language name. Never the picker's absolute row index.
+    pub tier: u8,
+    /// Original picker order for deterministic tie-breaking within equal confidence/tier/hops.
+    pub picker_rank: usize,
+    /// Concise source tags label (e.g. `"pinned"`, `"cargo: app"`, `"ld: link.ld"`).
+    pub tag: String,
+}
+
+/// One concrete call/branch location along an Entry Path hop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallSiteInfo {
+    pub rel_path: String,
+    pub line: u32,
+    pub col: u32,
+    pub edge_kind: GraphEdgeKind,
+    pub qualifier: Option<String>,
+    /// Actual callee spelling at this call site (used for stale-jump revalidation).
+    pub callee_name: String,
+    /// True when candidate narrowing left multiple definitions or hit a lookup limit.
+    pub ambiguous: bool,
+}
+
+/// One directed hop (`caller_node -> callee_node`) inside an [`EntryRoute`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryHop {
+    pub caller_node: usize,
+    pub callee_node: usize,
+    /// Distinct call sites from `caller_node` to `callee_node` in source order (non-empty).
+    pub sites: Vec<CallSiteInfo>,
+    /// True when raw-site or retained-site limits prevented collecting every call site.
+    pub sites_truncated: bool,
+    /// True iff every retained site on this hop is ambiguous (used for route ranking).
+    pub ambiguous: bool,
+}
+
+impl EntryHop {
+    /// Returns the active site for `chosen` (defaulting to index 0, first in source order).
+    pub fn active_site(&self, chosen: Option<usize>) -> Option<&CallSiteInfo> {
+        chosen.and_then(|i| self.sites.get(i)).or_else(|| self.sites.first())
+    }
+}
+
+/// One complete static route from an entry (or fallback root) to the target definition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryRoute {
+    /// Node IDs in call order from head (`node_ids[0]`) to target (`*node_ids.last()`).
+    pub node_ids: Vec<usize>,
+    /// One hop per adjacent pair `(node_ids[i], node_ids[i + 1])`.
+    pub hops: Vec<EntryHop>,
+    /// Label describing the head source (e.g. `"pinned"`, `"cargo: app"`, `"no callers"`).
+    pub head_tag: String,
+    /// True iff any hop in `hops` has `hop.ambiguous == true`.
+    pub has_ambiguous_hop: bool,
+    /// Entry tier (`Some(0..=3)` for known entries, `None` for fallback roots).
+    pub entry_tier: Option<u8>,
+    pub picker_rank: usize,
+}
+
+/// Complete Entry Path payload attached to [`Graph`] when `kind == GraphKind::EntryPath`.
+#[derive(Clone, Debug)]
+pub struct EntryPathData {
+    pub target_node: usize,
+    pub routes: Vec<EntryRoute>,
+    pub partial_search: bool,
+    pub is_fallback_roots: bool,
+}
 
 const NOISE_EXACT: &[&str] = &[
     "trace", "debug", "info", "warn", "error", "log", "printf", "fprintf", "snprintf", "println", "eprintln", "print",
@@ -116,6 +234,7 @@ impl UmlDetail {
 pub enum GraphKind {
     CallGraph { dir: CallDir },
     Uml { detail: UmlDetail, file_scope: bool },
+    EntryPath,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -253,6 +372,8 @@ pub struct Graph {
     pub deepened: HashSet<usize>,
     /// Node IDs explicitly collapsed inside `depth` via `CallOpts::branch_overrides`.
     pub collapsed: HashSet<usize>,
+    /// Populated when `kind == GraphKind::EntryPath`.
+    pub entry_paths: Option<EntryPathData>,
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +408,13 @@ pub enum GraphRequest {
         depth: usize,
         expanded: HashSet<usize>,
     },
+    EntryPath {
+        strict_target: Option<DefKey>,
+        rel_path: String,
+        line: u32,
+        lang: LanguageId,
+        entries: Vec<EntryKey>,
+    },
 }
 
 /// Visual styling class for one flattened row in the Compact Unicode Tree view.
@@ -316,10 +444,20 @@ pub struct GraphRow {
     pub depth: usize,
     /// Stable ancestor chain of `(rel_path, qualified_name)` keys identifying this row across rebuilds.
     pub branch_path: Vec<(String, String)>,
+    /// Entry Path route index (`Some(r)` when this row belongs to route `r`).
+    pub route_idx: Option<usize>,
+    /// Entry Path hop index within `route_idx` (`None` for the route header/head row).
+    pub hop_idx: Option<usize>,
+    /// Number of aggregated call sites on this Entry Path hop (`> 1` shows clickable chooser badge).
+    pub site_count: usize,
+    /// True when this hop's call-site list hit a scan/retained-site limit.
+    pub sites_truncated: bool,
+    /// True when the active site (or entire hop) is ambiguous.
+    pub ambiguous_hop: bool,
 }
 
 /// Dispatches a [`GraphRequest`] against `reader`.
-pub fn build(reader: &IndexReader, req: &GraphRequest, cancel: &AtomicBool) -> Result<Graph, String> {
+pub fn build(reader: &IndexReader, req: &GraphRequest, cancel: &Arc<AtomicBool>) -> Result<Graph, String> {
     match req {
         GraphRequest::CallGraph { name, rel_path, line, lang, symbol_id, dir, depth, expanded, opts, .. } => {
             build_call_graph(reader, name, rel_path, *line, *lang, *symbol_id, *dir, *depth, expanded, opts, cancel)
@@ -330,6 +468,16 @@ pub fn build(reader: &IndexReader, req: &GraphRequest, cancel: &AtomicBool) -> R
         GraphRequest::UmlFile { rel_path, lang, detail, depth, expanded } => {
             build_uml_file(reader, rel_path, *lang, *detail, *depth, expanded, cancel)
         }
+        GraphRequest::EntryPath { strict_target, rel_path, line, lang, entries } => build_entry_path_with_budgets(
+            reader,
+            strict_target.as_ref(),
+            rel_path,
+            *line,
+            *lang,
+            entries,
+            EntryPathBudgets::default(),
+            cancel,
+        ),
     }
 }
 
@@ -854,6 +1002,7 @@ fn build_call_graph(
         exact_server: None,
         deepened,
         collapsed,
+        entry_paths: None,
     })
 }
 
@@ -1039,6 +1188,7 @@ fn build_uml_from_roots(
         exact_server: None,
         deepened: HashSet::new(),
         collapsed: HashSet::new(),
+        entry_paths: None,
     })
 }
 
@@ -1124,13 +1274,1260 @@ fn resolve_type_node(
     }
 }
 
+// ----- Entry Path: Bounded Multi-Route Static Search -----------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RouteKeyElem {
+    Def(DefKey),
+    TopLevel { rel_path: String, line: u32, col: u32 },
+}
+
+enum RevNode {
+    Def(StoredSymbol),
+    TopLevel { rel_path: String, line: u32, col: u32, lang: LanguageId },
+}
+
+impl RevNode {
+    fn key_elem(&self) -> RouteKeyElem {
+        match self {
+            RevNode::Def(s) => RouteKeyElem::Def(DefKey::from_stored(s)),
+            RevNode::TopLevel { rel_path, line, col, .. } => {
+                RouteKeyElem::TopLevel { rel_path: rel_path.clone(), line: *line, col: *col }
+            }
+        }
+    }
+
+    fn to_graph_node(&self, id: usize) -> GraphNode {
+        match self {
+            RevNode::Def(s) => GraphNode {
+                id,
+                symbol_id: Some(s.id),
+                name: s.name.clone(),
+                qualified_name: s.qualified_name.clone(),
+                kind: s.kind,
+                visibility: s.visibility,
+                lang: s.lang,
+                target: Some(NodeTarget {
+                    rel_path: s.rel_path.clone(),
+                    line: s.line,
+                    col: s.col,
+                    symbol_id: Some(s.id),
+                }),
+                fields: Vec::new(),
+                methods: Vec::new(),
+                candidates: Vec::new(),
+                external: false,
+            },
+            RevNode::TopLevel { rel_path, line, col, lang } => {
+                let label = format!("{rel_path}:{}", u64::from(*line) + 1);
+                GraphNode {
+                    id,
+                    symbol_id: None,
+                    name: label.clone(),
+                    qualified_name: label,
+                    kind: SymbolKind::Module,
+                    visibility: Visibility::Unknown,
+                    lang: *lang,
+                    target: Some(NodeTarget { rel_path: rel_path.clone(), line: *line, col: *col, symbol_id: None }),
+                    fields: Vec::new(),
+                    methods: Vec::new(),
+                    candidates: Vec::new(),
+                    external: true,
+                }
+            }
+        }
+    }
+}
+
+struct RevEdge {
+    caller: usize,
+    callee: usize,
+    sites: Vec<CallSiteInfo>,
+    sites_truncated: bool,
+    hop_ambiguous: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedEntryHead {
+    tier: u8,
+    picker_rank: usize,
+    tag: String,
+    is_entry: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SiteVerdict {
+    Reject,
+    Accept { ambiguous: bool },
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ResolveCacheKey {
+    caller_rel: String,
+    call_lang: LanguageId,
+    callee_spelling: String,
+    qualifier: Option<String>,
+    callee_sym_id: i64,
+}
+
+/// Resolves whether a recorded call site `(caller_rel, call_lang, callee_spelling, qualifier)`
+/// can target `callee_sym`, applying the same forward-graph narrowing rules (definitions over
+/// declarations, statically typed `owner_type` narrowing, same-file private symbols, native
+/// file-local privacy, and truncation-aware ambiguity detection).
+#[allow(clippy::too_many_arguments)]
+fn resolve_incoming_site(
+    snap: &ReadSnapshot<'_>,
+    caller_rel: &str,
+    call_lang: LanguageId,
+    callee_spelling: &str,
+    qualifier: Option<&str>,
+    callee_sym: &StoredSymbol,
+    candidate_limit: usize,
+    cache: &mut HashMap<ResolveCacheKey, SiteVerdict>,
+) -> Result<SiteVerdict, String> {
+    if !call_lang.compatible_family().contains(&callee_sym.lang) {
+        return Ok(SiteVerdict::Reject);
+    }
+    // Native `static` functions and non-global assembly labels are invisible across files.
+    if callee_sym.lang.is_native_family()
+        && callee_sym.visibility == Visibility::Private
+        && callee_sym.owner_type.is_none()
+        && caller_rel != callee_sym.rel_path
+    {
+        return Ok(SiteVerdict::Reject);
+    }
+    let key = ResolveCacheKey {
+        caller_rel: caller_rel.to_string(),
+        call_lang,
+        callee_spelling: callee_spelling.to_string(),
+        qualifier: qualifier.map(str::to_string),
+        callee_sym_id: callee_sym.id,
+    };
+    if let Some(&verdict) = cache.get(&key) {
+        return Ok(verdict);
+    }
+    let aliases = native_aliases(callee_spelling, call_lang);
+
+    // 1. Same-file private callable definitions resolve locally before global limits.
+    let mut same_file_priv: Vec<StoredSymbol> = Vec::new();
+    let mut seen_sf = HashSet::new();
+    for alias in &aliases {
+        let rows = snap.symbols_by_name_in_file(caller_rel, alias).map_err(snap_err)?;
+        for s in rows {
+            if s.kind.is_callable() && !s.is_declaration && s.visibility == Visibility::Private && seen_sf.insert(s.id)
+            {
+                same_file_priv.push(s);
+            }
+        }
+    }
+    if same_file_priv.len() == 1 {
+        let verdict = if same_file_priv[0].id == callee_sym.id {
+            SiteVerdict::Accept { ambiguous: false }
+        } else {
+            SiteVerdict::Reject
+        };
+        cache.insert(key, verdict);
+        return Ok(verdict);
+    }
+
+    // 2. Statically typed qualifier narrowing directly against `owner_type` before global cap.
+    let dynamic_lang =
+        matches!(call_lang, LanguageId::Python | LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript);
+    if !dynamic_lang && let Some(q) = qualifier {
+        let (owner_defs, owner_trunc) =
+            collect_callable_aliases(snap, &aliases, Some(q), true, call_lang, caller_rel, candidate_limit)?;
+        if !owner_defs.is_empty() {
+            let verdict = if callee_sym.owner_type.as_deref() != Some(q) {
+                SiteVerdict::Reject
+            } else if !owner_trunc && owner_defs.len() == 1 && owner_defs[0].id == callee_sym.id {
+                SiteVerdict::Accept { ambiguous: false }
+            } else if owner_defs.iter().any(|s| s.id == callee_sym.id) || owner_trunc {
+                SiteVerdict::Accept { ambiguous: true }
+            } else {
+                SiteVerdict::Reject
+            };
+            cache.insert(key, verdict);
+            return Ok(verdict);
+        }
+    }
+
+    // 3. Global definitions (`!is_declaration`), falling back to declarations only if none exist.
+    let (defs, defs_trunc) =
+        collect_callable_aliases(snap, &aliases, None, true, call_lang, caller_rel, candidate_limit)?;
+    let verdict = if !defs.is_empty() {
+        if callee_sym.is_declaration {
+            SiteVerdict::Reject
+        } else if !defs_trunc && defs.len() == 1 && defs[0].id == callee_sym.id {
+            SiteVerdict::Accept { ambiguous: false }
+        } else if defs.iter().any(|s| s.id == callee_sym.id) || defs_trunc {
+            SiteVerdict::Accept { ambiguous: true }
+        } else {
+            SiteVerdict::Reject
+        }
+    } else {
+        let (all_cands, all_trunc) =
+            collect_callable_aliases(snap, &aliases, None, false, call_lang, caller_rel, candidate_limit)?;
+        if !all_trunc && all_cands.len() == 1 && all_cands[0].id == callee_sym.id {
+            SiteVerdict::Accept { ambiguous: false }
+        } else if all_cands.iter().any(|s| s.id == callee_sym.id) || all_trunc {
+            SiteVerdict::Accept { ambiguous: true }
+        } else {
+            SiteVerdict::Reject
+        }
+    };
+    cache.insert(key, verdict);
+    Ok(verdict)
+}
+
+fn collect_callable_aliases(
+    snap: &ReadSnapshot<'_>,
+    aliases: &[String],
+    owner_type: Option<&str>,
+    defs_only: bool,
+    call_lang: LanguageId,
+    caller_rel: &str,
+    limit: usize,
+) -> Result<(Vec<StoredSymbol>, bool), String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut truncated = false;
+    for alias in aliases {
+        let (rows, trunc) =
+            snap.callable_symbols_by_name(alias, owner_type, defs_only, call_lang, limit).map_err(snap_err)?;
+        if trunc {
+            truncated = true;
+        }
+        for s in rows {
+            if s.lang.is_native_family()
+                && s.visibility == Visibility::Private
+                && s.owner_type.is_none()
+                && s.rel_path != caller_rel
+            {
+                continue;
+            }
+            if seen.insert(s.id) {
+                out.push(s);
+            }
+        }
+    }
+    Ok((out, truncated))
+}
+
+fn snap_err(err: anyhow::Error) -> String {
+    if is_interrupted_sqlite_error(&err) { "cancelled".into() } else { format!("index read failed: {err}") }
+}
+
+#[derive(Clone, Debug)]
+struct CandidateRoute {
+    head_id: usize,
+    has_ambiguous_hop: bool,
+    tier: u8,
+    picker_rank: usize,
+    nodes: Vec<usize>,
+    hops: Vec<usize>,
+    seq_keys: Vec<RouteKeyElem>,
+}
+
+/// Ranks candidates by `(has_ambiguous_hop, tier, hops.len(), picker_rank, seq_keys)` and
+/// selects up to `max_routes` in two passes:
+/// 1. Best eligible (non-duplicate, non-strict-suffix) route per distinct entry/head.
+/// 2. Remaining ranked alternatives (including longer routes) up to `max_routes`.
+fn select_ranked_routes(mut candidates: Vec<CandidateRoute>, max_routes: usize) -> Vec<CandidateRoute> {
+    candidates.sort_by(|a, b| {
+        a.has_ambiguous_hop
+            .cmp(&b.has_ambiguous_hop)
+            .then_with(|| a.tier.cmp(&b.tier))
+            .then_with(|| a.hops.len().cmp(&b.hops.len()))
+            .then_with(|| a.picker_rank.cmp(&b.picker_rank))
+            .then_with(|| a.seq_keys.cmp(&b.seq_keys))
+    });
+    let is_suppressed = |cand: &CandidateRoute, kept: &[CandidateRoute]| -> bool {
+        kept.iter().any(|k| {
+            let ks = &k.seq_keys;
+            let cs = &cand.seq_keys;
+            cs == ks || (cs.len() < ks.len() && ks.ends_with(cs))
+        })
+    };
+    let mut kept: Vec<CandidateRoute> = Vec::new();
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut pass1_heads: HashSet<usize> = HashSet::new();
+
+    // Pass 1: distinct head diversity — if a head's first candidate is suppressed as a strict
+    // suffix, keep scanning for that head's next eligible candidate before moving on.
+    for (idx, cand) in candidates.iter().enumerate() {
+        if kept.len() >= max_routes {
+            break;
+        }
+        if pass1_heads.contains(&cand.head_id) || is_suppressed(cand, &kept) {
+            continue;
+        }
+        pass1_heads.insert(cand.head_id);
+        used.insert(idx);
+        kept.push(cand.clone());
+    }
+
+    // Pass 2: fill spare slots up to `max_routes` with ranked alternatives.
+    for (idx, cand) in candidates.iter().enumerate() {
+        if kept.len() >= max_routes {
+            break;
+        }
+        if used.contains(&idx) || is_suppressed(cand, &kept) {
+            continue;
+        }
+        used.insert(idx);
+        kept.push(cand.clone());
+    }
+    kept
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PathSearchState {
+    lb_ambig: bool,
+    lb_hops: usize,
+    cur_ambig: bool,
+    g: usize,
+    seq: usize,
+    nodes: Vec<usize>,
+    edges: Vec<usize>,
+}
+
+impl Ord for PathSearchState {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.lb_ambig
+            .cmp(&other.lb_ambig)
+            .then_with(|| self.lb_hops.cmp(&other.lb_hops))
+            .then_with(|| self.cur_ambig.cmp(&other.cur_ambig))
+            .then_with(|| self.g.cmp(&other.g))
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl PartialOrd for PathSearchState {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct EntryFrontier {
+    head_id: usize,
+    info: ResolvedEntryHead,
+    heap: BinaryHeap<Reverse<PathSearchState>>,
+    completed: usize,
+    wave1_pops: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enumerate_routes_bounded(
+    heads: &[(usize, ResolvedEntryHead)],
+    target_rev: usize,
+    rev_nodes: &[RevNode],
+    edge_pool: &[RevEdge],
+    fwd_adj: &[Vec<usize>],
+    min_dist: &[usize],
+    min_unambig_dist: &[usize],
+    budgets: EntryPathBudgets,
+    cancel: &AtomicBool,
+) -> Result<(Vec<CandidateRoute>, bool, bool), String> {
+    let mut frontiers: Vec<EntryFrontier> = Vec::with_capacity(heads.len());
+    let mut generated_states = 0usize;
+    let mut seq = 0usize;
+    let mut hit_budget = false;
+    let mut observed_cycle = false;
+
+    for &(head_id, ref info) in heads {
+        let md = min_dist[head_id];
+        if md > budgets.max_hops {
+            continue;
+        }
+        if generated_states >= budgets.max_path_states {
+            hit_budget = true;
+            break;
+        }
+        let lb_ambig = min_unambig_dist[head_id] > budgets.max_hops;
+        let lb_hops = if lb_ambig { md } else { min_unambig_dist[head_id] };
+        let mut heap = BinaryHeap::new();
+        heap.push(Reverse(PathSearchState {
+            lb_ambig,
+            lb_hops,
+            cur_ambig: false,
+            g: 0,
+            seq,
+            nodes: vec![head_id],
+            edges: Vec::new(),
+        }));
+        seq += 1;
+        generated_states += 1;
+        frontiers.push(EntryFrontier { head_id, info: info.clone(), heap, completed: 0, wave1_pops: 0 });
+    }
+
+    let mut completed: Vec<CandidateRoute> = Vec::new();
+    let mut steps = 0usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        // Wave 1 prioritizes heads with `completed == 0` (fairly slicing every 64 pops so no
+        // single backtracking head can starve another entry); Wave 2 explores remaining
+        // alternatives globally in admissible best-first order.
+        let pick_idx = frontiers
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, f)| {
+                let Reverse(top) = f.heap.peek()?;
+                let wave = usize::from(f.completed > 0);
+                let fairness_round = if f.completed == 0 { f.wave1_pops / 64 } else { 0 };
+                Some(((wave, fairness_round, top.lb_ambig, f.info.tier, top.lb_hops, f.info.picker_rank, fi), fi))
+            })
+            .min_by_key(|(k, _)| *k)
+            .map(|(_, fi)| fi);
+        let Some(fi) = pick_idx else { break };
+
+        if completed.len() >= budgets.max_candidate_routes {
+            // Check whether any remaining frontier could still enter the top `max_routes`.
+            if !can_early_stop(&frontiers, &completed, budgets.max_routes) {
+                hit_budget = true;
+            }
+            break;
+        }
+        // Periodically check exact optimality early-stop once enough candidates exist so large
+        // graphs with >5 routes finish promptly without falsely marking `partial_search`.
+        steps += 1;
+        if steps.is_multiple_of(16)
+            && completed.len() >= budgets.max_routes
+            && can_early_stop(&frontiers, &completed, budgets.max_routes)
+        {
+            break;
+        }
+
+        let Some(Reverse(st)) = frontiers[fi].heap.pop() else { continue };
+        if frontiers[fi].completed == 0 {
+            frontiers[fi].wave1_pops += 1;
+        }
+        let u = *st.nodes.last().unwrap();
+        if u == target_rev {
+            let seq_keys: Vec<RouteKeyElem> = st.nodes.iter().map(|&nid| rev_nodes[nid].key_elem()).collect();
+            completed.push(CandidateRoute {
+                head_id: frontiers[fi].head_id,
+                has_ambiguous_hop: st.cur_ambig,
+                tier: frontiers[fi].info.tier,
+                picker_rank: frontiers[fi].info.picker_rank,
+                nodes: st.nodes,
+                hops: st.edges,
+                seq_keys,
+            });
+            frontiers[fi].completed += 1;
+            continue;
+        }
+        if st.g >= budgets.max_hops {
+            continue;
+        }
+        for &eid in &fwd_adj[u] {
+            let edge = &edge_pool[eid];
+            let next = edge.callee;
+            if st.nodes.contains(&next) {
+                observed_cycle = true;
+                continue;
+            }
+            let next_g = st.g + 1;
+            let rem = min_dist[next];
+            if rem == usize::MAX || next_g + rem > budgets.max_hops {
+                continue;
+            }
+            if generated_states >= budgets.max_path_states {
+                hit_budget = true;
+                break;
+            }
+            let next_ambig = st.cur_ambig || edge.hop_ambiguous;
+            let lb_ambig = next_ambig
+                || min_unambig_dist[next] == usize::MAX
+                || next_g + min_unambig_dist[next] > budgets.max_hops;
+            let lb_hops = if lb_ambig { next_g + rem } else { next_g + min_unambig_dist[next] };
+            let mut next_nodes = st.nodes.clone();
+            next_nodes.push(next);
+            let mut next_edges = st.edges.clone();
+            next_edges.push(eid);
+            frontiers[fi].heap.push(Reverse(PathSearchState {
+                lb_ambig,
+                lb_hops,
+                cur_ambig: next_ambig,
+                g: next_g,
+                seq,
+                nodes: next_nodes,
+                edges: next_edges,
+            }));
+            seq += 1;
+            generated_states += 1;
+        }
+        if hit_budget {
+            break;
+        }
+    }
+
+    let kept = select_ranked_routes(completed, budgets.max_routes);
+    Ok((kept, hit_budget, observed_cycle))
+}
+
+/// True iff no remaining frontier state can improve or displace any of the `max_routes`
+/// routes already selected by two-pass ranking.
+fn can_early_stop(frontiers: &[EntryFrontier], completed: &[CandidateRoute], max_routes: usize) -> bool {
+    let kept = select_ranked_routes(completed.to_vec(), max_routes);
+    if kept.len() < max_routes {
+        return false;
+    }
+    let worst = kept.last().unwrap();
+    let worst_rank = (worst.has_ambiguous_hop, worst.tier, worst.hops.len(), worst.picker_rank);
+    let kept_heads: HashSet<usize> = kept.iter().map(|c| c.head_id).collect();
+    if kept_heads.len() >= max_routes {
+        // Pass 1 already filled every slot with distinct entries; only a new head strictly
+        // better than `worst_rank` (or tied before `seq_keys`) could displace it.
+        frontiers.iter().all(|f| {
+            let Some(Reverse(top)) = f.heap.peek() else { return true };
+            kept_heads.contains(&f.head_id) || (top.lb_ambig, f.info.tier, top.lb_hops, f.info.picker_rank) > worst_rank
+        })
+    } else {
+        // Pass 2 still has slots: every unrepresented head must be exhausted, and every
+        // represented head's remaining frontier must be strictly worse than `worst_rank`.
+        frontiers.iter().all(|f| {
+            let Some(Reverse(top)) = f.heap.peek() else { return true };
+            kept_heads.contains(&f.head_id) && (top.lb_ambig, f.info.tier, top.lb_hops, f.info.picker_rank) > worst_rank
+        })
+    }
+}
+
+/// Checks if the reverse graph reachable backwards from `target_rev` contains any cycle.
+fn reverse_graph_has_cycle(target_rev: usize, edge_pool: &[RevEdge], rev_adj: &[Vec<usize>]) -> bool {
+    let mut state = vec![0u8; rev_adj.len()];
+    let mut stack: Vec<(usize, usize)> = vec![(target_rev, 0)];
+    state[target_rev] = 1;
+    while let Some((u, idx)) = stack.last_mut() {
+        let u_val = *u;
+        if *idx < rev_adj[u_val].len() {
+            let eid = rev_adj[u_val][*idx];
+            *idx += 1;
+            let caller = edge_pool[eid].caller;
+            match state[caller] {
+                1 => return true,
+                0 => {
+                    state[caller] = 1;
+                    stack.push((caller, 0));
+                }
+                _ => {}
+            }
+        } else {
+            state[u_val] = 2;
+            stack.pop();
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_entry_path_with_budgets(
+    reader: &IndexReader,
+    strict_target: Option<&DefKey>,
+    rel_path: &str,
+    line: u32,
+    _lang: LanguageId,
+    entries: &[EntryKey],
+    budgets: EntryPathBudgets,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Graph, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let Some(snap) = reader.snapshot(cancel).map_err(snap_err)? else {
+        return Err("index is not available for entry paths".into());
+    };
+
+    // 0a. Resolve target strictly within its file (never match an unrelated global symbol).
+    let target_sym = if let Some(def) = strict_target {
+        let rows = snap.symbols_by_name_in_file(&def.rel_path, &def.name).map_err(snap_err)?;
+        match entry::match_def_in_file_rows(def, &rows) {
+            FileDefMatch::Found(_, Some(id)) => snap.symbol_by_id(id).map_err(snap_err)?,
+            FileDefMatch::Found(_, None) | FileDefMatch::Missing => {
+                return Err(format!("target '{}' in {} is no longer indexed", def.name, def.rel_path));
+            }
+            FileDefMatch::Ambiguous => {
+                return Err(format!("target '{}' in {} is ambiguous after edits", def.name, def.rel_path));
+            }
+        }
+    } else {
+        snap.enclosing_entry_symbol(rel_path, line).map_err(snap_err)?
+    };
+    let Some(target_sym) = target_sym else {
+        return Err("no enclosing function under the cursor — move inside a function to trace entry paths".into());
+    };
+
+    // 0b. Re-resolve entry keys in THIS consistent snapshot.
+    let mut entry_by_sym: HashMap<i64, ResolvedEntryHead> = HashMap::new();
+    for ek in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let rows = snap.symbols_by_name_in_file(&ek.def.rel_path, &ek.def.name).map_err(snap_err)?;
+        if let FileDefMatch::Found(_, Some(sym_id)) = entry::match_def_in_file_rows(&ek.def, &rows) {
+            let cand =
+                ResolvedEntryHead { tier: ek.tier, picker_rank: ek.picker_rank, tag: ek.tag.clone(), is_entry: true };
+            entry_by_sym
+                .entry(sym_id)
+                .and_modify(|cur| {
+                    if (cand.tier, cand.picker_rank) < (cur.tier, cur.picker_rank) {
+                        *cur = cand.clone();
+                    }
+                })
+                .or_insert(cand);
+        }
+    }
+
+    // Phase 1: Bounded reverse BFS from target_sym.
+    let mut rev_nodes: Vec<RevNode> = vec![RevNode::Def(target_sym.clone())];
+    let mut sym_to_rev: HashMap<i64, usize> = HashMap::from([(target_sym.id, 0)]);
+    let mut top_to_rev: HashMap<(String, u32, u32), usize> = HashMap::new();
+    let mut min_dist: Vec<usize> = vec![0];
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut fwd_adj: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut edge_pool: Vec<RevEdge> = Vec::new();
+
+    let mut def_count = 1usize;
+    let mut retained_sites = 0usize;
+    let mut partial_search = false;
+    let mut observed_cycle = false;
+    let mut query_error = false;
+
+    let mut matched_entries: Vec<(usize, ResolvedEntryHead)> = Vec::new();
+    let mut seen_matched: HashSet<usize> = HashSet::new();
+    if let Some(info) = entry_by_sym.get(&target_sym.id) {
+        matched_entries.push((0, info.clone()));
+        seen_matched.insert(0);
+    }
+    let mut verified_roots: Vec<(usize, usize)> = Vec::new();
+    let mut top_level_heads: Vec<(usize, usize)> = Vec::new();
+
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::from([(0, 0)]);
+    let mut resolve_cache: HashMap<ResolveCacheKey, SiteVerdict> = HashMap::new();
+
+    while let Some((callee_rev, dist)) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let callee_sym = match &rev_nodes[callee_rev] {
+            RevNode::Def(s) => s.clone(),
+            RevNode::TopLevel { .. } => continue,
+        };
+        let aliases = native_aliases(&callee_sym.name, callee_sym.lang);
+
+        // At hop limit, check whether any compatible caller exists without expanding hop 13.
+        if dist >= budgets.max_hops {
+            let mut found_beyond = false;
+            let mut probe_err = false;
+            for alias in &aliases {
+                match snap.incoming_calls_page(alias, callee_sym.lang, budgets.site_page_size.min(64), 0) {
+                    Ok((rows, has_more)) => {
+                        for inc in rows {
+                            match resolve_incoming_site(
+                                &snap,
+                                &inc.rel_path,
+                                inc.lang,
+                                alias,
+                                inc.qualifier.as_deref(),
+                                &callee_sym,
+                                budgets.candidate_lookup_limit,
+                                &mut resolve_cache,
+                            ) {
+                                Ok(SiteVerdict::Accept { .. }) => {
+                                    found_beyond = true;
+                                    break;
+                                }
+                                Ok(SiteVerdict::Reject) => {}
+                                Err(e) if e == "cancelled" => return Err(e),
+                                Err(_) => {
+                                    probe_err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !found_beyond && has_more {
+                            found_beyond = true;
+                        }
+                    }
+                    Err(e) if is_interrupted_sqlite_error(&e) => return Err("cancelled".into()),
+                    Err(_) => {
+                        probe_err = true;
+                        break;
+                    }
+                }
+                if found_beyond || probe_err {
+                    break;
+                }
+            }
+            if probe_err {
+                query_error = true;
+                partial_search = true;
+            } else if found_beyond {
+                partial_search = true;
+            } else {
+                verified_roots.push((callee_rev, dist));
+            }
+            continue;
+        }
+
+        // Round-robin bounded paging across aliases up to `max_raw_sites_per_def`.
+        #[derive(Hash, PartialEq, Eq)]
+        enum CallerKey {
+            Def(i64),
+            Top(String, u32, u32),
+        }
+        struct PendingCaller {
+            sym: Option<StoredSymbol>,
+            top: Option<(String, u32, u32, LanguageId)>,
+            sites: Vec<CallSiteInfo>,
+            seen_site: HashSet<(String, u32, u32, GraphEdgeKind)>,
+            truncated: bool,
+        }
+
+        let mut alias_offsets: Vec<usize> = vec![0; aliases.len()];
+        let mut alias_done: Vec<bool> = vec![false; aliases.len()];
+        let mut raw_read = 0usize;
+        let mut raw_cap_hit = false;
+        let mut caller_cap_hit = false;
+        let mut visit_cap_hit = false;
+        let mut site_cap_hit = false;
+        let mut had_any_accepted_caller = false;
+        let mut step_query_err = false;
+        let mut callers: Vec<(CallerKey, PendingCaller)> = Vec::new();
+        let mut caller_index: HashMap<CallerKey, usize> = HashMap::new();
+
+        'paging: while alias_done.iter().any(|&d| !d) {
+            for ai in 0..aliases.len() {
+                if alias_done[ai] {
+                    continue;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                let remaining_raw = budgets.max_raw_sites_per_def.saturating_sub(raw_read);
+                if remaining_raw == 0 {
+                    raw_cap_hit = true;
+                    partial_search = true;
+                    break 'paging;
+                }
+                let page_lim = budgets.site_page_size.min(remaining_raw);
+                let (rows, has_more) =
+                    match snap.incoming_calls_page(&aliases[ai], callee_sym.lang, page_lim, alias_offsets[ai]) {
+                        Ok(v) => v,
+                        Err(e) if is_interrupted_sqlite_error(&e) => return Err("cancelled".into()),
+                        Err(_) => {
+                            step_query_err = true;
+                            query_error = true;
+                            partial_search = true;
+                            break 'paging;
+                        }
+                    };
+                alias_offsets[ai] += rows.len();
+                if !has_more {
+                    alias_done[ai] = true;
+                }
+                for inc in rows {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("cancelled".into());
+                    }
+                    raw_read += 1;
+                    let verdict = match resolve_incoming_site(
+                        &snap,
+                        &inc.rel_path,
+                        inc.lang,
+                        &aliases[ai],
+                        inc.qualifier.as_deref(),
+                        &callee_sym,
+                        budgets.candidate_lookup_limit,
+                        &mut resolve_cache,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) if e == "cancelled" => return Err(e),
+                        Err(_) => {
+                            step_query_err = true;
+                            query_error = true;
+                            partial_search = true;
+                            break 'paging;
+                        }
+                    };
+                    let SiteVerdict::Accept { ambiguous } = verdict else {
+                        continue;
+                    };
+                    had_any_accepted_caller = true;
+                    if let Some(ref caller_sym) = inc.caller
+                        && caller_sym.id == callee_sym.id
+                    {
+                        observed_cycle = true;
+                        continue;
+                    }
+                    let ckey = match &inc.caller {
+                        Some(c) => CallerKey::Def(c.id),
+                        None => CallerKey::Top(inc.rel_path.clone(), inc.line, inc.col),
+                    };
+                    let ekind = match inc.kind {
+                        EdgeKind::Branch => GraphEdgeKind::Branches,
+                        _ => GraphEdgeKind::Calls,
+                    };
+                    let site_key = (inc.rel_path.clone(), inc.line, inc.col, ekind);
+                    let site = CallSiteInfo {
+                        rel_path: inc.rel_path.clone(),
+                        line: inc.line,
+                        col: inc.col,
+                        edge_kind: ekind,
+                        qualifier: inc.qualifier.clone(),
+                        callee_name: aliases[ai].clone(),
+                        ambiguous,
+                    };
+                    if let Some(&ci) = caller_index.get(&ckey) {
+                        let pc = &mut callers[ci].1;
+                        if pc.seen_site.insert(site_key) {
+                            if retained_sites < budgets.max_retained_sites {
+                                pc.sites.push(site);
+                                retained_sites += 1;
+                            } else {
+                                pc.truncated = true;
+                                site_cap_hit = true;
+                                partial_search = true;
+                            }
+                        }
+                    } else if callers.len() >= budgets.max_callers_per_def {
+                        caller_cap_hit = true;
+                        partial_search = true;
+                    } else {
+                        let ci = callers.len();
+                        let mut sites = Vec::new();
+                        let mut seen_site = HashSet::new();
+                        let mut trunc = false;
+                        seen_site.insert(site_key);
+                        if retained_sites < budgets.max_retained_sites {
+                            sites.push(site);
+                            retained_sites += 1;
+                        } else {
+                            trunc = true;
+                            site_cap_hit = true;
+                            partial_search = true;
+                        }
+                        caller_index.insert(
+                            match &inc.caller {
+                                Some(c) => CallerKey::Def(c.id),
+                                None => CallerKey::Top(inc.rel_path.clone(), inc.line, inc.col),
+                            },
+                            ci,
+                        );
+                        callers.push((
+                            ckey,
+                            PendingCaller {
+                                sym: inc.caller.clone(),
+                                top: inc.caller.is_none().then_some((inc.rel_path, inc.line, inc.col, inc.lang)),
+                                sites,
+                                seen_site,
+                                truncated: trunc,
+                            },
+                        ));
+                    }
+                }
+                if raw_read >= budgets.max_raw_sites_per_def && alias_done.iter().any(|&d| !d) {
+                    raw_cap_hit = true;
+                    partial_search = true;
+                    break 'paging;
+                }
+                if caller_cap_hit && !alias_done[ai] {
+                    break 'paging;
+                }
+            }
+        }
+
+        // Materialize admitted caller nodes & edges.
+        for (_, mut pc) in callers {
+            if pc.sites.is_empty() {
+                continue;
+            }
+            pc.sites.sort_by(|a, b| {
+                a.rel_path
+                    .cmp(&b.rel_path)
+                    .then_with(|| a.line.cmp(&b.line))
+                    .then_with(|| a.col.cmp(&b.col))
+                    .then_with(|| (a.edge_kind as u8).cmp(&(b.edge_kind as u8)))
+            });
+            let sites_truncated = pc.truncated || raw_cap_hit;
+            let hop_ambiguous = pc.sites.iter().all(|s| s.ambiguous);
+
+            let caller_rev = if let Some(caller_sym) = pc.sym {
+                if let Some(&existing) = sym_to_rev.get(&caller_sym.id) {
+                    existing
+                } else if def_count >= budgets.max_visited_defs {
+                    visit_cap_hit = true;
+                    partial_search = true;
+                    continue;
+                } else {
+                    let cid = rev_nodes.len();
+                    let sym_id = caller_sym.id;
+                    rev_nodes.push(RevNode::Def(caller_sym));
+                    sym_to_rev.insert(sym_id, cid);
+                    min_dist.push(dist + 1);
+                    rev_adj.push(Vec::new());
+                    fwd_adj.push(Vec::new());
+                    def_count += 1;
+                    if let Some(info) = entry_by_sym.get(&sym_id)
+                        && seen_matched.insert(cid)
+                    {
+                        matched_entries.push((cid, info.clone()));
+                    }
+                    queue.push_back((cid, dist + 1));
+                    cid
+                }
+            } else if let Some((trel, tline, tcol, tlang)) = pc.top {
+                let tkey = (trel.clone(), tline, tcol);
+                if let Some(&existing) = top_to_rev.get(&tkey) {
+                    existing
+                } else if rev_nodes.len() >= budgets.max_visited_defs.saturating_mul(2).max(64) {
+                    visit_cap_hit = true;
+                    partial_search = true;
+                    continue;
+                } else {
+                    let tid = rev_nodes.len();
+                    rev_nodes.push(RevNode::TopLevel { rel_path: trel, line: tline, col: tcol, lang: tlang });
+                    top_to_rev.insert(tkey, tid);
+                    min_dist.push(dist + 1);
+                    rev_adj.push(Vec::new());
+                    fwd_adj.push(Vec::new());
+                    top_level_heads.push((tid, dist + 1));
+                    tid
+                }
+            } else {
+                continue;
+            };
+
+            let eid = edge_pool.len();
+            edge_pool.push(RevEdge {
+                caller: caller_rev,
+                callee: callee_rev,
+                sites: pc.sites,
+                sites_truncated,
+                hop_ambiguous,
+            });
+            rev_adj[callee_rev].push(eid);
+            fwd_adj[caller_rev].push(eid);
+        }
+
+        let exhausted = !raw_cap_hit
+            && !caller_cap_hit
+            && !visit_cap_hit
+            && !site_cap_hit
+            && !step_query_err
+            && alias_done.iter().all(|&d| d);
+        if exhausted && !had_any_accepted_caller {
+            verified_roots.push((callee_rev, dist));
+        }
+    }
+
+    // Deterministic forward adjacency order for Phase 2 tie stability.
+    for adj in &mut fwd_adj {
+        adj.sort_by(|&a, &b| {
+            let ea = &edge_pool[a];
+            let eb = &edge_pool[b];
+            ea.hop_ambiguous
+                .cmp(&eb.hop_ambiguous)
+                .then_with(|| rev_nodes[ea.callee].key_elem().cmp(&rev_nodes[eb.callee].key_elem()))
+        });
+    }
+
+    // Compute exact `min_unambig_dist` backwards from `target_rev = 0` over unambiguous edges.
+    let mut min_unambig_dist: Vec<usize> = vec![usize::MAX; rev_nodes.len()];
+    min_unambig_dist[0] = 0;
+    let mut uq: VecDeque<usize> = VecDeque::from([0]);
+    while let Some(v) = uq.pop_front() {
+        let dv = min_unambig_dist[v];
+        if dv >= budgets.max_hops {
+            continue;
+        }
+        for &eid in &rev_adj[v] {
+            let e = &edge_pool[eid];
+            if !e.hop_ambiguous && min_unambig_dist[e.caller] > dv + 1 {
+                min_unambig_dist[e.caller] = dv + 1;
+                uq.push_back(e.caller);
+            }
+        }
+    }
+
+    if !observed_cycle && reverse_graph_has_cycle(0, &edge_pool, &rev_adj) {
+        observed_cycle = true;
+    }
+
+    // Phase 2: Bounded simple-path enumeration from matched entries; fallback to observed roots.
+    let mut is_fallback_roots = false;
+    let mut head_meta: HashMap<usize, ResolvedEntryHead> = HashMap::new();
+    for (hid, info) in &matched_entries {
+        head_meta.insert(*hid, info.clone());
+    }
+
+    let (mut chosen, enum_partial, enum_cycle) = if !matched_entries.is_empty() {
+        enumerate_routes_bounded(
+            &matched_entries,
+            0,
+            &rev_nodes,
+            &edge_pool,
+            &fwd_adj,
+            &min_dist,
+            &min_unambig_dist,
+            budgets,
+            cancel,
+        )?
+    } else {
+        (Vec::new(), false, false)
+    };
+    partial_search |= enum_partial;
+    observed_cycle |= enum_cycle;
+
+    if chosen.is_empty() {
+        // Fallback: up to 5 nearest verified zero-caller roots and top-level calls.
+        let mut fallback_heads: Vec<(usize, usize, RouteKeyElem, bool)> = Vec::new();
+        let mut seen_fb = HashSet::new();
+        for &(rid, dist) in &verified_roots {
+            if seen_fb.insert(rid) {
+                fallback_heads.push((rid, dist, rev_nodes[rid].key_elem(), false));
+            }
+        }
+        for &(tid, dist) in &top_level_heads {
+            if seen_fb.insert(tid) {
+                fallback_heads.push((tid, dist, rev_nodes[tid].key_elem(), true));
+            }
+        }
+        fallback_heads.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        let fb_seeded: Vec<(usize, ResolvedEntryHead)> = fallback_heads
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (id, _, _, is_top))| {
+                let info = ResolvedEntryHead {
+                    tier: 0,
+                    picker_rank: rank,
+                    tag: if is_top { "top-level".into() } else { "no callers".into() },
+                    is_entry: false,
+                };
+                head_meta.insert(id, info.clone());
+                (id, info)
+            })
+            .collect();
+        if !fb_seeded.is_empty() {
+            let (fb_routes, fb_partial, fb_cycle) = enumerate_routes_bounded(
+                &fb_seeded,
+                0,
+                &rev_nodes,
+                &edge_pool,
+                &fwd_adj,
+                &min_dist,
+                &min_unambig_dist,
+                budgets,
+                cancel,
+            )?;
+            partial_search |= fb_partial;
+            observed_cycle |= fb_cycle;
+            if !fb_routes.is_empty() {
+                is_fallback_roots = true;
+                chosen = fb_routes;
+            }
+        }
+    }
+
+    // Materialize compact Graph nodes for all kept routes (plus target_node = 0).
+    let mut nodes: Vec<GraphNode> = vec![rev_nodes[0].to_graph_node(0)];
+    let mut rev_to_graph: HashMap<usize, usize> = HashMap::from([(0, 0)]);
+    let mut intern_node = |rev_id: usize| -> usize {
+        if let Some(&gid) = rev_to_graph.get(&rev_id) {
+            return gid;
+        }
+        let gid = nodes.len();
+        nodes.push(rev_nodes[rev_id].to_graph_node(gid));
+        rev_to_graph.insert(rev_id, gid);
+        gid
+    };
+
+    let mut routes: Vec<EntryRoute> = Vec::with_capacity(chosen.len());
+    for cand in chosen {
+        let node_ids: Vec<usize> = cand.nodes.iter().map(|&r| intern_node(r)).collect();
+        let hops: Vec<EntryHop> = cand
+            .hops
+            .iter()
+            .map(|&eid| {
+                let e = &edge_pool[eid];
+                EntryHop {
+                    caller_node: intern_node(e.caller),
+                    callee_node: intern_node(e.callee),
+                    sites: e.sites.clone(),
+                    sites_truncated: e.sites_truncated,
+                    ambiguous: e.hop_ambiguous,
+                }
+            })
+            .collect();
+        let meta = head_meta.get(&cand.head_id);
+        routes.push(EntryRoute {
+            node_ids,
+            hops,
+            head_tag: meta.map(|m| m.tag.clone()).unwrap_or_else(|| "entry".into()),
+            has_ambiguous_hop: cand.has_ambiguous_hop,
+            entry_tier: meta.and_then(|m| m.is_entry.then_some(m.tier)),
+            picker_rank: cand.picker_rank,
+        });
+    }
+
+    let mut notes = vec!["Possible static paths (heuristic)".to_string()];
+    if is_fallback_roots && !routes.is_empty() {
+        if routes.len() == 1 && routes[0].hops.is_empty() && routes[0].node_ids == [0] {
+            notes.push("No known entry reached target — function has no indexed callers".into());
+        } else {
+            notes.push("No known entry reached target — showing nearest observed roots".into());
+        }
+    } else if routes.is_empty() {
+        if query_error {
+            notes.push("Search incomplete — index query failed".into());
+        } else if partial_search {
+            notes.push("Partial — search limit reached (no entry or root reached)".into());
+        } else if observed_cycle {
+            notes.push("No entry or caller-free root found (cycle detected)".into());
+        } else {
+            notes.push("No entry or caller-free root found".into());
+        }
+    }
+    if partial_search && !notes.iter().any(|n| n.contains("Partial — search limit reached")) {
+        notes.push("Partial — search limit reached".into());
+    }
+
+    Ok(Graph {
+        title: format!("Entry Path: {}", target_sym.qualified_name),
+        kind: GraphKind::EntryPath,
+        depth: budgets.max_hops,
+        roots: vec![0],
+        nodes,
+        edges: Vec::new(),
+        capped: HashMap::new(),
+        notes,
+        exact_server: None,
+        deepened: HashSet::new(),
+        collapsed: HashSet::new(),
+        entry_paths: Some(EntryPathData { target_node: 0, routes, partial_search, is_fallback_roots }),
+    })
+}
+
 // ----- Compact Unicode Tree Renderer ---------------------------------------------------
 
 impl Graph {
+    /// Projects one [`EntryRoute`] (`route_idx`) into a linear self-contained [`Graph`]
+    /// (`<= 13` nodes, always within `CANVAS_MAX_NODES`) for 2D Canvas rendering.
+    /// Returns `(projected_graph, projected_to_original_node_ids)`.
+    pub fn project_entry_route(
+        &self,
+        route_idx: usize,
+        chosen_sites: &HashMap<(usize, usize), usize>,
+    ) -> Option<(Graph, Vec<usize>)> {
+        let ep = self.entry_paths.as_ref()?;
+        if ep.routes.is_empty() {
+            let target = self.nodes.get(ep.target_node)?.clone();
+            let mut single = target;
+            single.id = 0;
+            let g = Graph {
+                title: self.title.clone(),
+                kind: GraphKind::EntryPath,
+                depth: 0,
+                roots: vec![0],
+                nodes: vec![single],
+                edges: Vec::new(),
+                capped: HashMap::new(),
+                notes: self.notes.clone(),
+                exact_server: None,
+                deepened: HashSet::new(),
+                collapsed: HashSet::new(),
+                entry_paths: Some(EntryPathData {
+                    target_node: 0,
+                    routes: Vec::new(),
+                    partial_search: ep.partial_search,
+                    is_fallback_roots: ep.is_fallback_roots,
+                }),
+            };
+            return Some((g, vec![ep.target_node]));
+        }
+        let r_idx = route_idx.min(ep.routes.len() - 1);
+        let route = &ep.routes[r_idx];
+        let mut nodes: Vec<GraphNode> = Vec::with_capacity(route.node_ids.len());
+        let mut orig_ids: Vec<usize> = Vec::with_capacity(route.node_ids.len());
+        for (step, &orig_nid) in route.node_ids.iter().enumerate() {
+            let mut n = self.nodes.get(orig_nid)?.clone();
+            n.id = step;
+            nodes.push(n);
+            orig_ids.push(orig_nid);
+        }
+        let mut edges: Vec<GraphEdge> = Vec::with_capacity(route.hops.len());
+        let mut proj_hops: Vec<EntryHop> = Vec::with_capacity(route.hops.len());
+        for (h_idx, hop) in route.hops.iter().enumerate() {
+            let chosen = chosen_sites.get(&(r_idx, h_idx)).copied();
+            let active = hop.active_site(chosen);
+            let call_site = active.map(|s| (s.rel_path.clone(), s.line, s.col));
+            let kind = active.map(|s| s.edge_kind).unwrap_or(GraphEdgeKind::Calls);
+            let label = active.and_then(|s| s.qualifier.clone());
+            edges.push(GraphEdge { from: h_idx, to: h_idx + 1, kind, label, heuristic: true, call_site });
+            // Store the selected site first in the projected hop so `build_card` reads index 0.
+            let mut sites = hop.sites.clone();
+            if let Some(ci) = chosen
+                && ci < sites.len()
+                && ci > 0
+            {
+                let picked = sites.remove(ci);
+                sites.insert(0, picked);
+            }
+            proj_hops.push(EntryHop {
+                caller_node: h_idx,
+                callee_node: h_idx + 1,
+                sites,
+                sites_truncated: hop.sites_truncated,
+                ambiguous: hop.ambiguous,
+            });
+        }
+        let target_step = nodes.len().saturating_sub(1);
+        let proj_route = EntryRoute {
+            node_ids: (0..nodes.len()).collect(),
+            hops: proj_hops,
+            head_tag: route.head_tag.clone(),
+            has_ambiguous_hop: route.has_ambiguous_hop,
+            entry_tier: route.entry_tier,
+            picker_rank: route.picker_rank,
+        };
+        let g = Graph {
+            title: self.title.clone(),
+            kind: GraphKind::EntryPath,
+            depth: route.hops.len(),
+            roots: vec![target_step],
+            nodes,
+            edges,
+            capped: HashMap::new(),
+            notes: self.notes.clone(),
+            exact_server: None,
+            deepened: HashSet::new(),
+            collapsed: HashSet::new(),
+            entry_paths: Some(EntryPathData {
+                target_node: target_step,
+                routes: vec![proj_route],
+                partial_search: ep.partial_search,
+                is_fallback_roots: ep.is_fallback_roots,
+            }),
+        };
+        Some((g, orig_ids))
+    }
+
     /// Flattens the graph into a Compact Unicode Tree suitable for narrow (`>= 60` cols)
     /// panes with zero edge overlap, cycle markers, DAG dedup (`(see above)`), a hard
     /// [`MAX_TREE_ROWS`] cap, and expandable ambiguous/capped rows.
     pub fn to_tree_rows(&self, expanded: &HashSet<usize>) -> Vec<GraphRow> {
+        self.to_tree_rows_with_sites(expanded, &HashMap::new())
+    }
+
+    /// Like [`Graph::to_tree_rows`], also reflecting per-`(route_idx, hop_idx)` chosen call sites
+    /// for [`GraphKind::EntryPath`].
+    pub fn to_tree_rows_with_sites(
+        &self,
+        expanded: &HashSet<usize>,
+        chosen_sites: &HashMap<(usize, usize), usize>,
+    ) -> Vec<GraphRow> {
         let mut out_adj: Vec<Vec<&GraphEdge>> = vec![Vec::new(); self.nodes.len()];
         let mut in_adj: Vec<Vec<&GraphEdge>> = vec![Vec::new(); self.nodes.len()];
         for e in &self.edges {
@@ -1144,6 +2541,9 @@ impl Graph {
         let mut out = Vec::new();
         let mut capped_rows = false;
         match self.kind {
+            GraphKind::EntryPath => {
+                self.flatten_entry_paths(chosen_sites, &mut out);
+            }
             GraphKind::CallGraph { dir } => {
                 for &root in &self.roots {
                     if root >= self.nodes.len() || out.len() >= MAX_TREE_ROWS {
@@ -1161,6 +2561,11 @@ impl Graph {
                         expand_node: None,
                         depth: 0,
                         branch_path: root_branch.clone(),
+                        route_idx: None,
+                        hop_idx: None,
+                        site_count: 0,
+                        sites_truncated: false,
+                        ambiguous_hop: false,
                     });
                     if matches!(dir, CallDir::Callees | CallDir::Both) && !capped_rows {
                         if dir == CallDir::Both {
@@ -1241,9 +2646,151 @@ impl Graph {
                 expand_node: None,
                 depth: 0,
                 branch_path: Vec::new(),
+                route_idx: None,
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
             });
         }
         out
+    }
+
+    fn flatten_entry_paths(&self, chosen_sites: &HashMap<(usize, usize), usize>, out: &mut Vec<GraphRow>) {
+        let Some(ep) = &self.entry_paths else { return };
+        if ep.routes.is_empty() {
+            if let Some(target) = self.nodes.get(ep.target_node) {
+                out.push(GraphRow {
+                    text: format!("● {} {}", target.kind.label(), target.qualified_name),
+                    detail: node_loc(target),
+                    kind: RowKind::Root,
+                    target: target.target.clone(),
+                    focus_node: (!target.external).then_some(ep.target_node),
+                    expand_node: None,
+                    depth: 0,
+                    branch_path: target.branch_key().into_iter().collect(),
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
+                });
+            }
+            for note in self.notes.iter().skip(1) {
+                out.push(GraphRow {
+                    text: format!("  {note}"),
+                    detail: String::new(),
+                    kind: RowKind::Section,
+                    target: None,
+                    focus_node: None,
+                    expand_node: None,
+                    depth: 1,
+                    branch_path: Vec::new(),
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
+                });
+            }
+            return;
+        }
+        let total = ep.routes.len();
+        for (r_idx, route) in ep.routes.iter().enumerate() {
+            let Some(&head_nid) = route.node_ids.first() else { continue };
+            let Some(head) = self.nodes.get(head_nid) else { continue };
+            let hop_n = route.hops.len();
+            let plural = if hop_n == 1 { "" } else { "s" };
+            let ambig_tag = if route.has_ambiguous_hop { " · ⚠ ambiguous" } else { "" };
+            out.push(GraphRow {
+                text: format!(
+                    "── Route {}/{total}: via {} [{}] ({hop_n} hop{plural}){ambig_tag} ──",
+                    r_idx + 1,
+                    head.name,
+                    route.head_tag
+                ),
+                detail: String::new(),
+                kind: RowKind::Section,
+                target: None,
+                focus_node: None,
+                expand_node: None,
+                depth: 0,
+                branch_path: Vec::new(),
+                route_idx: Some(r_idx),
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: route.has_ambiguous_hop,
+            });
+            let head_label = if head.external {
+                format!("● [top-level] {}", head.name)
+            } else {
+                format!("● {} {}", head.kind.label(), head.qualified_name)
+            };
+            let head_detail = {
+                let loc = node_loc(head);
+                if loc.is_empty() { format!("[{}]", route.head_tag) } else { format!("{loc}  [{}]", route.head_tag) }
+            };
+            let mut branch_chain: Vec<(String, String)> = vec![(format!("route:{r_idx}"), head.qualified_name.clone())];
+            out.push(GraphRow {
+                text: head_label,
+                detail: head_detail,
+                kind: RowKind::Root,
+                target: head.target.clone(),
+                focus_node: (!head.external).then_some(head_nid),
+                expand_node: None,
+                depth: 0,
+                branch_path: branch_chain.clone(),
+                route_idx: Some(r_idx),
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
+            });
+            for (h_idx, hop) in route.hops.iter().enumerate() {
+                let Some(callee) = self.nodes.get(hop.callee_node) else { continue };
+                let chosen = chosen_sites.get(&(r_idx, h_idx)).copied();
+                let active = hop.active_site(chosen);
+                let site_ambig = active.map(|s| s.ambiguous).unwrap_or(hop.ambiguous);
+                let arrow = if site_ambig { "┄→" } else { "→" };
+                let indent = " ".repeat(h_idx.min(12));
+                let target = active.map(|s| NodeTarget {
+                    rel_path: s.rel_path.clone(),
+                    line: s.line,
+                    col: s.col,
+                    symbol_id: None,
+                });
+                let mut detail = active
+                    .map(|s| {
+                        let kind_prefix = if s.edge_kind == GraphEdgeKind::Branches { "branch at " } else { "at " };
+                        format!("{kind_prefix}{}:{}", s.rel_path, u64::from(s.line) + 1)
+                    })
+                    .unwrap_or_default();
+                if site_ambig {
+                    if !detail.is_empty() {
+                        detail.push_str(" · ");
+                    }
+                    detail.push_str("⚠ ambiguous");
+                }
+                let ckey = callee.branch_key().unwrap_or_else(|| (String::new(), callee.qualified_name.clone()));
+                branch_chain.push(ckey);
+                out.push(GraphRow {
+                    text: format!("{indent}└─{arrow} {}", callee.qualified_name),
+                    detail,
+                    kind: RowKind::Node,
+                    target,
+                    focus_node: (!callee.external).then_some(hop.callee_node),
+                    expand_node: None,
+                    depth: h_idx + 1,
+                    branch_path: branch_chain.clone(),
+                    route_idx: Some(r_idx),
+                    hop_idx: Some(h_idx),
+                    site_count: hop.sites.len(),
+                    sites_truncated: hop.sites_truncated,
+                    ambiguous_hop: site_ambig,
+                });
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1287,6 +2834,11 @@ impl Graph {
                 expand_node: None,
                 depth: depth + 1,
                 branch_path: Vec::new(),
+                route_idx: None,
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
             });
             return;
         }
@@ -1321,6 +2873,11 @@ impl Graph {
                     expand_node: None,
                     depth: child_depth,
                     branch_path: row_branch,
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
                 });
                 continue;
             }
@@ -1336,6 +2893,11 @@ impl Graph {
                     expand_node: Some(child_id),
                     depth: child_depth,
                     branch_path: row_branch.clone(),
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
                 });
                 if open {
                     for (ci, cand) in child.candidates.iter().enumerate() {
@@ -1361,6 +2923,11 @@ impl Graph {
                             expand_node: None,
                             depth: child_depth + 1,
                             branch_path: cand_branch,
+                            route_idx: None,
+                            hop_idx: None,
+                            site_count: 0,
+                            sites_truncated: false,
+                            ambiguous_hop: false,
                         });
                     }
                 }
@@ -1401,6 +2968,11 @@ impl Graph {
                 expand_node: (outgoing && !child.external).then_some(child_id),
                 depth: child_depth,
                 branch_path: row_branch,
+                route_idx: None,
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
             });
             if !child.external && !already_expanded && !is_collapsed {
                 path.insert(child_id);
@@ -1442,6 +3014,11 @@ impl Graph {
                 expand_node: (!at_node_limit).then_some(nid),
                 depth: depth + 1,
                 branch_path: Vec::new(),
+                route_idx: None,
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
             });
         }
     }
@@ -1479,6 +3056,11 @@ impl Graph {
                 expand_node: None,
                 depth: 0,
                 branch_path: Vec::new(),
+                route_idx: None,
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
             });
         }
         let show_fields = detail == UmlDetail::All;
@@ -1526,6 +3108,11 @@ impl Graph {
                     expand_node: None,
                     depth: depth + 1,
                     branch_path: Vec::new(),
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
                 });
             }
         }
@@ -1552,6 +3139,11 @@ impl Graph {
                     expand_node: None,
                     depth: depth + 1,
                     branch_path: Vec::new(),
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
                 });
             }
         }
@@ -1586,6 +3178,11 @@ impl Graph {
                     expand_node: None,
                     depth: depth + 1,
                     branch_path: Vec::new(),
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
                 });
                 continue;
             }
@@ -1601,6 +3198,11 @@ impl Graph {
                     expand_node: Some(other_id),
                     depth: depth + 1,
                     branch_path: Vec::new(),
+                    route_idx: None,
+                    hop_idx: None,
+                    site_count: 0,
+                    sites_truncated: false,
+                    ambiguous_hop: false,
                 });
                 if open {
                     for (ci, cand) in other.candidates.iter().enumerate() {
@@ -1624,6 +3226,11 @@ impl Graph {
                             expand_node: None,
                             depth: depth + 2,
                             branch_path: Vec::new(),
+                            route_idx: None,
+                            hop_idx: None,
+                            site_count: 0,
+                            sites_truncated: false,
+                            ambiguous_hop: false,
                         });
                     }
                 }
@@ -1646,6 +3253,11 @@ impl Graph {
                 expand_node: None,
                 depth: depth + 1,
                 branch_path: Vec::new(),
+                route_idx: None,
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
             });
             if !other.external && !already_expanded {
                 path.insert(other_id);
@@ -1679,6 +3291,11 @@ impl Graph {
                 expand_node: Some(nid),
                 depth: depth + 1,
                 branch_path: Vec::new(),
+                route_idx: None,
+                hop_idx: None,
+                site_count: 0,
+                sites_truncated: false,
+                ambiguous_hop: false,
             });
         }
     }
@@ -1694,6 +3311,11 @@ fn section_row(title: &str) -> GraphRow {
         expand_node: None,
         depth: 0,
         branch_path: Vec::new(),
+        route_idx: None,
+        hop_idx: None,
+        site_count: 0,
+        sites_truncated: false,
+        ambiguous_hop: false,
     }
 }
 
@@ -1719,8 +3341,12 @@ mod tests {
         let mut batch = Vec::new();
         for (rel, src) in files {
             let lang = languages::detect(std::path::Path::new(rel), src.as_bytes());
-            let tree = languages::parse(lang, src.as_bytes()).unwrap();
-            let fx = extract::extract(lang, &tree, src.as_bytes(), &extract::ExtractOptions::default());
+            let fx = if lang == LanguageId::Assembly {
+                crate::syntax::asm::scan(src)
+            } else {
+                let tree = languages::parse(lang, src.as_bytes()).unwrap();
+                extract::extract(lang, &tree, src.as_bytes(), &extract::ExtractOptions::default())
+            };
             batch.push(IndexedFile {
                 rel_path: (*rel).into(),
                 lang,
@@ -1742,7 +3368,7 @@ mod tests {
             ("c.rs", "fn dup() {}\n"),
         ]);
         let reader = store.reader();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let req = GraphRequest::CallGraph {
             name: "mid".into(),
             rel_path: "a.rs".into(),
@@ -1784,7 +3410,7 @@ mod tests {
             ("svc.go", "package p\ntype Base struct{}\ntype Svc struct { Base }\nfunc (s *Svc) Serve() {}\n"),
         ]);
         let reader = store.reader();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
 
         let rs_req = GraphRequest::UmlSymbol {
             name: "App".into(),
@@ -1880,6 +3506,7 @@ mod tests {
             exact_server: None,
             deepened: HashSet::new(),
             collapsed: HashSet::new(),
+            entry_paths: None,
         };
         let t0 = std::time::Instant::now();
         let rows = uml.to_tree_rows(&HashSet::new());
@@ -1905,6 +3532,7 @@ mod tests {
             exact_server: None,
             deepened: HashSet::new(),
             collapsed: HashSet::new(),
+            entry_paths: None,
         };
         let t0 = std::time::Instant::now();
         let rows = cg.to_tree_rows(&HashSet::new());
@@ -1933,7 +3561,7 @@ mod tests {
             ("other/main.c", "void other_callee(void) {}\nint main(void) { other_callee(); return 0; }\n"),
         ]);
         let reader = store.reader();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
 
         let strict_def = DefKey {
             rel_path: "src/main.c".into(),
@@ -2025,5 +3653,406 @@ mod tests {
             },
         };
         assert!(build(&reader, &missing_req, &cancel).is_err(), "strict root must never fall back to another file");
+    }
+
+    fn def_key_for(reader: &IndexReader, rel: &str, name: &str) -> DefKey {
+        let syms = reader.symbols_by_name_in_file(rel, name).unwrap();
+        let sym = syms.into_iter().find(|s| !s.is_declaration).expect("def present");
+        DefKey::from_stored(&sym)
+    }
+
+    fn route_names(g: &Graph, route_idx: usize) -> Vec<String> {
+        let ep = g.entry_paths.as_ref().unwrap();
+        ep.routes[route_idx].node_ids.iter().map(|&id| g.nodes[id].qualified_name.clone()).collect()
+    }
+
+    #[test]
+    fn entry_path_ranking_two_pass_suffix_suppression_and_alternatives() {
+        let (_dir, store) = index_files(&[
+            (
+                "src/app.c",
+                "void target(void) {}\n\
+                 void tail(void) { target(); }\n\
+                 void b1(void) { tail(); }\n\
+                 void b2(void) { tail(); }\n\
+                 void b3(void) { tail(); }\n\
+                 void b4(void) { tail(); }\n\
+                 void b5(void) { tail(); }\n\
+                 void main(void) { b1(); }\n\
+                 void Reset_Handler(void) { main(); }\n\
+                 void pin_harness(void) { b1(); b2(); b3(); b4(); b5(); }\n",
+            ),
+            (
+                "src/short_long.c",
+                "void leaf(void) {}\n\
+                 void mid(void) { leaf(); }\n\
+                 void entry_sl(void) { leaf(); mid(); }\n",
+            ),
+            (
+                "src/pin_dist.c",
+                "void dst(void) {}\n\
+                 void h1(void) { dst(); }\n\
+                 void h2(void) { h1(); }\n\
+                 void h3(void) { h2(); }\n\
+                 void h4(void) { h3(); }\n\
+                 void h5(void) { h4(); }\n\
+                 void h6(void) { h5(); }\n\
+                 void h7(void) { h6(); }\n\
+                 void pin_app(void) { h7(); }\n\
+                 void pin_test(void) { h1(); }\n",
+            ),
+        ]);
+        let reader = store.reader();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Nested entries: higher-ranked Reset_Handler (tier 1) suppresses strict suffix `main -> b1 -> tail -> target`
+        //    when `main` is tier 3. Plus 5 alternatives from pinned harness + 1 prod route:
+        //    Pass 1 picks best of `pin_harness` (tier 0) and `Reset_Handler` (tier 1), then Pass 2 fills remaining 3 slots!
+        let entries = vec![
+            EntryKey {
+                def: def_key_for(&reader, "src/app.c", "pin_harness"),
+                tier: 0,
+                picker_rank: 0,
+                tag: "pinned".into(),
+            },
+            EntryKey {
+                def: def_key_for(&reader, "src/app.c", "Reset_Handler"),
+                tier: 1,
+                picker_rank: 1,
+                tag: "ld: link.ld".into(),
+            },
+            EntryKey { def: def_key_for(&reader, "src/app.c", "main"), tier: 3, picker_rank: 2, tag: "lang".into() },
+        ];
+        let req = GraphRequest::EntryPath {
+            strict_target: Some(def_key_for(&reader, "src/app.c", "target")),
+            rel_path: "src/app.c".into(),
+            line: 0,
+            lang: LanguageId::C,
+            entries,
+        };
+        let g = build(&reader, &req, &cancel).unwrap();
+        let ep = g.entry_paths.as_ref().unwrap();
+        assert_eq!(ep.routes.len(), 5, "should cap at 5 routes");
+        assert!(!ep.partial_search, "display cap of 5 alone is not a search failure");
+        let heads: Vec<&str> = ep.routes.iter().map(|r| g.nodes[r.node_ids[0]].name.as_str()).collect();
+        assert_eq!(heads[0], "pin_harness", "Pass 1 slot 1 = pin");
+        assert_eq!(heads[1], "Reset_Handler", "Pass 1 slot 2 = prod entry");
+        assert!(
+            !heads.contains(&"main"),
+            "main -> b1 -> tail -> target must be suppressed as strict suffix of Reset_Handler"
+        );
+        assert_eq!(heads[2..].iter().filter(|&&h| h == "pin_harness").count(), 3, "Pass 2 fills 3 pin alternatives");
+
+        // 2. When `main` IS pinned (tier 0), shorter pinned `main` comes BEFORE `Reset_Handler` (tier 1), and BOTH stay!
+        let pinned_main_entries = vec![
+            EntryKey { def: def_key_for(&reader, "src/app.c", "main"), tier: 0, picker_rank: 0, tag: "pinned".into() },
+            EntryKey {
+                def: def_key_for(&reader, "src/app.c", "Reset_Handler"),
+                tier: 1,
+                picker_rank: 1,
+                tag: "ld: link.ld".into(),
+            },
+        ];
+        let req2 = GraphRequest::EntryPath {
+            strict_target: Some(def_key_for(&reader, "src/app.c", "target")),
+            rel_path: "src/app.c".into(),
+            line: 0,
+            lang: LanguageId::C,
+            entries: pinned_main_entries,
+        };
+        let g2 = build(&reader, &req2, &cancel).unwrap();
+        let ep2 = g2.entry_paths.as_ref().unwrap();
+        assert_eq!(ep2.routes.len(), 2);
+        assert_eq!(route_names(&g2, 0), vec!["main", "b1", "tail", "target"]);
+        assert_eq!(route_names(&g2, 1), vec!["Reset_Handler", "main", "b1", "tail", "target"]);
+
+        // 3. Short route + longer route from the same entry (`entry_sl -> leaf` AND `entry_sl -> mid -> leaf`).
+        let sl_req = GraphRequest::EntryPath {
+            strict_target: Some(def_key_for(&reader, "src/short_long.c", "leaf")),
+            rel_path: "src/short_long.c".into(),
+            line: 0,
+            lang: LanguageId::C,
+            entries: vec![EntryKey {
+                def: def_key_for(&reader, "src/short_long.c", "entry_sl"),
+                tier: 0,
+                picker_rank: 0,
+                tag: "pinned".into(),
+            }],
+        };
+        let gsl = build(&reader, &sl_req, &cancel).unwrap();
+        assert_eq!(gsl.entry_paths.as_ref().unwrap().routes.len(), 2);
+        assert_eq!(route_names(&gsl, 0), vec!["entry_sl", "leaf"]);
+        assert_eq!(route_names(&gsl, 1), vec!["entry_sl", "mid", "leaf"]);
+
+        // 4. Two pinned entries at different distances: 2-hop pinned test precedes 8-hop pinned app.
+        let dist_req = GraphRequest::EntryPath {
+            strict_target: Some(def_key_for(&reader, "src/pin_dist.c", "dst")),
+            rel_path: "src/pin_dist.c".into(),
+            line: 0,
+            lang: LanguageId::C,
+            entries: vec![
+                EntryKey {
+                    def: def_key_for(&reader, "src/pin_dist.c", "pin_app"),
+                    tier: 0,
+                    picker_rank: 0,
+                    tag: "pinned".into(),
+                },
+                EntryKey {
+                    def: def_key_for(&reader, "src/pin_dist.c", "pin_test"),
+                    tier: 0,
+                    picker_rank: 1,
+                    tag: "pinned, test".into(),
+                },
+            ],
+        };
+        let gdist = build(&reader, &dist_req, &cancel).unwrap();
+        assert_eq!(gdist.entry_paths.as_ref().unwrap().routes.len(), 2);
+        assert_eq!(gdist.nodes[gdist.entry_paths.as_ref().unwrap().routes[0].node_ids[0]].name, "pin_test");
+        assert_eq!(gdist.nodes[gdist.entry_paths.as_ref().unwrap().routes[1].node_ids[0]].name, "pin_app");
+    }
+
+    #[test]
+    fn entry_path_confidence_private_native_alias_toplevel_cycles_and_budgets() {
+        let (_dir, store) = index_files(&[
+            // Two same-name `work` methods on Foo vs Bar, plus qualified vs unqualified callers!
+            (
+                "src/methods.rs",
+                "struct Foo;\nstruct Bar;\n\
+                 impl Foo { fn work() {} }\n\
+                 impl Bar { fn work() {} }\n\
+                 fn prod_main() { Foo::work(); }\n\
+                 fn pin_ambig() { work(); }\n",
+            ),
+            // Same-file static private vs cross-file static rejection.
+            ("src/priv_a.c", "static void secret(void) {}\nvoid local_caller(void) { secret(); }\n"),
+            ("src/priv_b.c", "void remote_caller(void) { secret(); }\n"),
+            // Native alias: assembly calling `_c_leaf` resolves to C `c_leaf`, while Python `c_leaf()` is rejected.
+            ("src/native.c", "void c_leaf(void) {}\n"),
+            ("src/boot.S", ".global _start\n_start:\n    bl _c_leaf\n"),
+            ("scripts/py.py", "def py_entry():\n    c_leaf()\n"),
+            // Top-level Python call (no enclosing function).
+            ("scripts/top.py", "def py_target():\n    pass\npy_target()\n"),
+            // Pure cycle: must NOT become a zero-caller fallback root!
+            ("src/cycle.c", "void cyc_a(void) { cyc_b(); }\nvoid cyc_b(void) { cyc_a(); }\n"),
+            // Multi-site hop (3 calls on distinct lines) + repeated raw calls before another caller.
+            (
+                "src/sites.c",
+                "void multi_dst(void) {}\n\
+                 void caller_a(void) {\n\
+                     multi_dst();\n\
+                     multi_dst();\n\
+                     multi_dst();\n\
+                 }\n\
+                 void caller_b(void) { multi_dst(); }\n",
+            ),
+        ]);
+        let reader = store.reader();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // 1. Unambiguous production `prod_main` (tier 2) MUST beat ambiguous pinned `pin_ambig` (tier 0)!
+        let foo_work = reader
+            .symbols_by_name_in_file("src/methods.rs", "work")
+            .unwrap()
+            .into_iter()
+            .find(|s| s.owner_type.as_deref() == Some("Foo"))
+            .unwrap();
+        let g_conf = build(
+            &reader,
+            &GraphRequest::EntryPath {
+                strict_target: Some(DefKey::from_stored(&foo_work)),
+                rel_path: "src/methods.rs".into(),
+                line: foo_work.line,
+                lang: LanguageId::Rust,
+                entries: vec![
+                    EntryKey {
+                        def: def_key_for(&reader, "src/methods.rs", "pin_ambig"),
+                        tier: 0,
+                        picker_rank: 0,
+                        tag: "pinned".into(),
+                    },
+                    EntryKey {
+                        def: def_key_for(&reader, "src/methods.rs", "prod_main"),
+                        tier: 2,
+                        picker_rank: 1,
+                        tag: "cargo: app".into(),
+                    },
+                ],
+            },
+            &cancel,
+        )
+        .unwrap();
+        let ep_conf = g_conf.entry_paths.as_ref().unwrap();
+        assert_eq!(ep_conf.routes.len(), 2);
+        assert_eq!(g_conf.nodes[ep_conf.routes[0].node_ids[0]].name, "prod_main");
+        assert!(!ep_conf.routes[0].has_ambiguous_hop);
+        assert_eq!(g_conf.nodes[ep_conf.routes[1].node_ids[0]].name, "pin_ambig");
+        assert!(ep_conf.routes[1].has_ambiguous_hop, "ambiguous pinned route must be flagged");
+
+        // 2. Private C `static void secret`: only `local_caller` accepted, `remote_caller` rejected!
+        let g_priv = build(
+            &reader,
+            &GraphRequest::EntryPath {
+                strict_target: Some(def_key_for(&reader, "src/priv_a.c", "secret")),
+                rel_path: "src/priv_a.c".into(),
+                line: 0,
+                lang: LanguageId::C,
+                entries: vec![],
+            },
+            &cancel,
+        )
+        .unwrap();
+        let ep_priv = g_priv.entry_paths.as_ref().unwrap();
+        assert!(ep_priv.is_fallback_roots);
+        assert_eq!(ep_priv.routes.len(), 1);
+        assert_eq!(g_priv.nodes[ep_priv.routes[0].node_ids[0]].name, "local_caller");
+
+        // 3. Native alias `_start -> bl _c_leaf -> c_leaf`, rejecting Python `py_entry`.
+        let g_nat = build(
+            &reader,
+            &GraphRequest::EntryPath {
+                strict_target: Some(def_key_for(&reader, "src/native.c", "c_leaf")),
+                rel_path: "src/native.c".into(),
+                line: 0,
+                lang: LanguageId::C,
+                entries: vec![
+                    EntryKey {
+                        def: def_key_for(&reader, "src/boot.S", "_start"),
+                        tier: 1,
+                        picker_rank: 0,
+                        tag: "ld: link.ld".into(),
+                    },
+                    EntryKey {
+                        def: def_key_for(&reader, "scripts/py.py", "py_entry"),
+                        tier: 0,
+                        picker_rank: 1,
+                        tag: "pinned".into(),
+                    },
+                ],
+            },
+            &cancel,
+        )
+        .unwrap();
+        let ep_nat = g_nat.entry_paths.as_ref().unwrap();
+        assert_eq!(ep_nat.routes.len(), 1);
+        assert_eq!(g_nat.nodes[ep_nat.routes[0].node_ids[0]].name, "_start");
+
+        // 4. Top-level Python call becomes a synthetic file:line head.
+        let g_top = build(
+            &reader,
+            &GraphRequest::EntryPath {
+                strict_target: Some(def_key_for(&reader, "scripts/top.py", "py_target")),
+                rel_path: "scripts/top.py".into(),
+                line: 0,
+                lang: LanguageId::Python,
+                entries: vec![],
+            },
+            &cancel,
+        )
+        .unwrap();
+        let ep_top = g_top.entry_paths.as_ref().unwrap();
+        assert!(ep_top.is_fallback_roots);
+        assert_eq!(ep_top.routes.len(), 1);
+        assert_eq!(ep_top.routes[0].head_tag, "top-level");
+        assert!(g_top.nodes[ep_top.routes[0].node_ids[0]].external);
+
+        // 5. Pure cycle: zero fallback roots, cycle diagnostic present.
+        let g_cyc = build(
+            &reader,
+            &GraphRequest::EntryPath {
+                strict_target: Some(def_key_for(&reader, "src/cycle.c", "cyc_b")),
+                rel_path: "src/cycle.c".into(),
+                line: 0,
+                lang: LanguageId::C,
+                entries: vec![],
+            },
+            &cancel,
+        )
+        .unwrap();
+        assert!(g_cyc.entry_paths.as_ref().unwrap().routes.is_empty());
+        assert!(g_cyc.notes.iter().any(|n| n.contains("cycle")), "{:?}", g_cyc.notes);
+
+        // 6. Multi-site aggregation: 3 calls from `caller_a` count as ONE hop with 3 sites in source order.
+        let g_sites = build(
+            &reader,
+            &GraphRequest::EntryPath {
+                strict_target: Some(def_key_for(&reader, "src/sites.c", "multi_dst")),
+                rel_path: "src/sites.c".into(),
+                line: 0,
+                lang: LanguageId::C,
+                entries: vec![
+                    EntryKey {
+                        def: def_key_for(&reader, "src/sites.c", "caller_a"),
+                        tier: 0,
+                        picker_rank: 0,
+                        tag: "pinned".into(),
+                    },
+                    EntryKey {
+                        def: def_key_for(&reader, "src/sites.c", "caller_b"),
+                        tier: 1,
+                        picker_rank: 1,
+                        tag: "target".into(),
+                    },
+                ],
+            },
+            &cancel,
+        )
+        .unwrap();
+        let ep_sites = g_sites.entry_paths.as_ref().unwrap();
+        assert_eq!(ep_sites.routes.len(), 2);
+        assert_eq!(ep_sites.routes[0].hops[0].sites.len(), 3);
+        let lines: Vec<u32> = ep_sites.routes[0].hops[0].sites.iter().map(|s| s.line).collect();
+        assert_eq!(lines, vec![2, 3, 4], "sites must be preserved in source order");
+
+        // 7. Tight budgets mark `partial_search = true` honestly and NEVER misreport truncated
+        //    callers as zero-caller fallback roots.
+        let tight = EntryPathBudgets { max_raw_sites_per_def: 2, site_page_size: 2, ..Default::default() };
+        let g_lim = build_entry_path_with_budgets(
+            &reader,
+            Some(&def_key_for(&reader, "src/sites.c", "multi_dst")),
+            "src/sites.c",
+            0,
+            LanguageId::C,
+            &[],
+            tight,
+            &cancel,
+        )
+        .unwrap();
+        assert!(g_lim.entry_paths.as_ref().unwrap().partial_search);
+        assert!(g_lim.notes.iter().any(|n| n.contains("Partial — search limit reached")), "{:?}", g_lim.notes);
+
+        // 8. Dense branching graph hitting path-state cap terminates cleanly and marks partial.
+        let mut dense = String::from("void sink(void) {}\n");
+        for layer in 0..8 {
+            for k in 0..3 {
+                let next_calls = if layer == 0 {
+                    "sink();".to_string()
+                } else {
+                    format!("l{}_0(); l{}_1(); l{}_2();", layer - 1, layer - 1, layer - 1)
+                };
+                dense.push_str(&format!("void l{layer}_{k}(void) {{ {next_calls} }}\n"));
+            }
+        }
+        dense.push_str("void dense_entry(void) { l7_0(); l7_1(); l7_2(); }\n");
+        let (_dir2, store2) = index_files(&[("src/dense.c", &dense)]);
+        let reader2 = store2.reader();
+        let state_cap = EntryPathBudgets { max_path_states: 40, ..Default::default() };
+        let g_dense = build_entry_path_with_budgets(
+            &reader2,
+            Some(&def_key_for(&reader2, "src/dense.c", "sink")),
+            "src/dense.c",
+            0,
+            LanguageId::C,
+            &[EntryKey {
+                def: def_key_for(&reader2, "src/dense.c", "dense_entry"),
+                tier: 0,
+                picker_rank: 0,
+                tag: "pinned".into(),
+            }],
+            state_cap,
+            &cancel,
+        )
+        .unwrap();
+        assert!(g_dense.entry_paths.as_ref().unwrap().partial_search);
+        assert!(g_dense.notes.iter().any(|n| n.contains("Partial — search limit reached")));
     }
 }

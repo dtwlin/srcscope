@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::{App, AppEvent, Focus, Level, Overlay, PickItem, Picker, PickerKind, Tab};
 use crate::entry::{self, DefKey, DiscoverInput, Discovery, EntryKind, EntryPoint};
 use crate::index::walker::Phase;
+use crate::model::LanguageId;
 use crate::session::{MAX_PINNED_ENTRIES, PinnedEntry};
 use crate::text;
 use crate::tui::render::clip;
@@ -18,6 +19,23 @@ use crate::tui::view::Cursor;
 pub(super) struct PendingEntryFlow {
     pub owner_token: u64,
     pub index_gen: u64,
+}
+
+/// Pending `g p` / `:entry-path` (or Entry Path `:graph-refresh`) waiting for index
+/// completion and/or full entry discovery before launching the single bounded route search.
+#[derive(Clone, Debug)]
+pub(super) struct PendingEntryPath {
+    pub owner_token: u64,
+    pub index_gen: u64,
+    pub strict_target: Option<DefKey>,
+    pub rel_path: String,
+    pub line: u32,
+    pub lang: LanguageId,
+    pub is_refresh: bool,
+    pub keep_pin: bool,
+    pub preserve_route_keys: Option<Vec<DefKey>>,
+    pub preserve_node_key: Option<DefKey>,
+    pub waiting_for_index: bool,
 }
 
 #[derive(Default)]
@@ -36,6 +54,8 @@ pub struct EntriesState {
     refresh_queued: bool,
     /// Pending `:entry-flow` waiting on discovery.
     pub(super) pending_flow: Option<PendingEntryFlow>,
+    /// Pending `g p` / `:entry-path` waiting on index completion and/or full discovery.
+    pub(super) pending_path: Option<PendingEntryPath>,
     /// Per-workspace manual entry pins persisted in `Session`.
     pub pins: Vec<PinnedEntry>,
     req: u64,
@@ -60,6 +80,13 @@ impl App {
             && self.drawer.call_graph.owner_token == pf.owner_token
         {
             self.drawer.call_graph.busy = false;
+            self.drawer.call_graph.busy_label = None;
+        }
+        if let Some(pp) = self.entries.pending_path.take()
+            && self.drawer.call_graph.owner_token == pp.owner_token
+        {
+            self.drawer.call_graph.busy = false;
+            self.drawer.call_graph.busy_label = None;
         }
         self.entries.req = self.entries.req.wrapping_add(1);
         if let Some(Overlay::Picker(p)) = &mut self.overlay
@@ -83,6 +110,13 @@ impl App {
             && self.drawer.call_graph.owner_token == pf.owner_token
         {
             self.drawer.call_graph.busy = false;
+            self.drawer.call_graph.busy_label = None;
+        }
+        if let Some(pp) = self.entries.pending_path.take()
+            && self.drawer.call_graph.owner_token == pp.owner_token
+        {
+            self.drawer.call_graph.busy = false;
+            self.drawer.call_graph.busy_label = None;
         }
         self.entries.req = self.entries.req.wrapping_add(1);
         let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
@@ -99,7 +133,22 @@ impl App {
         self.index_initial_done = true;
         self.entries.error = None;
         self.mark_call_graph_stale();
+        let waiting_path = self.entries.pending_path.take().filter(|pp| {
+            pp.waiting_for_index
+                && pp.index_gen == self.index_gen
+                && pp.owner_token == self.drawer.call_graph.owner_token
+                && (pp.is_refresh || !self.drawer.call_graph.pinned)
+        });
         self.invalidate_entries(true);
+        if let Some(mut pp) = waiting_path {
+            pp.waiting_for_index = false;
+            self.entries.pending_path = Some(pp);
+            self.drawer.call_graph.busy = true;
+            self.drawer.call_graph.busy_label = Some("Finding routes…");
+            if !self.entries.busy && self.index.is_some() {
+                self.start_entries_discovery();
+            }
+        }
     }
 
     /// Called on post-startup incremental `Batch`/`Removed` index updates.
@@ -134,6 +183,16 @@ impl App {
             && self.drawer.call_graph.owner_token == pf.owner_token
         {
             self.drawer.call_graph.busy = false;
+            self.drawer.call_graph.busy_label = None;
+        }
+        if let Some(pp) = self.entries.pending_path.take()
+            && self.drawer.call_graph.owner_token == pp.owner_token
+        {
+            self.drawer.call_graph.busy = false;
+            self.drawer.call_graph.busy_label = None;
+            if self.drawer.call_graph.graph.is_none() {
+                self.drawer.call_graph.error = Some(format!("index failed: {msg}"));
+            }
         }
         self.entries.error = Some(msg.to_string());
         if let Some(Overlay::Picker(p)) = &mut self.overlay
@@ -177,6 +236,7 @@ impl App {
                 busy: false,
                 preview_scroll: 0,
                 original_theme: None,
+                call_site_ctx: None,
             }));
             self.dirty = true;
             return;
@@ -200,6 +260,7 @@ impl App {
                 busy: true,
                 preview_scroll: 0,
                 original_theme: None,
+                call_site_ctx: None,
             }));
         }
         self.start_entries_discovery();
@@ -259,9 +320,12 @@ impl App {
         // of caching stale data.
         if content_rev != self.index_content_rev {
             let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
+            let has_pending_path = self.entries.pending_path.as_ref().is_some_and(|pp| !pp.waiting_for_index);
             self.entries.refresh_queued = false;
-            if picker_open && self.index.is_some() {
-                if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            if (picker_open || has_pending_path) && self.index.is_some() {
+                if let Some(Overlay::Picker(p)) = &mut self.overlay
+                    && p.kind == PickerKind::EntryPoints
+                {
                     p.busy = true;
                 }
                 self.start_entries_discovery();
@@ -316,6 +380,7 @@ impl App {
                         && self.layout.drawer
                     {
                         self.drawer.call_graph.busy = false;
+                        self.drawer.call_graph.busy_label = None;
                         if let Some(ep) = arc.entries.iter().find(|e| e.is_eligible_for_auto())
                             && let Some(def) = ep.def_key().cloned()
                         {
@@ -325,6 +390,37 @@ impl App {
                         }
                     } else if pf.owner_token == self.drawer.call_graph.owner_token {
                         self.drawer.call_graph.busy = false;
+                        self.drawer.call_graph.busy_label = None;
+                    }
+                }
+                if !arc.partial
+                    && let Some(pp) = self.entries.pending_path.take()
+                {
+                    let in_overlay = matches!(self.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph);
+                    let visible = self.layout.drawer || in_overlay;
+                    let pin_ok = pp.is_refresh || !self.drawer.call_graph.pinned;
+                    if pp.index_gen == self.index_gen
+                        && pp.owner_token == self.drawer.call_graph.owner_token
+                        && visible
+                        && pin_ok
+                    {
+                        let keys = entry::entry_keys_for_path(&arc);
+                        self.start_entry_path_job(
+                            pp.strict_target,
+                            pp.rel_path,
+                            pp.line,
+                            pp.lang,
+                            keys,
+                            pp.is_refresh,
+                            pp.keep_pin,
+                            pp.preserve_route_keys,
+                            pp.preserve_node_key,
+                            Some(pp.owner_token),
+                            false,
+                        );
+                    } else if pp.owner_token == self.drawer.call_graph.owner_token {
+                        self.drawer.call_graph.busy = false;
+                        self.drawer.call_graph.busy_label = None;
                     }
                 }
                 if requeue
@@ -342,6 +438,16 @@ impl App {
                     && pf.owner_token == self.drawer.call_graph.owner_token
                 {
                     self.drawer.call_graph.busy = false;
+                    self.drawer.call_graph.busy_label = None;
+                }
+                if let Some(pp) = self.entries.pending_path.take()
+                    && pp.owner_token == self.drawer.call_graph.owner_token
+                {
+                    self.drawer.call_graph.busy = false;
+                    self.drawer.call_graph.busy_label = None;
+                    if self.drawer.call_graph.graph.is_none() && e != "cancelled" {
+                        self.drawer.call_graph.error = Some(format!("entry discovery failed: {e}"));
+                    }
                 }
                 if e != "cancelled" {
                     self.entries.error = Some(e.clone());
@@ -503,6 +609,143 @@ impl App {
             self.center_if_offscreen();
         }
         self.start_entry_flow(def, existing_owner);
+    }
+
+    /// Launches Entry Path (`g p` / `:entry-path`) for the enclosing function under the cursor.
+    pub(super) fn open_entry_path(&mut self) {
+        if self.is_markdown_preview() {
+            return self.toast(Level::Info, "switch to raw view (Space M) for this action".into());
+        }
+        if self.guard_pinned_call_graph() {
+            return;
+        }
+        if self.index.is_none() {
+            return self.toast(Level::Warn, "index is not available for entry paths".into());
+        }
+        if self.index_progress().is_some_and(|(p, ..)| p == Phase::Failed) {
+            return self.toast(Level::Warn, "index failed — entry paths unavailable".into());
+        }
+        let Some(buf) = self.code.buf.clone() else {
+            return self.toast(Level::Info, "no file open".into());
+        };
+        if !buf.lang.is_indexed() {
+            return self.toast(Level::Info, "entry paths require an indexed language".into());
+        }
+        let strict_target = self.code_here_def();
+        if strict_target.is_none() && self.syntax_for(&buf).is_some() {
+            return self.toast(
+                Level::Info,
+                "no enclosing function under the cursor — move inside a function to trace entry paths".into(),
+            );
+        }
+        let rel_path = self.rel(&buf.path);
+        let line = self.code.cur.line as u32;
+        let lang = buf.lang;
+
+        // If full index & fresh completed discovery cache exist, launch one bounded search immediately.
+        if self.index_ready_for_full_discovery()
+            && let Some(cached) = self.entries.cache.clone()
+            && !cached.partial
+            && self.entries.cache_rev == self.index_content_rev
+        {
+            let keys = entry::entry_keys_for_path(&cached);
+            self.start_entry_path_job(strict_target, rel_path, line, lang, keys, false, false, None, None, None, true);
+            return;
+        }
+
+        // Otherwise reserve the Call Graph tab owner and queue behind index/discovery completion.
+        let owner_token = self.reserve_call_graph_owner();
+        let waiting_for_index = !self.index_ready_for_full_discovery();
+        self.entries.pending_path = Some(PendingEntryPath {
+            owner_token,
+            index_gen: self.index_gen,
+            strict_target,
+            rel_path,
+            line,
+            lang,
+            is_refresh: false,
+            keep_pin: false,
+            preserve_route_keys: None,
+            preserve_node_key: None,
+            waiting_for_index,
+        });
+        self.drawer.tab = Some(Tab::CallGraph);
+        self.drawer.last_graph_tab = Some(Tab::CallGraph);
+        self.drawer.call_graph.busy = true;
+        self.drawer.call_graph.busy_label =
+            Some(if waiting_for_index { "Waiting for index…" } else { "Finding routes…" });
+        if self.drawer.call_graph.graph.is_none() {
+            self.drawer.call_graph.error = None;
+        }
+        if !matches!(self.overlay, Some(Overlay::GraphCanvas(_))) {
+            self.layout.drawer = true;
+            self.focus = Focus::Drawer;
+        }
+        if !waiting_for_index {
+            self.start_entries_discovery();
+        }
+        self.dirty = true;
+    }
+
+    /// Queues an explicit `:graph-refresh` / `R` for a saved Entry Path target without
+    /// substituting the current cursor, refreshing discovery first when its cache is stale.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn queue_entry_path_refresh(
+        &mut self,
+        strict_target: Option<DefKey>,
+        rel_path: String,
+        line: u32,
+        lang: LanguageId,
+        keep_pin: bool,
+        preserve_route_keys: Option<Vec<DefKey>>,
+        preserve_node_key: Option<DefKey>,
+    ) {
+        if self.index.is_none() {
+            return self.toast(Level::Warn, "index is not available for entry paths".into());
+        }
+        if self.index_ready_for_full_discovery()
+            && let Some(cached) = self.entries.cache.clone()
+            && !cached.partial
+            && self.entries.cache_rev == self.index_content_rev
+        {
+            let keys = entry::entry_keys_for_path(&cached);
+            self.start_entry_path_job(
+                strict_target,
+                rel_path,
+                line,
+                lang,
+                keys,
+                true,
+                keep_pin,
+                preserve_route_keys,
+                preserve_node_key,
+                None,
+                false,
+            );
+            return;
+        }
+        let owner_token = self.reserve_call_graph_owner();
+        let waiting_for_index = !self.index_ready_for_full_discovery();
+        self.entries.pending_path = Some(PendingEntryPath {
+            owner_token,
+            index_gen: self.index_gen,
+            strict_target,
+            rel_path,
+            line,
+            lang,
+            is_refresh: true,
+            keep_pin,
+            preserve_route_keys,
+            preserve_node_key,
+            waiting_for_index,
+        });
+        self.drawer.call_graph.busy = true;
+        self.drawer.call_graph.busy_label =
+            Some(if waiting_for_index { "Waiting for index…" } else { "Finding routes…" });
+        if !waiting_for_index {
+            self.start_entries_discovery();
+        }
+        self.dirty = true;
     }
 
     /// Removes the highlighted pinned entry (including an unresolved pin) directly from the picker.
@@ -715,6 +958,7 @@ fn build_entry_pick_items(root: &Path, disc: &Discovery) -> Vec<PickItem> {
                 theme: None,
                 link_dest: None,
                 entry_idx: Some(idx),
+                site_idx: None,
                 matches: Vec::new(),
             }
         })

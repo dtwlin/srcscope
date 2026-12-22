@@ -13,7 +13,7 @@ cargo fmt --check
 
 `cargo test` includes headless end-to-end tests of the user interface
 (`tests/app_flow.rs`, `tests/ui_flow.rs`, `tests/mouse_flow.rs`,
-`tests/milestone2_flow.rs`), mock-LSP hybrid routing & accuracy tests
+`tests/milestone2_flow.rs`, `tests/entry_points_tests.rs`), mock-LSP hybrid routing & accuracy tests
 (`tests/lsp_hybrid_tests.rs`), loopback Gemini REST/SSE, security, context, and Settings
 UI tests (`tests/ai_security_tests.rs`), 2D graph canvas & export security tests
 (`tests/graph_tests.rs`), theming, right-click context menu & giant-file rendering tests
@@ -42,7 +42,7 @@ is a deliberate change: update `rust-version` and the CI job together.
 | Rendering | `tui/render.rs`, `tui/render_ai.rs`, `tui/render_graph.rs`, `tui/markdown.rs`, `tui/theme.rs`, `tui/view.rs` | Drawing from already-loaded state (no file system access while drawing), 2D graph canvas & context menu renderer, incremental cached Markdown renderer, 8 built-in + custom TOML themes, cursor motions |
 | AI (Gemini) | `ai/{mod,client,context,prompts,redact,cache,consent}.rs` | Synchronous `ureq` + `rustls` (`ring` + platform verifier) REST/SSE client, off-UI `IndexReader` context builder, CSPRNG-nonced prompts, secret redaction & denylist, pre-nonce LRU cache, fail-closed repo consent |
 | Language servers | `lsp/{mod,registry,proto,client}.rs` | Trust-gated JSON-RPC 2.0 / LSP 3.17 stdio client, safe binary lookup, `$/progress` tracking, exact `$/cancelRequest`, read-only server request replies, call/type hierarchy queries |
-| Structure & Git | `graph/{model,layout,export}.rs`, `git.rs` | Call graph & UML focus builder, compact Unicode tree, Sugiyama layered 2D canvas, injection-safe export, read-only `git blame`/`show` |
+| Structure & Git | `graph/{model,layout,export}.rs`, `git.rs` | Call graph, Startup Flow, bounded multi-route Entry Path & UML builder, compact Unicode tree, Sugiyama layered 2D canvas, injection-safe active/all-route export, read-only `git blame`/`show` |
 | Index | `index/walker.rs`, `index/store.rs`, `index/arena.rs`, `index/search.rs` | Background walk and extraction, the single SQLite writer, read-only queries (`IndexReader`), the in-memory symbol arena, workspace grep |
 | Language support | `syntax/languages.rs`, `syntax/highlight.rs`, `syntax/extract/*.rs`, `syntax/asm.rs` | Tree-sitter parsing with deadlines, highlighting, per-language extractors, the assembly scanner |
 | Navigation logic | `intel.rs`, `entry.rs`, `nav/*.rs` | Definition ranking, static read-only entry-point discovery, hover text, buffers, include resolution, jump history |
