@@ -388,6 +388,27 @@ impl App {
         Some((buf, s, e))
     }
 
+    /// Innermost entry-eligible definition (Function, Method, or Label; never a declaration
+    /// or macro) enclosing 0-based `line` in `buf`, from already-parsed syntax.
+    pub(super) fn enclosing_entry_symbol(
+        &self,
+        buf: &SourceBuffer,
+        line: usize,
+    ) -> Option<crate::model::ExtractedSymbol> {
+        let syn = self.syntax_for(buf)?;
+        syn.extract
+            .symbols
+            .iter()
+            .filter(|s| {
+                !s.is_declaration
+                    && crate::entry::is_entry_symbol_kind(s.kind)
+                    && s.start_line as usize <= line
+                    && line <= s.end_line as usize
+            })
+            .min_by_key(|s| (s.end_line - s.start_line, s.line, s.col))
+            .cloned()
+    }
+
     fn enclosing_scope(&self, buf: &SourceBuffer, line: usize) -> Option<(usize, usize)> {
         let syn = self.syntax_for(buf)?;
         syn.extract
@@ -500,6 +521,7 @@ impl App {
                 pos: Some((c.line, c.col)),
                 theme: None,
                 link_dest: None,
+                entry_idx: None,
                 matches: Vec::new(),
             })
             .collect();
@@ -607,6 +629,7 @@ impl App {
                         pos: None,
                         theme: None,
                         link_dest: None,
+                        entry_idx: None,
                         matches: Vec::new(),
                     })
                     .collect::<Vec<_>>();

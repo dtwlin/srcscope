@@ -62,6 +62,10 @@ pub enum MenuCommand {
     AiCopyReply,
     /// Clear the active AI conversation thread.
     AiClearThread,
+    /// Pin the enclosing function as a workspace entry point.
+    EntryPin,
+    /// Unpin the enclosing function from workspace entry points.
+    EntryUnpin,
     /// Close the currently focused/targeted pane or overlay.
     CloseTarget(CloseKind),
 }
@@ -241,6 +245,13 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 item("Copy file path", "", MenuCommand::CopyPath),
                 act("Open in $EDITOR", "Space E", Action::Edit),
                 act("Settings", ":settings", Action::OpenSettings),
+                MenuEntry::Separator,
+                act("Entry points", "Space r", Action::EntryPoints),
+                if app.is_current_entry_pinned() {
+                    item("Unpin entry point", ":entry-unpin", MenuCommand::EntryUnpin)
+                } else {
+                    item("Pin as entry point", ":entry-pin", MenuCommand::EntryPin)
+                },
             ]);
             ("Code", v)
         }
@@ -257,6 +268,8 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 act("Choose theme", "Space T", Action::ThemePicker),
                 act("Settings", ":settings", Action::OpenSettings),
                 act("Help", "F1", Action::Help),
+                MenuEntry::Separator,
+                act("Entry points", "Space r", Action::EntryPoints),
             ],
         ),
         HitTarget::SidebarFrame | HitTarget::SidebarTab(_) | HitTarget::SidebarList { .. } => match app.layout.side_tab
@@ -568,6 +581,8 @@ impl App {
             MenuCommand::AiRegenerate => self.ai_regenerate(),
             MenuCommand::AiCopyReply => self.ai_copy_latest_reply(),
             MenuCommand::AiClearThread => self.ai_clear_thread(),
+            MenuCommand::EntryPin => self.entry_pin_current(),
+            MenuCommand::EntryUnpin => self.entry_unpin_current(),
             MenuCommand::CloseTarget(kind) => match kind {
                 CloseKind::Sidebar => {
                     self.layout.sidebar = false;

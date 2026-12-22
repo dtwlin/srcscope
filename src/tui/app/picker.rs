@@ -18,6 +18,8 @@ pub struct PickItem {
     pub pos: Option<(usize, usize)>,
     pub theme: Option<String>,
     pub link_dest: Option<String>,
+    /// Index into `App::entries.displayed` when this row belongs to `PickerKind::EntryPoints`.
+    pub entry_idx: Option<usize>,
     pub matches: Vec<usize>,
 }
 
@@ -29,6 +31,7 @@ pub enum PickerKind {
     Definitions,
     Themes,
     MarkdownLinks,
+    EntryPoints,
 }
 
 pub struct Picker {
@@ -145,6 +148,7 @@ impl App {
                         pos: Some((s.line as usize, s.col as usize)),
                         theme: None,
                         link_dest: None,
+                        entry_idx: None,
                         matches: Vec::new(),
                     })
                     .collect();
@@ -163,6 +167,7 @@ impl App {
                             pos: None,
                             theme: Some(t),
                             link_dest: None,
+                            entry_idx: None,
                             matches: Vec::new(),
                         }
                     })
@@ -194,13 +199,14 @@ impl App {
                             pos: None,
                             theme: None,
                             link_dest: Some(e.dest.clone()),
+                            entry_idx: None,
                             matches: Vec::new(),
                         }
                     })
                     .collect();
                 (format!("Links ({})", items.len()), items)
             }
-            PickerKind::Definitions => return,
+            PickerKind::Definitions | PickerKind::EntryPoints => return,
         };
         let original_theme = (kind == PickerKind::Themes).then(|| self.theme.name.clone());
         self.overlay = Some(Overlay::Picker(Picker {
@@ -238,6 +244,7 @@ impl App {
                     pos: None,
                     theme: None,
                     link_dest: None,
+                    entry_idx: None,
                     matches: Vec::new(),
                 });
             }
@@ -283,6 +290,7 @@ impl App {
                                     pos: None,
                                     theme: None,
                                     link_dest: None,
+                                    entry_idx: None,
                                 }
                             })
                             .collect();
@@ -311,6 +319,7 @@ impl App {
                                     pos: Some((e.line as usize, e.col as usize)),
                                     theme: None,
                                     link_dest: None,
+                                    entry_idx: None,
                                 })
                             })
                             .collect();
@@ -374,6 +383,9 @@ impl App {
                 return;
             }
             KeyCode::Enter => return self.picker_accept(),
+            KeyCode::Char('x') if ctrl && p.kind == PickerKind::EntryPoints => {
+                return self.unpin_selected_entry_in_picker();
+            }
             KeyCode::Down | KeyCode::Tab => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
             KeyCode::Up | KeyCode::BackTab => p.sel = p.sel.saturating_sub(1),
             KeyCode::Char('j' | 'n') if ctrl => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
@@ -429,6 +441,10 @@ impl App {
         if let Some(dest) = item.link_dest {
             self.follow_markdown_link(&dest);
             self.focus = Focus::Code;
+            return;
+        }
+        if p.kind == PickerKind::EntryPoints {
+            self.accept_entry_picker_item(&item);
             return;
         }
         if let Some(path) = item.path {

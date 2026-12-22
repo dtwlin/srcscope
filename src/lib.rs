@@ -13,6 +13,8 @@ pub mod config;
 #[doc(hidden)]
 pub mod editor;
 #[doc(hidden)]
+pub mod entry;
+#[doc(hidden)]
 pub mod eval;
 #[doc(hidden)]
 pub mod git;

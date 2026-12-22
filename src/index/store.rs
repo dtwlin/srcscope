@@ -781,6 +781,169 @@ impl IndexReader {
         Ok(out)
     }
 
+    /// All symbols matching `name` in `rel_path` without a global name limit.
+    pub fn symbols_by_name_in_file(&self, rel_path: &str, name: &str) -> Result<Vec<StoredSymbol>> {
+        let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE f.rel_path = ?1 AND s.name = ?2
+             ORDER BY s.is_declaration ASC, s.line, s.col"
+        ))?;
+        let rows = stmt.query_map(params![rel_path, name], |r| row_to_symbol(r, 0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(sym) = row? {
+                out.push(sym);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Entry-eligible definitions (`!is_declaration`, kind Function/Method/Label) matching
+    /// `name`, applying filters in SQL before the limit. Returns `(rows, truncated)`.
+    pub fn entry_symbols_by_name(
+        &self,
+        name: &str,
+        lang: Option<LanguageId>,
+        limit: usize,
+    ) -> Result<(Vec<StoredSymbol>, bool)> {
+        let Some(conn) = self.pool.get()? else { return Ok((Vec::new(), false)) };
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let sql = match lang {
+            Some(l) => format!(
+                "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND s.is_declaration = 0 AND s.kind IN (1, 2, 8) AND f.lang IN ({})
+                 ORDER BY f.rel_path, s.line, s.col, s.id
+                 LIMIT ?2",
+                lang_in_clause(l)
+            ),
+            None => format!(
+                "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+                 WHERE s.name = ?1 AND s.is_declaration = 0 AND s.kind IN (1, 2, 8)
+                 ORDER BY f.rel_path, s.line, s.col, s.id
+                 LIMIT ?2"
+            ),
+        };
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![name, fetch], |r| row_to_symbol(r, 0))?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for row in rows {
+            if let Some(sym) = row? {
+                if out.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                out.push(sym);
+            }
+        }
+        Ok((out, truncated))
+    }
+
+    /// Count of outgoing call and branch sites recorded inside `symbol_id`.
+    pub fn outgoing_call_count(&self, symbol_id: i64) -> Result<usize> {
+        let Some(conn) = self.pool.get()? else { return Ok(0) };
+        let mut stmt = conn.prepare_cached(
+            "SELECT COUNT(*) FROM call_edges
+             WHERE enclosing_symbol_id = ?1 AND edge_kind IN (1, 2)",
+        )?;
+        let n: i64 = stmt.query_row(params![symbol_id], |r| r.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Heuristic call-root candidates: non-declaration Functions, Methods, or Labels with at
+    /// least `min_call_sites` outgoing call/branch sites and no incoming call/branch from a
+    /// compatible language family. Runs with SQLite progress-handler cancellation and returns
+    /// `(candidates, truncated)`.
+    pub fn call_root_candidates(
+        &self,
+        min_call_sites: usize,
+        candidate_pool: usize,
+        limit: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(Vec<(StoredSymbol, usize)>, bool)> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(interrupted_err());
+        }
+        let Some(mut conn) = self.pool.get()? else { return Ok((Vec::new(), false)) };
+        struct ProgressGuard<'a> {
+            conn: PooledConn<'a>,
+        }
+        impl Drop for ProgressGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+            }
+        }
+        let c = cancel.clone();
+        conn.progress_handler(1024, Some(move || c.load(Ordering::Relaxed)))?;
+        let guard = ProgressGuard { conn };
+
+        let min_n = i64::try_from(min_call_sites).unwrap_or(i64::MAX);
+        let pool_fetch = i64::try_from(candidate_pool.saturating_add(1)).unwrap_or(i64::MAX);
+        let out_fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        // Check whether the top-N pool itself hit its bound.
+        let pool_sql = format!(
+            "SELECT {SYMBOL_COLS}, t.n, t.pool_hit
+             FROM (
+                 SELECT sid, n,
+                        (CASE WHEN COUNT(*) OVER () > ?2 THEN 1 ELSE 0 END) AS pool_hit
+                 FROM (
+                     SELECT enclosing_symbol_id AS sid, COUNT(*) AS n
+                     FROM call_edges
+                     WHERE enclosing_symbol_id IS NOT NULL AND edge_kind IN (1, 2)
+                     GROUP BY enclosing_symbol_id
+                     HAVING n >= ?1
+                     ORDER BY n DESC, sid ASC
+                     LIMIT ?3
+                 )
+                 LIMIT ?2
+             ) t
+             JOIN symbols s ON s.id = t.sid
+             JOIN files f ON f.id = s.file_id
+             WHERE s.is_declaration = 0 AND s.kind IN (1, 2, 8)
+               AND NOT EXISTS (
+                   SELECT 1 FROM call_edges c
+                   JOIN files ef ON ef.id = c.file_id
+                   WHERE c.callee_name = s.name
+                     AND c.edge_kind IN (1, 2)
+                     AND (
+                         ef.lang = f.lang
+                         OR (f.lang IN (2, 3, 4) AND ef.lang IN (2, 3, 4))
+                         OR (f.lang IN (8, 9, 10) AND ef.lang IN (8, 9, 10))
+                     )
+               )
+             ORDER BY t.n DESC, f.rel_path ASC, s.line ASC, s.col ASC, s.id ASC
+             LIMIT ?4"
+        );
+        let pool_cap = i64::try_from(candidate_pool).unwrap_or(i64::MAX);
+        let mut stmt = guard.conn.prepare_cached(&pool_sql)?;
+        let rows = stmt.query_map(params![min_n, pool_cap, pool_fetch, out_fetch], |r| {
+            let sym = row_to_symbol(r, 0)?;
+            let count = usize::try_from(r.get::<_, i64>(16)?).unwrap_or(0);
+            let pool_hit = r.get::<_, i64>(17)? != 0;
+            Ok((sym, count, pool_hit))
+        })?;
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for row in rows {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(interrupted_err());
+            }
+            let (sym, count, pool_hit) = row?;
+            if pool_hit {
+                truncated = true;
+            }
+            if let Some(sym) = sym {
+                if out.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                out.push((sym, count));
+            }
+        }
+        Ok((out, truncated))
+    }
+
     /// All symbols recorded for `rel_path`, in source order.
     pub fn symbols_in_file(&self, rel_path: &str) -> Result<Vec<StoredSymbol>> {
         let Some(conn) = self.pool.get()? else { return Ok(Vec::new()) };
@@ -1654,5 +1817,84 @@ mod tests {
         let store = Store::open_with(Some(cache.path()), repo, 1, false).unwrap();
         assert!(!store.ephemeral && !store.read_only);
         assert!(store.load_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn call_root_candidates_filters_called_decls_and_unrelated_languages() {
+        use crate::model::ExtractedCall;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        let mut w = store.writer().unwrap();
+
+        let mk_fn = |name: &str, line: u32, is_decl: bool| crate::model::ExtractedSymbol {
+            name: name.into(),
+            qualified_name: name.into(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            is_declaration: is_decl,
+            owner_type: None,
+            line,
+            col: 0,
+            start_line: line,
+            end_line: line + 2,
+            signature: format!("void {name}()"),
+            parent: None,
+        };
+        let mk_call = |callee: &str, line: u32, enclosing: u32| ExtractedCall {
+            callee: callee.into(),
+            qualifier: None,
+            line,
+            col: 4,
+            kind: EdgeKind::Call,
+            enclosing: Some(enclosing),
+        };
+
+        let c_file = IndexedFile {
+            rel_path: "src/app.c".into(),
+            lang: LanguageId::C,
+            stamp: DiskStamp { mtime_ns: 1, size: 100 },
+            line_count: 40,
+            extract: FileExtract {
+                symbols: vec![mk_fn("boot_root", 1, false), mk_fn("helper", 10, false), mk_fn("decl_only", 20, true)],
+                calls: vec![
+                    mk_call("helper", 2, 0),
+                    mk_call("init_hw", 3, 0),
+                    mk_call("low_a", 11, 1),
+                    mk_call("low_b", 12, 1),
+                    mk_call("decl_a", 21, 2),
+                    mk_call("decl_b", 22, 2),
+                ],
+                ..Default::default()
+            },
+        };
+        // Python calling `boot_root` must NOT suppress the C call root.
+        let py_file = IndexedFile {
+            rel_path: "scripts/tool.py".into(),
+            lang: LanguageId::Python,
+            stamp: DiskStamp { mtime_ns: 1, size: 50 },
+            line_count: 10,
+            extract: FileExtract {
+                symbols: vec![mk_fn("py_runner", 1, false)],
+                calls: vec![mk_call("boot_root", 2, 0)],
+                ..Default::default()
+            },
+        };
+        w.write_batch(&[c_file, py_file]).unwrap();
+        w.finish().unwrap();
+
+        let reader = store.reader();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (roots, trunc) = reader.call_root_candidates(2, 4000, 50, &cancel).unwrap();
+        assert!(!trunc);
+        let names: Vec<&str> = roots.iter().map(|(s, _)| s.name.as_str()).collect();
+        assert_eq!(names, vec!["boot_root"]);
+        assert_eq!(roots[0].1, 2);
+        assert_eq!(reader.outgoing_call_count(roots[0].0.id).unwrap(), 2);
+
+        // Pre-cancelled call fails promptly with interruption error.
+        cancel.store(true, Ordering::Relaxed);
+        let err = reader.call_root_candidates(2, 4000, 50, &cancel).unwrap_err();
+        assert!(is_interrupted_sqlite_error(&err), "{err:#}");
     }
 }

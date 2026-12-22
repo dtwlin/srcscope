@@ -17,6 +17,8 @@ impl App {
     /// index started without emitting a warning or error toast.
     pub(super) fn start_index(&mut self, wipe: bool) -> bool {
         self.index_gen += 1;
+        self.index_initial_done = false;
+        self.invalidate_entries(false);
         self.compact_pending = None;
         if !self.indexable_root() {
             return false;
@@ -53,6 +55,8 @@ impl App {
         }
         let old = self.index.take();
         self.index_gen += 1;
+        self.index_initial_done = false;
+        self.invalidate_entries(false);
         self.compact_pending = None;
         self.index_summary = None;
         let abort = Arc::new(AtomicBool::new(false));
@@ -135,6 +139,7 @@ impl App {
         };
         self.marks = session.bookmarks.clone();
         self.jumps = session.jump_stack();
+        self.entries.pins = session.pinned_entries.clone();
         if let Some(file) = &target.file {
             let line = target.line.map(|l| l - 1).unwrap_or(0);
             let col = target.col.map(|c| c - 1).unwrap_or(0);
@@ -160,6 +165,7 @@ impl App {
             bookmarks: self.marks.clone(),
             jumps: self.jumps.entries().to_vec(),
             jump_idx: self.jumps.index(),
+            pinned_entries: self.entries.pins.clone(),
         };
         if let Some(p) = &self.session_path
             && let Err(e) = s.save(p, &self.root)
@@ -173,6 +179,7 @@ impl App {
         for c in [
             self.search_cancel.as_ref(),
             self.blame.cancel.as_ref(),
+            self.entries.cancel.as_ref(),
             self.drawer.commit.cancel.as_ref(),
             self.drawer.call_graph.cancel.as_ref(),
             self.drawer.uml.cancel.as_ref(),
@@ -229,12 +236,14 @@ impl App {
                     pending.push(ArenaDelta::Batch(u.clone()));
                 }
                 self.arena.apply(u);
+                self.on_entries_incremental_update();
             }
             IndexEvent::Removed(ids) => {
                 if let Some(pending) = &mut self.compact_pending {
                     pending.push(ArenaDelta::Removed(ids.clone()));
                 }
                 self.arena.remove(&ids);
+                self.on_entries_incremental_update();
             }
             IndexEvent::Files(list) => {
                 Arc::make_mut(&mut self.files).extend(list);
@@ -281,8 +290,29 @@ impl App {
                     self.remove_syntax(&buf.path);
                     self.ensure_syntax(&buf);
                 }
+                self.on_entries_index_ready();
             }
-            IndexEvent::Error(msg) => self.toast(Level::Error, msg),
+            IndexEvent::ReadOnlyReady => {
+                if !self.files_sorted && self.files.len() > 20_000 {
+                    let files = self.files.clone();
+                    let count = files.len();
+                    let index_gen = self.index_gen;
+                    let tx = self.tx.clone();
+                    self.bg.spawn(move || {
+                        let mut v = (*files).clone();
+                        v.sort_unstable();
+                        v.dedup();
+                        let _ = tx.send(AppEvent::FilesSorted { index_gen, count, files: v });
+                    });
+                } else {
+                    self.sort_files();
+                }
+                self.on_entries_index_ready();
+            }
+            IndexEvent::Error(msg) => {
+                self.on_entries_index_error(&msg);
+                self.toast(Level::Error, msg);
+            }
         }
         self.dirty = true;
     }

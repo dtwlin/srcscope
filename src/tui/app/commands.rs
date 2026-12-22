@@ -170,6 +170,10 @@ impl App {
             },
             "export-graph" => self.export_graph_command(arg, false),
             "export-graph!" => self.export_graph_command(arg, true),
+            "entries" => self.open_entries_picker(arg == "!"),
+            "entries!" => self.open_entries_picker(true),
+            "entry-pin" => self.entry_pin_current(),
+            "entry-unpin" => self.entry_unpin_current(),
             "" => {}
             _ => self.toast(Level::Warn, format!("unknown command :{name}")),
         }

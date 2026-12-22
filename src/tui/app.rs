@@ -43,6 +43,7 @@ mod blame;
 mod commands;
 pub mod context_menu;
 mod drawer;
+mod entries;
 mod graph;
 mod index;
 mod lsp;
@@ -57,6 +58,7 @@ pub use self::ai::{AiState, ConfirmAiState, ModelPickerState};
 pub use self::blame::{BlameState, CommitView};
 pub use self::context_menu::{ContextMenuState, MenuCommand, MenuEntry};
 pub use self::drawer::{Drawer, RefFilter, ResultList, Tab};
+pub use self::entries::EntriesState;
 pub use self::graph::{DRAWER_CANVAS_MIN_HEIGHT, GraphCanvasState, GraphPaneState, GraphViewMode, PendingExport};
 pub use self::mouse::{HitTarget, Region};
 pub use self::navigation::{Alternates, Hover, PreviewState, PreviewTarget};
@@ -119,6 +121,13 @@ pub enum AppEvent {
         req: u64,
         tab: Tab,
         result: Result<crate::graph::model::Graph, String>,
+    },
+    /// Static entry-point discovery finished off the UI thread.
+    EntriesLoaded {
+        req: u64,
+        index_gen: u64,
+        content_rev: u64,
+        result: Result<crate::entry::Discovery, String>,
     },
     /// A language server changed lifecycle or `$/progress` state.
     LspStatus {
@@ -380,6 +389,10 @@ pub struct App {
     bg: rayon::ThreadPool,
     index: Option<IndexService>,
     index_gen: u64,
+    /// Monotonic counter incremented when index contents or manual entry pins change.
+    pub index_content_rev: u64,
+    /// True once initial indexing (or read-only index load) has completed for `index_gen`.
+    index_initial_done: bool,
     /// A `:reindex` is stopping the old service and reopening the store on a helper thread.
     restart: Option<IndexRestart>,
     compact_pending: Option<Vec<ArenaDelta>>,
@@ -399,6 +412,7 @@ pub struct App {
     pub tree: FileTree,
     pub outline_sel: usize,
     pub drawer: Drawer,
+    pub entries: EntriesState,
     pub blame: BlameState,
     pub preview: PreviewState,
     pub lsp: LspManager,
@@ -522,6 +536,8 @@ impl App {
             bg,
             index: None,
             index_gen: 0,
+            index_content_rev: 0,
+            index_initial_done: false,
             restart: None,
             compact_pending: None,
             index_read_only: false,
@@ -551,6 +567,7 @@ impl App {
             tree: FileTree::default(),
             outline_sel: 0,
             drawer: Drawer::default(),
+            entries: EntriesState::default(),
             blame: BlameState::default(),
             preview: PreviewState::default(),
             lsp,
@@ -753,6 +770,9 @@ impl App {
             AppEvent::BlameLoaded { req, path, rev, result } => self.handle_blame_loaded(req, path, rev, result),
             AppEvent::CommitLoaded { req, result } => self.handle_commit_loaded(req, result),
             AppEvent::GraphLoaded { req, tab, result } => self.handle_graph_loaded(req, tab, result),
+            AppEvent::EntriesLoaded { req, index_gen, content_rev, result } => {
+                self.handle_entries_loaded(req, index_gen, content_rev, result)
+            }
             AppEvent::LspStatus { id, generation, seq, state } => self.handle_lsp_status(id, generation, seq, state),
             AppEvent::LspLocations { req, kind, server, enc, result } => {
                 self.handle_lsp_locations(req, kind, server, enc, result)

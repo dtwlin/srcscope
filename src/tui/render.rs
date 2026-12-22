@@ -788,6 +788,7 @@ fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
     for (k, d) in [
         ("Space f / Ctrl-p", "find file"),
         ("Space s", "find symbol"),
+        ("Space r", "entry points (main, _start)"),
         ("Space /", "grep the workspace"),
         ("Space e", "file tree"),
         ("F1", "all key bindings"),
@@ -1475,6 +1476,8 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
         " Enter:keep Esc:revert "
     } else if p.kind == PickerKind::MarkdownLinks {
         " Enter:follow Esc:cancel Ctrl-j/k:move "
+    } else if p.kind == PickerKind::EntryPoints {
+        " Enter:open Ctrl-x:unpin Esc:cancel Ctrl-j/k:move "
     } else {
         " Enter:open Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview "
     };
@@ -1505,6 +1508,9 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
         let msg = match p.kind {
             PickerKind::Symbols if p.input.is_empty() => "type to search indexed symbols",
             PickerKind::Files if p.input.is_empty() => "type to search files (recent files appear here)",
+            PickerKind::EntryPoints if p.busy => "discovering entry points…",
+            PickerKind::EntryPoints if app.entries.error.is_some() => "entry discovery unavailable (index error)",
+            PickerKind::EntryPoints if p.input.is_empty() => "no entry points found",
             _ if p.busy => "searching…",
             _ => "no matches",
         };
@@ -1722,7 +1728,7 @@ const HELP_WIDTH: u16 = 100;
 
 /// The help overlay's "In panes" section. Each line fits inside the overlay
 /// (`HELP_WIDTH` minus the borders).
-const PANE_HELP: [&str; 11] = [
+const PANE_HELP: [&str; 12] = [
     "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
     "  Drawer: j/k move · Enter open · / filter (!x) · w All/W/R · [ ] tab · ]q [q step · q close",
     "  Graphs: d dir · m UML detail · +/- depth · f center · o expand · v canvas · y yank · x export",
@@ -1732,7 +1738,8 @@ const PANE_HELP: [&str; 11] = [
     "  Mouse: wheel scrolls · click focuses/opens · right-click menu · Ctrl/Alt+click = gd",
     "         drag selects code/diff (y copies) or pans canvas · Shift+drag terminal select",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
-    "            :trust  :untrust  :lsp  :ai-config  :settings  :model [id]  :ai-clear",
+    "            :entries[!]  :entry-pin  :entry-unpin  :trust  :untrust  :lsp",
+    "            :ai-config  :settings  :model [id]  :ai-clear",
     "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]  :markdown",
 ];
 

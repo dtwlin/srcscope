@@ -1,0 +1,548 @@
+//! Entry Points picker controller, per-workspace manual pin management, and discovery
+//! lifecycle (`Space r`, `:entries`, `:entries!`, `:entry-pin`, `:entry-unpin`).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{App, AppEvent, Focus, Level, Overlay, PickItem, Picker, PickerKind};
+use crate::entry::{self, DiscoverInput, Discovery, EntryKind, EntryPoint};
+use crate::index::walker::Phase;
+use crate::session::{MAX_PINNED_ENTRIES, PinnedEntry};
+use crate::text;
+use crate::tui::render::clip;
+use crate::tui::view::Cursor;
+
+#[derive(Default)]
+pub struct EntriesState {
+    /// Reusable completed discovery cache (never stores partial results).
+    pub cache: Option<Arc<Discovery>>,
+    /// Content revision at which `cache` was computed.
+    pub cache_rev: u64,
+    /// Displayed snapshot backing the currently open `EntryPoints` picker (may be partial).
+    pub displayed: Option<Arc<Discovery>>,
+    /// True while a discovery job is running on `App::pool`.
+    pub busy: bool,
+    /// Last discovery error (distinguished from an empty workspace).
+    pub error: Option<String>,
+    /// Coalesces incremental refreshes requested while a job is already running.
+    refresh_queued: bool,
+    /// Per-workspace manual entry pins persisted in `Session`.
+    pub pins: Vec<PinnedEntry>,
+    req: u64,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl App {
+    /// True when the current index has finished its initial load/walk and has lookup indexes.
+    pub(super) fn index_ready_for_full_discovery(&self) -> bool {
+        self.index_initial_done
+            || self.index_progress().is_some_and(|(p, ..)| matches!(p, Phase::Done | Phase::ReadOnly))
+    }
+
+    /// Cancels any in-flight discovery job without dropping the currently displayed snapshot.
+    pub(super) fn cancel_entries(&mut self) {
+        if let Some(c) = self.entries.cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.entries.busy = false;
+        self.entries.refresh_queued = false;
+        self.entries.req = self.entries.req.wrapping_add(1);
+        if let Some(Overlay::Picker(p)) = &mut self.overlay
+            && p.kind == PickerKind::EntryPoints
+        {
+            p.busy = false;
+        }
+    }
+
+    /// Invalidates cached discovery results and obsolete in-flight requests.
+    /// Keeps any currently displayed picker rows intact while starting a refresh if open.
+    pub(super) fn invalidate_entries(&mut self, refresh_if_open: bool) {
+        self.entries.cache = None;
+        self.index_content_rev = self.index_content_rev.wrapping_add(1);
+        if let Some(c) = self.entries.cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.entries.busy = false;
+        self.entries.refresh_queued = false;
+        self.entries.req = self.entries.req.wrapping_add(1);
+        let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
+        if refresh_if_open && picker_open && self.index.is_some() {
+            if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                p.busy = true;
+            }
+            self.start_entries_discovery();
+        }
+    }
+
+    /// Called when initial indexing finishes (`IndexEvent::Done` or `IndexEvent::ReadOnlyReady`).
+    pub(super) fn on_entries_index_ready(&mut self) {
+        self.index_initial_done = true;
+        self.entries.error = None;
+        self.invalidate_entries(true);
+    }
+
+    /// Called on post-startup incremental `Batch`/`Removed` index updates.
+    pub(super) fn on_entries_incremental_update(&mut self) {
+        if !self.index_initial_done {
+            return;
+        }
+        self.entries.cache = None;
+        self.index_content_rev = self.index_content_rev.wrapping_add(1);
+        let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
+        if picker_open && self.index.is_some() {
+            if self.entries.busy {
+                self.entries.refresh_queued = true;
+            } else {
+                if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                    p.busy = true;
+                }
+                self.start_entries_discovery();
+            }
+        }
+    }
+
+    /// Called when indexing reports an error (`IndexEvent::Error`).
+    pub(super) fn on_entries_index_error(&mut self, msg: &str) {
+        if let Some(c) = self.entries.cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.entries.busy = false;
+        self.entries.refresh_queued = false;
+        self.entries.error = Some(msg.to_string());
+        if let Some(Overlay::Picker(p)) = &mut self.overlay
+            && p.kind == PickerKind::EntryPoints
+        {
+            p.busy = false;
+            if p.items.is_empty() {
+                p.title = "Entry Points (index unavailable)".into();
+            }
+        }
+    }
+
+    /// Opens the Entry Points picker (`Space r`, `:entries`, `:entries!`).
+    pub(super) fn open_entries_picker(&mut self, force_refresh: bool) {
+        if self.index.is_none() {
+            return self.toast(Level::Warn, "index is not available for entry points".into());
+        }
+        if self.index_progress().is_some_and(|(p, ..)| p == Phase::Failed) {
+            return self.toast(Level::Warn, "index failed — entry discovery unavailable".into());
+        }
+        if force_refresh {
+            self.entries.cache = None;
+            self.entries.error = None;
+        }
+        if !force_refresh
+            && let Some(cached) = self.entries.cache.clone()
+            && !cached.partial
+            && self.entries.cache_rev == self.index_content_rev
+        {
+            self.entries.displayed = Some(cached.clone());
+            let items = build_entry_pick_items(&self.root, &cached);
+            let title = entry_picker_title(&cached);
+            self.overlay = Some(Overlay::Picker(Picker {
+                kind: PickerKind::EntryPoints,
+                title,
+                input: String::new(),
+                items: items.clone(),
+                all: items,
+                sel: 0,
+                req: 0,
+                busy: false,
+                preview_scroll: 0,
+                original_theme: None,
+            }));
+            self.dirty = true;
+            return;
+        }
+
+        let already_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
+        if already_open {
+            if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                p.busy = true;
+            }
+        } else {
+            self.entries.displayed = None;
+            self.overlay = Some(Overlay::Picker(Picker {
+                kind: PickerKind::EntryPoints,
+                title: "Entry Points".into(),
+                input: String::new(),
+                items: Vec::new(),
+                all: Vec::new(),
+                sel: 0,
+                req: 0,
+                busy: true,
+                preview_scroll: 0,
+                original_theme: None,
+            }));
+        }
+        self.start_entries_discovery();
+        self.dirty = true;
+    }
+
+    pub(super) fn start_entries_discovery(&mut self) {
+        let Some(reader) = self.index.as_ref().map(|svc| svc.reader()) else {
+            return;
+        };
+        if let Some(old) = self.entries.cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        let req = self.next_req();
+        let index_gen = self.index_gen;
+        let content_rev = self.index_content_rev;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.entries.req = req;
+        self.entries.busy = true;
+        self.entries.error = None;
+        self.entries.refresh_queued = false;
+        self.entries.cancel = Some(cancel.clone());
+
+        let use_partial = !self.index_ready_for_full_discovery();
+        let arena_snapshot = use_partial.then(|| self.arena.snapshot());
+        let input = DiscoverInput {
+            root: self.root.clone(),
+            files: self.files.clone(),
+            reader,
+            arena_snapshot,
+            pins: self.entries.pins.clone(),
+            config_symbols: self.cfg.index.normalized_entry_symbols(),
+        };
+        let tx = self.tx.clone();
+        self.pool.spawn(move || {
+            let result = entry::discover(&input, &cancel);
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(AppEvent::EntriesLoaded { req, index_gen, content_rev, result });
+            }
+        });
+    }
+
+    pub(super) fn handle_entries_loaded(
+        &mut self,
+        req: u64,
+        index_gen: u64,
+        content_rev: u64,
+        result: Result<Discovery, String>,
+    ) {
+        if req != self.entries.req || index_gen != self.index_gen {
+            return;
+        }
+        self.entries.busy = false;
+        self.entries.cancel = None;
+
+        // If incremental edits bumped `index_content_rev` while this job ran, refresh instead
+        // of caching stale data.
+        if content_rev != self.index_content_rev {
+            let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
+            self.entries.refresh_queued = false;
+            if picker_open && self.index.is_some() {
+                if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                    p.busy = true;
+                }
+                self.start_entries_discovery();
+            }
+            return;
+        }
+
+        let requeue = std::mem::take(&mut self.entries.refresh_queued);
+        match result {
+            Ok(disc) => {
+                self.entries.error = None;
+                let arc = Arc::new(disc);
+                if !arc.partial {
+                    self.entries.cache = Some(arc.clone());
+                    self.entries.cache_rev = content_rev;
+                }
+                let is_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
+                if is_open {
+                    let prev_id = match &self.overlay {
+                        Some(Overlay::Picker(p)) => p
+                            .items
+                            .get(p.sel)
+                            .and_then(|it| it.entry_idx)
+                            .and_then(|idx| self.entries.displayed.as_ref()?.entries.get(idx))
+                            .map(EntryPoint::stable_id),
+                        _ => None,
+                    };
+                    let new_all = build_entry_pick_items(&self.root, &arc);
+                    let new_title = entry_picker_title(&arc);
+                    // Swap displayed snapshot and picker items together atomically.
+                    self.entries.displayed = Some(arc.clone());
+                    if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                        p.all = new_all;
+                        p.title = new_title;
+                        p.busy = false;
+                    }
+                    self.picker_query_changed();
+                    if let Some(want_id) = prev_id
+                        && let Some(Overlay::Picker(p)) = &mut self.overlay
+                        && let Some(pos) = p.items.iter().position(|it| {
+                            it.entry_idx
+                                .and_then(|idx| arc.entries.get(idx))
+                                .is_some_and(|ep| ep.stable_id() == want_id)
+                        })
+                    {
+                        p.sel = pos;
+                    }
+                }
+                if requeue
+                    && matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints)
+                    && self.index.is_some()
+                {
+                    if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                        p.busy = true;
+                    }
+                    self.start_entries_discovery();
+                }
+            }
+            Err(e) => {
+                if e != "cancelled" {
+                    self.entries.error = Some(e.clone());
+                }
+                if let Some(Overlay::Picker(p)) = &mut self.overlay
+                    && p.kind == PickerKind::EntryPoints
+                {
+                    p.busy = false;
+                    if e != "cancelled" && p.items.is_empty() {
+                        p.title = "Entry Points (discovery failed)".into();
+                    }
+                }
+                if e != "cancelled" {
+                    self.toast(Level::Warn, format!("entry discovery failed: {e}"));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Accepts the selected item in `PickerKind::EntryPoints`, verifying the workspace boundary.
+    pub(super) fn accept_entry_picker_item(&mut self, item: &PickItem) {
+        let ep = item.entry_idx.and_then(|idx| self.entries.displayed.as_ref()?.entries.get(idx)).cloned();
+        let Some(ep) = ep else {
+            return self.toast(Level::Warn, "selected entry is no longer available — refresh with :entries!".into());
+        };
+        let Some(canon) = entry::confined_workspace_file(&self.root, ep.rel_path()) else {
+            return self.toast(
+                Level::Warn,
+                format!("cannot open {}: file is missing or outside workspace", text::sanitize_inline(ep.rel_path())),
+            );
+        };
+        let pos = match &ep.kind {
+            EntryKind::FileOnly { .. } => None,
+            _ => Some(Cursor::new(ep.line() as usize, ep.col() as usize)),
+        };
+        self.open_path(&canon, pos, true);
+        self.center_if_offscreen();
+        self.focus = Focus::Code;
+    }
+
+    /// Removes the highlighted pinned entry (including an unresolved pin) directly from the picker.
+    pub(super) fn unpin_selected_entry_in_picker(&mut self) {
+        let ep = match &self.overlay {
+            Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints => p
+                .items
+                .get(p.sel)
+                .and_then(|it| it.entry_idx)
+                .and_then(|idx| self.entries.displayed.as_ref()?.entries.get(idx))
+                .cloned(),
+            _ => None,
+        };
+        let Some(ep) = ep else { return };
+        if !ep.is_pinned() {
+            return self.toast(Level::Info, "selected entry is not pinned".into());
+        }
+        if self.remove_pin_matching(
+            ep.rel_path(),
+            ep.name(),
+            ep.def_key().map(|d| d.qualified_name.as_str()),
+            ep.line() as usize,
+        ) {
+            self.save_session();
+            self.invalidate_entries(true);
+            self.toast(Level::Info, format!("unpinned '{}'", text::sanitize_inline(ep.name())));
+        }
+    }
+
+    /// Pins the enclosing entry-eligible function under the cursor (`:entry-pin`).
+    pub(super) fn entry_pin_current(&mut self) {
+        if self.is_markdown_preview() {
+            return self.toast(Level::Info, "switch to raw view (Space M) for this action".into());
+        }
+        let Some(buf) = self.code.buf.clone() else {
+            return self.toast(Level::Info, "no file open".into());
+        };
+        let Some(sym) = self.enclosing_entry_symbol(&buf, self.code.cur.line) else {
+            let msg = if self.syntax_for(&buf).is_none() && self.parsing.contains(&(buf.path.clone(), buf.rev)) {
+                "parsing file — try again in a moment"
+            } else {
+                "no function under the cursor"
+            };
+            return self.toast(Level::Info, msg.into());
+        };
+        let rel = self.rel(&buf.path);
+        let pin = PinnedEntry {
+            rel_path: rel,
+            line: sym.line as usize,
+            col: sym.col as usize,
+            name: sym.name.clone(),
+            qualified_name: sym.qualified_name.clone(),
+        };
+        if self.entries.pins.iter().any(|p| pins_same_def(p, &pin)) {
+            return self.toast(Level::Info, format!("'{}' is already pinned as an entry point", sym.name));
+        }
+        if self.entries.pins.len() >= MAX_PINNED_ENTRIES {
+            return self.toast(Level::Warn, format!("entry pin limit reached ({MAX_PINNED_ENTRIES}); unpin one first"));
+        }
+        self.entries.pins.push(pin);
+        self.save_session();
+        self.invalidate_entries(true);
+        self.toast(Level::Info, format!("pinned '{}' as entry point", sym.name));
+    }
+
+    /// Unpins the enclosing function (or a pin at the cursor line) (`:entry-unpin`).
+    pub(super) fn entry_unpin_current(&mut self) {
+        if self.is_markdown_preview() {
+            return self.toast(Level::Info, "switch to raw view (Space M) for this action".into());
+        }
+        let Some(buf) = self.code.buf.clone() else {
+            return self.toast(Level::Info, "no file open".into());
+        };
+        let rel = self.rel(&buf.path);
+        if let Some(sym) = self.enclosing_entry_symbol(&buf, self.code.cur.line) {
+            if self.remove_pin_matching(&rel, &sym.name, Some(&sym.qualified_name), sym.line as usize) {
+                self.save_session();
+                self.invalidate_entries(true);
+                return self.toast(Level::Info, format!("unpinned '{}'", sym.name));
+            }
+            return self.toast(Level::Info, format!("'{}' is not pinned as an entry point", sym.name));
+        }
+        // Fallback: allow unpinning a stale/unresolved pin directly on its saved line.
+        let cur_line = self.code.cur.line;
+        if let Some(idx) = self.entries.pins.iter().position(|p| p.rel_path == rel && p.line == cur_line) {
+            let removed = self.entries.pins.remove(idx);
+            self.save_session();
+            self.invalidate_entries(true);
+            return self.toast(Level::Info, format!("unpinned '{}'", removed.name));
+        }
+        self.toast(Level::Info, "no pinned entry point under the cursor".into());
+    }
+
+    /// True when the enclosing entry-eligible function under the cursor is pinned.
+    pub fn is_current_entry_pinned(&self) -> bool {
+        let Some(buf) = &self.code.buf else { return false };
+        let rel = self.rel(&buf.path);
+        if let Some(sym) = self.enclosing_entry_symbol(buf, self.code.cur.line) {
+            let probe = PinnedEntry {
+                rel_path: rel,
+                line: sym.line as usize,
+                col: sym.col as usize,
+                name: sym.name,
+                qualified_name: sym.qualified_name,
+            };
+            return self.entries.pins.iter().any(|p| pins_same_def(p, &probe));
+        }
+        self.entries.pins.iter().any(|p| p.rel_path == rel && p.line == self.code.cur.line)
+    }
+
+    fn remove_pin_matching(&mut self, rel_path: &str, name: &str, qname: Option<&str>, line: usize) -> bool {
+        // Exact match first, then unique/nearest by qualified name or name in the same file.
+        if let Some(idx) = self.entries.pins.iter().position(|p| {
+            p.rel_path == rel_path
+                && p.name == name
+                && p.line == line
+                && (qname.is_none() || p.qualified_name.is_empty() || Some(p.qualified_name.as_str()) == qname)
+        }) {
+            self.entries.pins.remove(idx);
+            return true;
+        }
+        if let Some(qn) = qname
+            && let Some((idx, _)) = self
+                .entries
+                .pins
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.rel_path == rel_path && !p.qualified_name.is_empty() && p.qualified_name == qn)
+                .min_by_key(|(_, p)| p.line.abs_diff(line))
+        {
+            self.entries.pins.remove(idx);
+            return true;
+        }
+        if let Some((idx, _)) = self
+            .entries
+            .pins
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.rel_path == rel_path && p.name == name)
+            .min_by_key(|(_, p)| p.line.abs_diff(line))
+        {
+            self.entries.pins.remove(idx);
+            return true;
+        }
+        false
+    }
+}
+
+fn pins_same_def(a: &PinnedEntry, b: &PinnedEntry) -> bool {
+    if a.rel_path != b.rel_path || a.name != b.name {
+        return false;
+    }
+    if !a.qualified_name.is_empty() && !b.qualified_name.is_empty() {
+        a.qualified_name == b.qualified_name && a.line == b.line
+    } else {
+        a.line == b.line
+    }
+}
+
+fn entry_picker_title(disc: &Discovery) -> String {
+    let n = disc.entries.len();
+    if disc.partial {
+        format!("Entry Points ({n} — partial, indexing…)")
+    } else if disc.truncated {
+        format!("Entry Points ({n}+)")
+    } else {
+        format!("Entry Points ({n})")
+    }
+}
+
+fn build_entry_pick_items(root: &Path, disc: &Discovery) -> Vec<PickItem> {
+    disc.entries
+        .iter()
+        .enumerate()
+        .map(|(idx, ep)| {
+            let label = clip(&text::sanitize_inline(ep.name()), 120);
+            let path_clean = text::sanitize_inline(ep.rel_path());
+            let loc = match &ep.kind {
+                EntryKind::FileOnly { .. } => path_clean,
+                _ => format!("{path_clean}:{}", u64::from(ep.line()) + 1),
+            };
+            let tags = clip(&text::sanitize_inline(&ep.tags_label()), 80);
+            let calls = if disc.partial || ep.def_key().is_none() {
+                String::new()
+            } else if ep.call_sites == 1 {
+                " · 1 call site".into()
+            } else {
+                format!(" · {} call sites", ep.call_sites)
+            };
+            let detail = format!("{loc}  [{tags}]{calls}");
+            let (path, pos) = match entry::confined_workspace_file(root, ep.rel_path()) {
+                Some(p) => (
+                    Some(p),
+                    match &ep.kind {
+                        EntryKind::FileOnly { .. } => None,
+                        _ => Some((ep.line() as usize, ep.col() as usize)),
+                    },
+                ),
+                None => (None, None),
+            };
+            PickItem {
+                label,
+                detail,
+                path,
+                pos,
+                theme: None,
+                link_dest: None,
+                entry_idx: Some(idx),
+                matches: Vec::new(),
+            }
+        })
+        .collect()
+}

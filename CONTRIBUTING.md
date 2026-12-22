@@ -45,7 +45,7 @@ is a deliberate change: update `rust-version` and the CI job together.
 | Structure & Git | `graph/{model,layout,export}.rs`, `git.rs` | Call graph & UML focus builder, compact Unicode tree, Sugiyama layered 2D canvas, injection-safe export, read-only `git blame`/`show` |
 | Index | `index/walker.rs`, `index/store.rs`, `index/arena.rs`, `index/search.rs` | Background walk and extraction, the single SQLite writer, read-only queries (`IndexReader`), the in-memory symbol arena, workspace grep |
 | Language support | `syntax/languages.rs`, `syntax/highlight.rs`, `syntax/extract/*.rs`, `syntax/asm.rs` | Tree-sitter parsing with deadlines, highlighting, per-language extractors, the assembly scanner |
-| Navigation logic | `intel.rs`, `nav/*.rs` | Definition ranking, hover text, buffers, include resolution, jump history |
+| Navigation logic | `intel.rs`, `entry.rs`, `nav/*.rs` | Definition ranking, static read-only entry-point discovery, hover text, buffers, include resolution, jump history |
 
 Threads: the main thread owns `App` and draws; an input thread reads the terminal; one
 index service thread is the only SQLite writer and drives parallel walker threads; a rayon

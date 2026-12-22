@@ -13,7 +13,12 @@ srcscope is designed for reading code you may not trust.
   (PlantUML `!include`/`%getenv`/`@enduml`, Mermaid `%%{init}%%`/`click`/`javascript:`,
   Graphviz DOT quotes/HTML).
 - **Nothing from an untrusted repository is executed.** Indexing uses Tree-sitter
-  parsers and a built-in assembly scanner. Optional read-only `git blame` (`gb`) and
+  parsers and a built-in assembly scanner. Entry-point discovery (`Space r` / `:entries`)
+  reads linker scripts and build files strictly as text inside the canonical workspace
+  root (capped at 256 manifests of 256 KiB each; `compile_commands.json` probed at five
+  fixed paths up to 16 MiB and 200,000 records; regular files only, refusing FIFOs and
+  symlinks escaping the root; Make variable expansion bounded in depth and bytes, never
+  evaluating shell or function expressions). Optional read-only `git blame` (`gb`) and
   `git show` (`gB`) invoke `git` directly (never a shell) with `core.fsmonitor=false`,
   `--no-ext-diff`, `--no-textconv`, `GIT_TERMINAL_PROMPT=0`, `--` path separation, and
   strict hex commit hash validation so repository config cannot execute arbitrary

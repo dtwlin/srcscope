@@ -42,6 +42,7 @@ fn collector() -> (Notify, Arc<Mutex<Collected>>) {
             IndexEvent::Done { indexed, unchanged, removed, elapsed } => {
                 st.done = Some((indexed, unchanged, removed, elapsed))
             }
+            IndexEvent::ReadOnlyReady => {}
             IndexEvent::Error(e) => st.errors.push(e),
         }
     });

@@ -951,6 +951,7 @@ impl App {
                 pos: Some((c.line, c.col)),
                 theme: None,
                 link_dest: None,
+                entry_idx: None,
                 matches: Vec::new(),
             })
             .collect();

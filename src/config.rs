@@ -86,17 +86,44 @@ pub struct IndexConfig {
     pub exclude: Vec<String>,
     /// Definition macros; replaces the defaults when set.
     pub definition_macros: Option<Vec<MacroRule>>,
+    /// Extra entry-point symbol names to surface in the Entry Points picker.
+    pub entry_symbols: Vec<String>,
 }
 
 impl Default for IndexConfig {
     fn default() -> Self {
-        IndexConfig { max_file_size_bytes: 2 * 1024 * 1024, exclude: Vec::new(), definition_macros: None }
+        IndexConfig {
+            max_file_size_bytes: 2 * 1024 * 1024,
+            exclude: Vec::new(),
+            definition_macros: None,
+            entry_symbols: Vec::new(),
+        }
     }
 }
 
 impl IndexConfig {
     pub fn macro_rules(&self) -> Vec<MacroRule> {
         self.definition_macros.clone().unwrap_or_else(default_macro_rules)
+    }
+
+    /// Trimmed, deduplicated `[index] entry_symbols`, dropping empty or over-128-byte entries
+    /// and capping at 64.
+    pub fn normalized_entry_symbols(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for raw in &self.entry_symbols {
+            let s = raw.trim();
+            if s.is_empty() || s.len() > 128 {
+                continue;
+            }
+            if seen.insert(s.to_string()) {
+                out.push(s.to_string());
+                if out.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -991,5 +1018,29 @@ mod tests {
         assert_eq!(app_dir(&home, "XDG_CACHE_HOME", ".cache", "Library/Caches"), Some(PathBuf::from(want)));
         let xdg = env(&[("HOME", "/h"), ("XDG_STATE_HOME", "/s")]);
         assert_eq!(app_dir(&xdg, "XDG_STATE_HOME", ".local/state", "x"), Some(PathBuf::from("/s/srcscope")));
+    }
+
+    #[test]
+    fn entry_symbols_parse_normalize_and_warn_on_wrong_type() {
+        let long = "x".repeat(129);
+        let toml_text = format!(
+            "[index]\nentry_symbols = [\"  Reset_Handler  \", \"\", \"{long}\", \"boot_main\", \"boot_main\"]\n"
+        );
+        let (cfg, warnings) = parse_tolerant(&toml_text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.index.normalized_entry_symbols(), vec!["Reset_Handler", "boot_main"]);
+
+        // Cap at 64 symbols.
+        let many: Vec<String> = (0..80).map(|i| format!("\"fn_{i}\"")).collect();
+        let (cfg_many, warnings_many) = parse_tolerant(&format!("[index]\nentry_symbols = [{}]\n", many.join(", ")));
+        assert!(warnings_many.is_empty(), "{warnings_many:?}");
+        assert_eq!(cfg_many.index.normalized_entry_symbols().len(), 64);
+
+        // Wrong type warns without discarding sibling keys.
+        let (cfg_bad, warnings_bad) = parse_tolerant("[ui]\ntheme = \"nord\"\n[index]\nentry_symbols = 123\n");
+        assert_eq!(cfg_bad.ui.theme, "nord");
+        assert!(cfg_bad.index.entry_symbols.is_empty());
+        assert_eq!(warnings_bad.len(), 1);
+        assert!(warnings_bad[0].contains("entry_symbols"), "{warnings_bad:?}");
     }
 }

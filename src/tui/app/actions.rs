@@ -183,6 +183,10 @@ impl App {
                 self.cancel_cursor_lsp_requests();
                 self.open_picker(PickerKind::Outline);
             }
+            Action::EntryPoints => {
+                self.cancel_cursor_lsp_requests();
+                self.open_entries_picker(false);
+            }
             Action::ThemePicker => {
                 self.cancel_cursor_lsp_requests();
                 self.open_picker(PickerKind::Themes);
@@ -304,6 +308,7 @@ impl App {
         self.blame.pending = None;
         self.blame.enabled = false;
         self.blame.clear_cache();
+        self.cancel_entries();
         self.cancel_lsp_requests();
         self.ai_cancel();
     }

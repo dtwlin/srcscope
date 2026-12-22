@@ -89,7 +89,7 @@ impl LanguageId {
 }
 
 /// Kind of an indexed symbol. Values are stored in the index; never renumber.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SymbolKind {
     Function = 1,

@@ -59,8 +59,12 @@ repository.
   local links and `gf` links picker, toggle with `Space M`, `:markdown`, or clicking `[MD Preview]`),
   sticky scope headers, a definition preview that follows the cursor (`Space p`), hover with doc
   comments (`K`), an outline, a file tree, and highlighting of other uses of the word under the cursor.
-- **Search**: fuzzy file and symbol pickers, and workspace grep built on ripgrep's
-  search engine, with live filtering of results.
+- **Search & Entry Points**: fuzzy file and symbol pickers, static Entry Points
+  discovery (`Space r` / `:entries[!]`) reading linker scripts, `compile_commands.json`,
+  Makefiles, CMake, Cargo, Bazel, npm, `pyproject.toml`, and Java manifests strictly as
+  text (never executing any build tool) plus per-workspace manual pins (`:entry-pin`,
+  `:entry-unpin`, `Ctrl-x` in picker) and `[index] entry_symbols`, and workspace grep
+  built on ripgrep's search engine with live filtering.
 - **Terminal friendly**: works over SSH and inside tmux, copy via OSC 52, `NO_COLOR`
   support, 8 built-in themes (`ansi`, `tokyonight`, `catppuccin-latte`,
   `catppuccin-mocha`, `gruvbox-dark`, `nord`, `solarized-light`, `high-contrast`), custom
@@ -112,6 +116,7 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `Ctrl-o`, `Ctrl-i` (`Tab`) | back, forward |
 | `K` | hover; press again to scroll it |
 | `Space f` / `Ctrl-p`, `Space s`, `Space o` | find file, symbol, symbol in file |
+| `Space r`, `:entries[!]`, `:entry-pin` / `:entry-unpin` | entry points picker (static build/linker discovery), force refresh, pin/unpin enclosing function (`Ctrl-x` unpins in picker) |
 | `Space /` | grep the workspace (regex, smart case) |
 | `Space e`, `Space t`, `Space p` | file tree, outline, definition preview |
 | `ge` / `Space a`, `Space A`, `Space q` | AI explain symbol/selection, explain file, ask follow-up |
@@ -180,6 +185,8 @@ max_file_size_bytes = 2097152
 exclude = ["third_party/", "*.generated.c"]
 # Macros that define symbols, e.g. SYSCALL_DEFINE3(open, ...) defines sys_open.
 # definition_macros = [{ pattern = "SYSCALL_DEFINE*", arg = 0, template = "sys_{}", kind = "Function" }]
+# Extra entry-point symbol names surfaced in `Space r` / `:entries`.
+# entry_symbols = ["Reset_Handler", "boot_main"]
 
 [performance]
 index_threads = 0           # 0 = derive from CPU count

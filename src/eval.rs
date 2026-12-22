@@ -146,7 +146,7 @@ fn collect_index_events(
             Ok(IndexEvent::Batch(u)) => arena.apply(u),
             Ok(IndexEvent::Removed(ids)) => arena.remove(&ids),
             Ok(IndexEvent::Files(list)) => all_files.extend(list),
-            Ok(IndexEvent::Done { .. }) => break,
+            Ok(IndexEvent::Done { .. } | IndexEvent::ReadOnlyReady) => break,
             Ok(IndexEvent::Error(e)) => bail!("indexing failed: {e}"),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {

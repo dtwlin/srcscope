@@ -146,6 +146,8 @@ pub enum IndexEvent {
         removed: usize,
         elapsed: Duration,
     },
+    /// Initial read-only arena load and workspace file listing completed.
+    ReadOnlyReady,
     Error(String),
 }
 
@@ -486,6 +488,7 @@ fn run(
             return;
         }
         progress.set(Phase::ReadOnly);
+        notify(IndexEvent::ReadOnlyReady);
         wait_for_shutdown(rx);
         return;
     }
@@ -1139,7 +1142,7 @@ mod tests {
                 }
                 IndexEvent::Removed(ids) => st.arena.remove(&ids),
                 IndexEvent::Files(f) => st.files.extend(f),
-                IndexEvent::Done { .. } => st.done = true,
+                IndexEvent::Done { .. } | IndexEvent::ReadOnlyReady => st.done = true,
                 IndexEvent::Error(e) => st.errors.push(e),
             }
         });
