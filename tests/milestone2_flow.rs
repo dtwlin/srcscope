@@ -358,3 +358,157 @@ fn git_blame_gutter_and_commit_viewer_end_to_end() {
     assert!(!h.app.drawer.commit.open);
     assert!(!h.app.drawer.visible_tabs().contains(&Tab::Commit));
 }
+
+#[test]
+fn commit_diff_mouse_multiline_selection_copy_and_marker_toggle() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    write(&root, "main.rs", "fn main() {\n    let old_val = 1;\n    println!(\"{old_val}\");\n}\n");
+    init_git_repo(&root);
+
+    // Second commit modifies lines and adds enough lines to exercise multi-line drag + auto-scroll.
+    let mut updated = String::from("fn main() {\n    let new_val = 2;\n    let second = new_val + 1;\n\n");
+    for i in 0..20 {
+        updated.push_str(&format!("    let step_{i} = second + {i};\n"));
+    }
+    updated.push_str("    println!(\"{new_val}\");\n}\n");
+    write(&root, "main.rs", &updated);
+    let run_git = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Alice")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "second commit with multiline diff"]);
+
+    let mut h = Harness::open(ws, root, "main.rs");
+    h.render();
+    // Move to line 2 (`let new_val = 2;`) and open the commit diff view (`gB`).
+    h.keys("2G");
+    h.keys("gB");
+    assert!(h.pump(|a| !a.drawer.commit.busy && !a.drawer.commit.lines.is_empty(), 15));
+    assert_eq!(h.app.drawer.active(), Tab::Commit);
+    assert!(!h.app.drawer.commit.include_diff_markers, "default must exclude +/- diff markers");
+
+    // Scroll to the hunk so `+    let new_val = 2;` is at the top of the visible commit rows.
+    let first_added = h
+        .app
+        .drawer
+        .commit
+        .lines
+        .iter()
+        .position(|l| l == "+    let new_val = 2;")
+        .expect("expected added line in diff");
+    h.app.drawer.commit.scroll = first_added;
+    let screen = h.render();
+    assert!(screen.contains("copy:code"), "header should indicate default code copy mode:\n{screen}");
+
+    let commit_rect = h
+        .app
+        .hits
+        .iter()
+        .rev()
+        .find(|r| matches!(r.target, HitTarget::CommitText { .. }))
+        .expect("CommitText hit region missing")
+        .rect;
+
+    let mouse = |h: &mut Harness, kind: MouseEventKind, x: u16, y: u16| {
+        h.app.handle_mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+    };
+
+    // 1. Multi-line mouse drag across `+    let new_val = 2;`, `+    let second = ...;`, `+`, `+    let step_0 = ...;`
+    //    starting right after `+` (column 1) on row 0 down to the right end of row 3.
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), commit_rect.x + 1, commit_rect.y);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), commit_rect.x + 40, commit_rect.y + 3);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), commit_rect.x + 40, commit_rect.y + 3);
+    assert!(h.app.drawer.commit.selection.is_some());
+    let vis_screen = h.render();
+    assert!(vis_screen.contains(" VISUAL "), "status bar should show VISUAL during commit selection:\n{vis_screen}");
+
+    // Pressing `y` copies clean code WITHOUT +/- markers and clears the selection.
+    h.key(KeyCode::Char('y'));
+    assert!(h.app.drawer.commit.selection.is_none());
+    let copied = h.app.clipboard_request.take().expect("clipboard request missing");
+    assert_eq!(copied, "    let new_val = 2;\n    let second = new_val + 1;\n\n    let step_0 = second + 0;");
+
+    // 2. Re-select the same 4 lines, right-click to open the Commit context menu, and verify
+    //    it exposes Copy selection, Clear selection, and `[ ] Include +/- markers`.
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), commit_rect.x + 1, commit_rect.y);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), commit_rect.x + 40, commit_rect.y + 3);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), commit_rect.x + 40, commit_rect.y + 3);
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Right), commit_rect.x + 6, commit_rect.y + 1);
+    let menu_screen = h.render();
+    assert!(menu_screen.contains("Copy selection"), "missing Copy selection in menu:\n{menu_screen}");
+    assert!(menu_screen.contains("Clear selection"), "missing Clear selection in menu:\n{menu_screen}");
+    assert!(menu_screen.contains("[ ] Include +/- markers"), "missing toggle in menu:\n{menu_screen}");
+
+    // Navigate down to `[ ] Include +/- markers` (skipping Copy, Clear, Separator -> 2 `j` steps) and activate it.
+    h.keys("jj");
+    h.key(KeyCode::Enter);
+    assert!(h.app.drawer.commit.include_diff_markers, "menu toggle must enable +/- markers");
+    assert!(h.app.drawer.commit.selection.is_some(), "toggling +/- markers must preserve active selection");
+    let toggled_screen = h.render();
+    assert!(toggled_screen.contains("copy:+/-"), "header should reflect +/- copy mode:\n{toggled_screen}");
+
+    // Right-click again: menu must now show `[x] Include +/- markers`; activate first item (`Copy selection`).
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Right), commit_rect.x + 6, commit_rect.y + 1);
+    let menu_screen_on = h.render();
+    assert!(menu_screen_on.contains("[x] Include +/- markers"), "toggle must show [x] when enabled:\n{menu_screen_on}");
+    h.key(KeyCode::Enter);
+    let copied_raw = h.app.clipboard_request.take().expect("clipboard request missing");
+    assert_eq!(copied_raw, "+    let new_val = 2;\n+    let second = new_val + 1;\n+\n+    let step_0 = second + 0;");
+
+    // 3. Dragging past the bottom edge auto-scrolls the diff view and extends selection across lines.
+    h.key(KeyCode::Char('m')); // toggle back to excluding +/- via keyboard shortcut
+    assert!(!h.app.drawer.commit.include_diff_markers);
+    h.render();
+    let scroll_before = h.app.drawer.commit.scroll;
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), commit_rect.x + 1, commit_rect.y);
+    for _ in 0..3 {
+        mouse(
+            &mut h,
+            MouseEventKind::Drag(MouseButton::Left),
+            commit_rect.x + 40,
+            commit_rect.y + commit_rect.height + 1,
+        );
+    }
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), commit_rect.x + 40, commit_rect.y + commit_rect.height + 1);
+    assert!(h.app.drawer.commit.scroll > scroll_before, "dragging past bottom edge must auto-scroll commit diff");
+    let (sel_text, sel_lines) = h.app.drawer.commit.selected_text().expect("expected auto-scrolled selection");
+    assert!(sel_lines > commit_rect.height as usize, "selection must span beyond one viewport height");
+    assert!(!sel_text.starts_with('+'), "excluded markers must stay stripped across auto-scroll");
+
+    // 4. First `Esc` clears selection while keeping focus in Drawer; second `Esc` returns focus to Code.
+    h.key(KeyCode::Esc);
+    assert!(h.app.drawer.commit.selection.is_none());
+    assert_eq!(h.app.focus, Focus::Drawer);
+    h.key(KeyCode::Esc);
+    assert_eq!(h.app.focus, Focus::Code);
+
+    // 5. Starting a commit drag and opening an overlay must abort the drag cleanly.
+    h.render();
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), commit_rect.x + 1, commit_rect.y);
+    h.key(KeyCode::F(1));
+    assert!(matches!(h.app.overlay, Some(Overlay::Help { .. })));
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), commit_rect.x + 20, commit_rect.y + 2);
+    assert!(h.app.drawer.commit.selection.is_none(), "drag behind overlay must be aborted");
+    h.key(KeyCode::Esc);
+
+    // 6. Toggle preference (`include_diff_markers`) persists when opening another commit (`gB`).
+    h.app.drawer.commit.include_diff_markers = true;
+    h.keys("1G");
+    h.keys("gB");
+    assert!(h.pump(|a| !a.drawer.commit.busy && !a.drawer.commit.lines.is_empty(), 15));
+    assert!(h.app.drawer.commit.include_diff_markers, "marker toggle preference must persist across gB reloads");
+}

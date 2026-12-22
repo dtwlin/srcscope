@@ -32,6 +32,12 @@ pub enum MenuCommand {
     DrawerFilter,
     /// Cycle `All` / `Writes [W]` / `Reads [R]` in the References tab.
     DrawerCycleRefFilter,
+    /// Copy the active mouse selection from the `[Commit]` diff tab.
+    CommitCopySelection,
+    /// Clear the active mouse selection in the `[Commit]` diff tab.
+    CommitClearSelection,
+    /// Toggle whether `[Commit]` diff selection includes leading `+`/`-`/` ` markers.
+    CommitToggleDiffMarkers,
     /// Jump to the selected/focused graph node.
     GraphJump { tab: Tab, full_screen: bool },
     /// Re-center the graph on the selected/focused node.
@@ -280,7 +286,10 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
             ),
         },
         HitTarget::GraphCanvas { tab, full_screen, .. } => graph_menu(tab, full_screen),
-        HitTarget::DrawerFrame | HitTarget::DrawerTab(_) | HitTarget::DrawerList { .. } => match app.drawer.active() {
+        HitTarget::DrawerFrame
+        | HitTarget::DrawerTab(_)
+        | HitTarget::DrawerList { .. }
+        | HitTarget::CommitText { .. } => match app.drawer.active() {
             tab @ (Tab::CallGraph | Tab::Uml) => graph_menu(tab, false),
             Tab::References => (
                 "References",
@@ -303,7 +312,25 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                     item("Close drawer", "q", MenuCommand::CloseTarget(CloseKind::Drawer)),
                 ],
             ),
-            Tab::Commit => ("Commit", vec![item("Close drawer", "q", MenuCommand::CloseTarget(CloseKind::Drawer))]),
+            Tab::Commit => {
+                let marker_label = if app.drawer.commit.include_diff_markers {
+                    "[x] Include +/- markers"
+                } else {
+                    "[ ] Include +/- markers"
+                };
+                let mut v = Vec::new();
+                if app.drawer.commit.selected_text().is_some() {
+                    v.push(item("Copy selection", "y", MenuCommand::CommitCopySelection));
+                }
+                if app.drawer.commit.selection.is_some() {
+                    v.push(item("Clear selection", "Esc", MenuCommand::CommitClearSelection));
+                    v.push(MenuEntry::Separator);
+                }
+                v.push(item(marker_label, "m", MenuCommand::CommitToggleDiffMarkers));
+                v.push(MenuEntry::Separator);
+                v.push(item("Close drawer", "q", MenuCommand::CloseTarget(CloseKind::Drawer)));
+                ("Commit", v)
+            }
         },
         HitTarget::AiFrame | HitTarget::AiBody { .. } | HitTarget::AiModelBadge | HitTarget::AiInput => (
             "AI Panel",
@@ -504,6 +531,9 @@ impl App {
                 list.ref_filter = list.ref_filter.next();
                 list.rebuild_view(true);
             }
+            MenuCommand::CommitCopySelection => self.commit_yank_selection(),
+            MenuCommand::CommitClearSelection => self.commit_clear_selection(),
+            MenuCommand::CommitToggleDiffMarkers => self.commit_toggle_diff_markers(),
             MenuCommand::GraphJump { tab, full_screen } => {
                 let jumped = if self.graph_is_canvas_active(tab, full_screen) {
                     self.graph_jump_canvas(tab, true)

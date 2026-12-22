@@ -992,7 +992,10 @@ fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>)
             Tab::Uml => {
                 " Enter:jump v:canvas m:detail +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into()
             }
-            Tab::Commit => " j/k:scroll Ctrl-d/u:page [ ]:tab q:close ".into(),
+            Tab::Commit if app.drawer.commit.selection.is_some() => {
+                " y:copy Esc:clear m:toggle +/- j/k:scroll h/l:pan [ ]:tab q:close ".into()
+            }
+            Tab::Commit => " drag:select y:copy m:toggle +/- j/k:scroll h/l:pan [ ]:tab q:close ".into(),
         };
         Line::from(Span::styled(text, t.dim))
     } else {
@@ -1152,27 +1155,33 @@ pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: 
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_drawer_commit(f: &mut Frame, app: &App, inner: Rect, hits: &mut Vec<Region>) {
+fn draw_drawer_commit(f: &mut Frame, app: &mut App, inner: Rect, hits: &mut Vec<Region>) {
     let t = &app.theme;
-    let c = &app.drawer.commit;
     let width = inner.width as usize;
+    let height = (inner.height as usize).saturating_sub(1);
+    app.drawer.commit.rows = height;
+    let max_scroll = app.drawer.commit.max_scroll(Some(height));
+    let start = app.drawer.commit.scroll.min(max_scroll);
+    app.drawer.commit.scroll = start;
+    let c = &app.drawer.commit;
     let status = if c.busy {
         format!("{} loading {}…", spinner(), c.title)
     } else if let Some(e) = &c.error {
         format!("error: {e}")
     } else {
         let trunc = if c.truncated { " · truncated" } else { "" };
-        format!("{} ({} lines{trunc})", c.title, c.lines.len())
+        let markers = if c.include_diff_markers { " · copy:+/-" } else { " · copy:code" };
+        format!("{} ({} lines{trunc}{markers})", c.title, c.lines.len())
     };
     let mut lines = vec![Line::from(Span::styled(clip(&status, width), t.dim))];
-    let height = (inner.height as usize).saturating_sub(1);
-    let max_scroll = c.lines.len().saturating_sub(height.max(1));
-    let start = c.scroll.min(max_scroll);
-    if height > 0 {
+    if height > 0 && !c.busy && !c.lines.is_empty() {
         let rows = Rect::new(inner.x, inner.y + 1, inner.width, height as u16);
-        hits.push(Region::new(rows, HitTarget::DrawerList { first: start }));
+        hits.push(Region::new(rows, HitTarget::CommitText { req: c.req }));
     }
-    for line in c.lines.iter().skip(start).take(height) {
+    let tab = app.tab_width();
+    let left = c.left;
+    for (offset, line) in c.lines.iter().skip(start).take(height).enumerate() {
+        let line_idx = start + offset;
         let st = if line.starts_with("+++") || line.starts_with("---") || line.starts_with("diff ") {
             t.base.add_modifier(Modifier::BOLD)
         } else if line.starts_with('+') {
@@ -1184,7 +1193,13 @@ fn draw_drawer_commit(f: &mut Frame, app: &App, inner: Rect, hits: &mut Vec<Regi
         } else {
             t.base
         };
-        lines.push(Line::from(Span::styled(clip(line, width), st)));
+        let mut overlays: Vec<(usize, usize, Style)> = Vec::new();
+        if let Some((s, e)) = c.selection_line_range(line_idx)
+            && s < e
+        {
+            overlays.push((s, e, t.selection));
+        }
+        lines.push(Line::from(styled_line(line, &[], t, st, left, width, tab, &overlays)));
     }
     f.render_widget(Paragraph::new(lines), inner);
 }
@@ -1283,7 +1298,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         f.set_cursor_position((area.x + x as u16, area.y));
         return;
     }
-    let mode = if app.is_markdown_preview() {
+    let mode = if app.focus == Focus::Drawer
+        && app.layout.drawer
+        && app.drawer.active() == Tab::Commit
+        && app.drawer.commit.selection.is_some()
+    {
+        " VISUAL "
+    } else if app.is_markdown_preview() {
         " PREVIEW "
     } else {
         match app.code.visual {
@@ -1709,7 +1730,7 @@ const PANE_HELP: [&str; 11] = [
     "  AI panel: j/k/G/g scroll · r regen · c clear · y copy · m model · S settings · i ask · q close",
     "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
     "  Mouse: wheel scrolls · click focuses/opens · right-click menu · Ctrl/Alt+click = gd",
-    "         drag selects code (y copies) or pans canvas · Shift+drag terminal select · :mouse",
+    "         drag selects code/diff (y copies) or pans canvas · Shift+drag terminal select",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
     "            :trust  :untrust  :lsp  :ai-config  :settings  :model [id]  :ai-clear",
     "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]  :markdown",

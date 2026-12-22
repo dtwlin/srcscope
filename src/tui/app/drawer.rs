@@ -279,6 +279,7 @@ impl App {
     }
 
     pub(super) fn switch_drawer_tab(&mut self, delta: isize) {
+        self.drag = None;
         let tabs = self.drawer.visible_tabs();
         let cur = self.drawer.active();
         let idx = tabs.iter().position(|&t| t == cur).unwrap_or(0) as isize;

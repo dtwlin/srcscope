@@ -274,6 +274,7 @@ impl App {
             Action::Cancel => {
                 self.cancel_jobs();
                 self.code.visual = None;
+                self.commit_clear_selection();
                 self.focus = Focus::Code;
             }
         }

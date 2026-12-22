@@ -55,6 +55,10 @@ pub enum HitTarget {
     DrawerList {
         first: usize,
     },
+    /// Selectable commit diff text rows in the `[Commit]` drawer tab.
+    CommitText {
+        req: u64,
+    },
     /// The definition preview (`Space p`).
     DefinitionPreview,
     /// The drawer's preview of the selected result.
@@ -134,10 +138,11 @@ impl Region {
     }
 }
 
-/// An active left-button drag (either text selection in code view or panning a 2D canvas).
+/// An active left-button drag (text selection in code or commit diff view, or panning a 2D canvas).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum DragState {
     Code { anchor: Cursor, rect: Rect, gutter: u16, rev: u64 },
+    Commit { anchor: Cursor, rect: Rect, req: u64 },
     Canvas { tab: Tab, last_x: u16, last_y: u16 },
 }
 
@@ -251,6 +256,14 @@ impl App {
         !self.is_markdown_preview() && self.code.buf.as_ref().is_some_and(|b| b.rev == rev && !b.binary && !b.too_large)
     }
 
+    fn commit_text_req_matches(&self, req: u64) -> bool {
+        self.layout.drawer
+            && self.drawer.active() == Tab::Commit
+            && self.drawer.commit.req == req
+            && !self.drawer.commit.busy
+            && !self.drawer.commit.lines.is_empty()
+    }
+
     fn wheel(&mut self, hit: Option<Region>, delta: isize) {
         let Some(r) = hit else { return };
         match r.target {
@@ -301,22 +314,20 @@ impl App {
                     }
                 }
             }
-            HitTarget::DrawerFrame | HitTarget::DrawerTab(_) | HitTarget::DrawerList { .. } => {
-                match self.drawer.active() {
-                    Tab::References | Tab::Grep => {
-                        let list = self.drawer.list_mut(self.drawer.active());
-                        list.sel = step(list.sel, delta, list.view.len());
-                    }
-                    t @ (Tab::CallGraph | Tab::Uml) => {
-                        let pane = self.drawer.graph_mut(t);
-                        pane.sel = step(pane.sel, delta, pane.rows.len());
-                    }
-                    Tab::Commit => {
-                        let c = &mut self.drawer.commit;
-                        c.scroll = step(c.scroll, delta, c.lines.len());
-                    }
+            HitTarget::DrawerFrame
+            | HitTarget::DrawerTab(_)
+            | HitTarget::DrawerList { .. }
+            | HitTarget::CommitText { .. } => match self.drawer.active() {
+                Tab::References | Tab::Grep => {
+                    let list = self.drawer.list_mut(self.drawer.active());
+                    list.sel = step(list.sel, delta, list.view.len());
                 }
-            }
+                t @ (Tab::CallGraph | Tab::Uml) => {
+                    let pane = self.drawer.graph_mut(t);
+                    pane.sel = step(pane.sel, delta, pane.rows.len());
+                }
+                Tab::Commit => self.scroll_commit_lines(delta, None),
+            },
             HitTarget::GraphCanvas { tab, .. } => self.drawer.graph_mut(tab).pan_by(0, delta),
             HitTarget::AiBody { max_scroll } => self.ai_wheel(max_scroll, delta),
             HitTarget::AiFrame | HitTarget::AiModelBadge | HitTarget::AiInput => {
@@ -341,6 +352,17 @@ impl App {
             }
             Some(HitTarget::CodeText { rev, .. } | HitTarget::Sticky { rev, .. }) if self.raw_code_rev_matches(rev) => {
                 self.scroll_code_cols(delta);
+            }
+            Some(HitTarget::CommitText { req }) if self.commit_text_req_matches(req) => {
+                self.scroll_commit_cols(delta);
+            }
+            Some(HitTarget::DrawerFrame)
+                if self.layout.drawer
+                    && self.drawer.active() == Tab::Commit
+                    && !self.drawer.commit.busy
+                    && !self.drawer.commit.lines.is_empty() =>
+            {
+                self.scroll_commit_cols(delta);
             }
             Some(HitTarget::GraphCanvas { tab, .. }) => self.drawer.graph_mut(tab).pan_by(delta, 0),
             _ => {}
@@ -476,10 +498,20 @@ impl App {
             HitTarget::DrawerFrame => self.focus = Focus::Drawer,
             HitTarget::DrawerTab(tab) => {
                 self.focus = Focus::Drawer;
+                self.drag = None;
                 self.drawer.tab = Some(tab);
                 if matches!(tab, Tab::CallGraph | Tab::Uml) {
                     self.drawer.last_graph_tab = Some(tab);
                 }
+            }
+            HitTarget::CommitText { req } => {
+                self.focus = Focus::Drawer;
+                if !self.commit_text_req_matches(req) {
+                    return;
+                }
+                self.drawer.commit.selection = None;
+                let Some(pos) = self.commit_pos(r.rect, x, y) else { return };
+                self.drag = Some(DragState::Commit { anchor: pos, rect: r.rect, req });
             }
             HitTarget::DrawerList { first } => {
                 self.focus = Focus::Drawer;
@@ -558,6 +590,20 @@ impl App {
         Some(view::clamp(buf, Cursor::new(line, col)))
     }
 
+    /// Commit-diff line and byte column under a point of the `[Commit]` text region.
+    fn commit_pos(&self, rect: Rect, x: u16, y: u16) -> Option<Cursor> {
+        let c = &self.drawer.commit;
+        if c.lines.is_empty() {
+            return None;
+        }
+        let max_scroll = c.max_scroll(Some(rect.height as usize));
+        let top = c.scroll.min(max_scroll);
+        let line = (top + y.saturating_sub(rect.y) as usize).min(c.lines.len() - 1);
+        let disp = x.saturating_sub(rect.x) as usize + c.left;
+        let col = crate::text::byte_at_display_col(&c.lines[line], disp, self.tab_width());
+        c.clamp_cursor(Cursor::new(line, col))
+    }
+
     pub(super) fn click_sidebar_item(&mut self, i: usize) {
         match self.layout.side_tab {
             SideTab::Files => {
@@ -615,6 +661,28 @@ impl App {
                 self.code.visual = (pos != anchor).then_some((anchor, false));
                 self.dirty = true;
             }
+            DragState::Commit { anchor, rect, req } => {
+                if self.overlay.is_some() || !self.commit_text_req_matches(req) {
+                    self.drag = None;
+                    return;
+                }
+                if rect.height == 0 {
+                    return;
+                }
+                // Dragging past the top or bottom edge scrolls one line per reported move.
+                let y = if y < rect.y {
+                    self.scroll_commit_lines(-1, Some(rect.height as usize));
+                    rect.y
+                } else if y >= rect.y + rect.height {
+                    self.scroll_commit_lines(1, Some(rect.height as usize));
+                    rect.y + rect.height - 1
+                } else {
+                    y
+                };
+                let Some(pos) = self.commit_pos(rect, x, y) else { return };
+                self.drawer.commit.selection = (pos != anchor).then_some((anchor, pos));
+                self.dirty = true;
+            }
             DragState::Canvas { tab, last_x, last_y } => {
                 if self.overlay.as_ref().is_some_and(|o| !matches!(o, Overlay::GraphCanvas(_))) {
                     self.drag = None;
@@ -632,9 +700,12 @@ impl App {
     }
 
     fn end_drag(&mut self) {
-        if let Some(DragState::Code { .. }) = self.drag.take()
-            && self.code.visual.is_some()
-        {
+        let has_sel = match self.drag.take() {
+            Some(DragState::Code { .. }) => self.code.visual.is_some(),
+            Some(DragState::Commit { .. }) => self.drawer.commit.selected_text().is_some(),
+            _ => false,
+        };
+        if has_sel {
             // The status bar shows VISUAL; explain the keys once per session.
             if !self.drag_hint_shown {
                 self.drag_hint_shown = true;
@@ -780,6 +851,11 @@ impl App {
                 }
             }
             HitTarget::DrawerFrame | HitTarget::DrawerTab(_) => self.focus = Focus::Drawer,
+            HitTarget::CommitText { .. } => {
+                if prior_canvas.is_none() {
+                    self.focus = Focus::Drawer;
+                }
+            }
             HitTarget::DrawerList { first } => {
                 if prior_canvas.is_none() {
                     self.focus = Focus::Drawer;
