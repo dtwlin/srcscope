@@ -66,6 +66,14 @@ pub enum MenuCommand {
     EntryPin,
     /// Unpin the enclosing function from workspace entry points.
     EntryUnpin,
+    /// Open pinned Startup Flow for the enclosing function or top entry.
+    EntryFlow,
+    /// Toggle Call Graph drawer pin.
+    GraphTogglePin,
+    /// Toggle utility-noise filtering in the Call Graph.
+    GraphToggleNoise,
+    /// Rebuild the active graph with its saved request and options.
+    GraphRefresh(Tab),
     /// Close the currently focused/targeted pane or overlay.
     CloseTarget(CloseKind),
 }
@@ -247,6 +255,7 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 act("Settings", ":settings", Action::OpenSettings),
                 MenuEntry::Separator,
                 act("Entry points", "Space r", Action::EntryPoints),
+                item("Startup flow", ":entry-flow", MenuCommand::EntryFlow),
                 if app.is_current_entry_pinned() {
                     item("Unpin entry point", ":entry-unpin", MenuCommand::EntryUnpin)
                 } else {
@@ -298,12 +307,12 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 ],
             ),
         },
-        HitTarget::GraphCanvas { tab, full_screen, .. } => graph_menu(tab, full_screen),
+        HitTarget::GraphCanvas { tab, full_screen, .. } => graph_menu(app, tab, full_screen),
         HitTarget::DrawerFrame
         | HitTarget::DrawerTab(_)
         | HitTarget::DrawerList { .. }
         | HitTarget::CommitText { .. } => match app.drawer.active() {
-            tab @ (Tab::CallGraph | Tab::Uml) => graph_menu(tab, false),
+            tab @ (Tab::CallGraph | Tab::Uml) => graph_menu(app, tab, false),
             Tab::References => (
                 "References",
                 vec![
@@ -377,7 +386,7 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
     Some(entries)
 }
 
-fn graph_menu(tab: Tab, full_screen: bool) -> (&'static str, Vec<MenuEntry>) {
+fn graph_menu(app: &App, tab: Tab, full_screen: bool) -> (&'static str, Vec<MenuEntry>) {
     let title = if tab == Tab::Uml { "UML" } else { "Call Graph" };
     let mut v = vec![
         item("Jump to symbol", "Enter", MenuCommand::GraphJump { tab, full_screen }),
@@ -406,6 +415,29 @@ fn graph_menu(tab: Tab, full_screen: bool) -> (&'static str, Vec<MenuEntry>) {
             MenuCommand::CloseTarget(if full_screen { CloseKind::Canvas } else { CloseKind::Drawer }),
         ),
     ]);
+    if tab == Tab::CallGraph {
+        let hide_noise = matches!(
+            app.drawer.call_graph.request,
+            Some(crate::graph::model::GraphRequest::CallGraph { ref opts, .. }) if opts.hide_noise
+        );
+        v.push(MenuEntry::Separator);
+        if !full_screen {
+            v.push(item(
+                if app.drawer.call_graph.pinned { "Unpin call graph" } else { "Pin call graph" },
+                "p",
+                MenuCommand::GraphTogglePin,
+            ));
+        }
+        v.push(item(
+            if hide_noise { "Show utility noise" } else { "Hide utility noise" },
+            "n",
+            MenuCommand::GraphToggleNoise,
+        ));
+        v.push(item("Refresh graph", "R", MenuCommand::GraphRefresh(tab)));
+    } else {
+        v.push(MenuEntry::Separator);
+        v.push(item("Refresh graph", "R", MenuCommand::GraphRefresh(tab)));
+    }
     (title, v)
 }
 
@@ -548,20 +580,13 @@ impl App {
             MenuCommand::CommitClearSelection => self.commit_clear_selection(),
             MenuCommand::CommitToggleDiffMarkers => self.commit_toggle_diff_markers(),
             MenuCommand::GraphJump { tab, full_screen } => {
+                let overlay_for_jump = full_screen.then_some(prior_canvas).flatten();
                 let jumped = if self.graph_is_canvas_active(tab, full_screen) {
-                    self.graph_jump_canvas(tab, true)
+                    self.graph_jump_canvas_with_overlay(tab, true, overlay_for_jump)
                 } else {
-                    let prev = self.current_location();
-                    self.open_selected_graph_row(tab, true);
-                    self.current_location() != prev
+                    self.open_selected_graph_row_with_overlay(tab, true, overlay_for_jump)
                 };
                 if full_screen
-                    && jumped
-                    && let Some(c) = prior_canvas
-                {
-                    self.layout.drawer = c.prior_drawer;
-                    self.focus = Focus::Code;
-                } else if full_screen
                     && !jumped
                     && let Some(c) = prior_canvas
                 {
@@ -583,6 +608,10 @@ impl App {
             MenuCommand::AiClearThread => self.ai_clear_thread(),
             MenuCommand::EntryPin => self.entry_pin_current(),
             MenuCommand::EntryUnpin => self.entry_unpin_current(),
+            MenuCommand::EntryFlow => self.entry_flow_command(),
+            MenuCommand::GraphTogglePin => self.toggle_graph_pin(),
+            MenuCommand::GraphToggleNoise => self.toggle_graph_noise(),
+            MenuCommand::GraphRefresh(tab) => self.refresh_graph(tab),
             MenuCommand::CloseTarget(kind) => match kind {
                 CloseKind::Sidebar => {
                     self.layout.sidebar = false;
@@ -591,11 +620,7 @@ impl App {
                     }
                 }
                 CloseKind::Drawer => {
-                    self.layout.drawer = false;
-                    self.cancel_lsp_refs();
-                    if self.focus == Focus::Drawer {
-                        self.focus = Focus::Code;
-                    }
+                    self.close_drawer(true);
                 }
                 CloseKind::Ai => self.close_ai_panel(),
                 CloseKind::Canvas => {

@@ -909,6 +909,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
 }
 
 fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>) {
+    app.sync_call_graph_here();
     let t = &app.theme;
     let focused = app.focus == Focus::Drawer && app.overlay.is_none() && app.prompt.is_none();
     let active = app.drawer.active();
@@ -931,6 +932,7 @@ fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>)
                 }
                 Tab::CallGraph => {
                     let p = &app.drawer.call_graph;
+                    let pin = if p.pinned { " [Pin]" } else { "" };
                     let badge = if p.busy {
                         format!(" {}", spinner())
                     } else if p.graph.is_some() {
@@ -938,7 +940,7 @@ fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>)
                     } else {
                         String::new()
                     };
-                    format!(" Call Graph{badge} ")
+                    format!(" Call Graph{pin}{badge} ")
                 }
                 Tab::Uml => {
                     let p = &app.drawer.uml;
@@ -982,13 +984,13 @@ fn draw_drawer(f: &mut Frame, app: &mut App, area: Rect, hits: &mut Vec<Region>)
                 " yank: m:Mermaid p:PlantUML d:DOT u:Unicode Esc:cancel ".into()
             }
             Tab::CallGraph if app.graph_is_canvas_active(Tab::CallGraph, false) => {
-                " Tab:node hjkl/drag:pan Enter:jump v:tree d:dir +/-:depth f:center o:expand [ ]:tab ".into()
+                " Tab:node hjkl/drag:pan Enter:jump s:show p:pin n:noise v:tree R:refresh [ ]:tab ".into()
             }
             Tab::Uml if app.graph_is_canvas_active(Tab::Uml, false) => {
                 " Tab:node hjkl/drag:pan Enter:jump v:tree m:detail +/-:depth f:center o:expand [ ]:tab ".into()
             }
             Tab::CallGraph => {
-                " Enter:jump v:canvas d:dir +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into()
+                " Enter:jump s:show p:pin n:noise o:drill v:canvas d:dir +/-:depth R:refresh q:close ".into()
             }
             Tab::Uml => {
                 " Enter:jump v:canvas m:detail +/-:depth f:center o:expand y:yank x:export [ ]:tab q:close ".into()
@@ -1124,7 +1126,14 @@ pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: 
     } else {
         "gu on a type (or Space g for the file) builds a UML class diagram".into()
     };
-    let mut lines = vec![Line::from(Span::styled(clip(&status, width), t.dim))];
+    let stale_badge = if pane.stale && pane.graph.is_some() { "  [Stale · Refresh (R)]" } else { "" };
+    let stale_w = text::line_width(stale_badge, 4).min(width / 2);
+    let status_w = width.saturating_sub(stale_w);
+    let mut status_spans = vec![Span::styled(clip(&status, status_w), t.dim)];
+    if !stale_badge.is_empty() && stale_w > 0 {
+        status_spans.push(Span::styled(clip(stale_badge, stale_w), t.warn));
+    }
+    let mut lines = vec![Line::from(status_spans)];
     let height = (inner.height as usize).saturating_sub(1);
     let start = list_window(pane.sel, pane.rows.len(), height);
     if height > 0 {
@@ -1143,13 +1152,19 @@ pub(super) fn draw_drawer_graph_tree(f: &mut Frame, app: &App, tab: Tab, inner: 
             RowKind::More => base.patch(t.matched),
             RowKind::Node => base,
         };
+        let is_here = tab == Tab::CallGraph && pane.here.is_some() && row.focus_node == pane.here;
+        let here_badge = if is_here { " ◀ here" } else { "" };
+        let here_w = if is_here { text::line_width(here_badge, 4).min(width / 3) } else { 0 };
         let detail = if row.detail.is_empty() { String::new() } else { format!("  {}", row.detail) };
-        let detail_w = text::line_width(&detail, 4).min(width / 2);
-        let main_w = width.saturating_sub(detail_w);
+        let detail_w = text::line_width(&detail, 4).min(width.saturating_sub(here_w) / 2);
+        let main_w = width.saturating_sub(detail_w + here_w);
         let main_txt = clip(&row.text, main_w);
         let mut spans = vec![Span::styled(main_txt, main_style)];
         if !detail.is_empty() && detail_w > 0 {
             spans.push(Span::styled(clip(&detail, detail_w), base.patch(t.dim)));
+        }
+        if is_here && here_w > 0 {
+            spans.push(Span::styled(clip(here_badge, here_w), base.patch(t.matched)));
         }
         lines.push(Line::from(spans));
     }
@@ -1477,7 +1492,7 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect, hits: &mut Vec<Region>) {
     } else if p.kind == PickerKind::MarkdownLinks {
         " Enter:follow Esc:cancel Ctrl-j/k:move "
     } else if p.kind == PickerKind::EntryPoints {
-        " Enter:open Ctrl-x:unpin Esc:cancel Ctrl-j/k:move "
+        " Enter:open Ctrl-g:flow Ctrl-x:unpin Esc:cancel Ctrl-j/k:move "
     } else {
         " Enter:open Esc:cancel Ctrl-j/k:move Alt-j/k:scroll preview "
     };
@@ -1728,18 +1743,19 @@ const HELP_WIDTH: u16 = 100;
 
 /// The help overlay's "In panes" section. Each line fits inside the overlay
 /// (`HELP_WIDTH` minus the borders).
-const PANE_HELP: [&str; 12] = [
+const PANE_HELP: [&str; 13] = [
     "  Files/Outline: j/k move · Enter/l open · h collapse · Tab switch · q close",
     "  Drawer: j/k move · Enter open · / filter (!x) · w All/W/R · [ ] tab · ]q [q step · q close",
-    "  Graphs: d dir · m UML detail · +/- depth · f center · o expand · v canvas · y yank · x export",
+    "  Graphs: d dir · m UML detail · +/- depth · f center · o drill/expand · n noise · p pin",
+    "          s show · R refresh · v canvas · y yank · x export · [ ] tab · q close",
     "  2D Canvas (Space G): Tab/S-Tab node · hjkl/drag pan · Enter jump · 0 reset · Esc/q close",
     "  AI panel: j/k/G/g scroll · r regen · c clear · y copy · m model · S settings · i ask · q close",
     "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
     "  Mouse: wheel scrolls · click focuses/opens · right-click menu · Ctrl/Alt+click = gd",
     "         drag selects code/diff (y copies) or pans canvas · Shift+drag terminal select",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
-    "            :entries[!]  :entry-pin  :entry-unpin  :trust  :untrust  :lsp",
-    "            :ai-config  :settings  :model [id]  :ai-clear",
+    "            :entries[!]  :entry-pin  :entry-unpin  :entry-flow  :graph-pin  :graph-refresh",
+    "            :trust  :untrust  :lsp  :ai-config  :settings  :model [id]  :ai-clear",
     "            :sticky  :rnu  :noh  :theme [name]  :mouse [on|off]  :markdown",
 ];
 

@@ -337,9 +337,12 @@ impl App {
         self.open_path(&loc.path.clone(), Some(Cursor::new(loc.line, loc.col)), false);
     }
 
-    pub(super) fn jump_to(&mut self, path: &Path, line: usize, col: usize) {
-        self.open_path(path, Some(Cursor::new(line, col)), true);
-        self.center_if_offscreen();
+    pub(super) fn jump_to(&mut self, path: &Path, line: usize, col: usize) -> bool {
+        let opened = self.open_path(path, Some(Cursor::new(line, col)), true);
+        if opened {
+            self.center_if_offscreen();
+        }
+        opened
     }
 
     pub(super) fn center_if_offscreen(&mut self) {
@@ -373,6 +376,7 @@ impl App {
                     if let Some(reloaded) = self.code.buf.clone() {
                         self.lsp.reopen(&reloaded);
                     }
+                    self.mark_call_graph_stale();
                     self.search_refresh();
                     self.toast(Level::Info, format!("reloaded {}", self.rel(&buf.path)));
                 }
@@ -407,6 +411,25 @@ impl App {
             })
             .min_by_key(|s| (s.end_line - s.start_line, s.line, s.col))
             .cloned()
+    }
+
+    /// Innermost entry-eligible definition around the cursor from cached syntax (never queries
+    /// SQLite or touches disk; returns `None` in Markdown preview).
+    pub(super) fn code_here_def(&self) -> Option<crate::entry::DefKey> {
+        if self.is_markdown_preview() {
+            return None;
+        }
+        let buf = self.code.buf.as_ref()?;
+        let sym = self.enclosing_entry_symbol(buf, self.code.cur.line)?;
+        Some(crate::entry::DefKey {
+            rel_path: self.rel(&buf.path),
+            lang: buf.lang,
+            qualified_name: sym.qualified_name,
+            name: sym.name,
+            kind: sym.kind,
+            line: sym.line,
+            col: sym.col,
+        })
     }
 
     fn enclosing_scope(&self, buf: &SourceBuffer, line: usize) -> Option<(usize, usize)> {

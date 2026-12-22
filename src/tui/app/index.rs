@@ -19,6 +19,8 @@ impl App {
         self.index_gen += 1;
         self.index_initial_done = false;
         self.invalidate_entries(false);
+        let _ = self.reserve_call_graph_owner();
+        self.mark_call_graph_stale();
         self.compact_pending = None;
         if !self.indexable_root() {
             return false;
@@ -57,6 +59,8 @@ impl App {
         self.index_gen += 1;
         self.index_initial_done = false;
         self.invalidate_entries(false);
+        let _ = self.reserve_call_graph_owner();
+        self.mark_call_graph_stale();
         self.compact_pending = None;
         self.index_summary = None;
         let abort = Arc::new(AtomicBool::new(false));

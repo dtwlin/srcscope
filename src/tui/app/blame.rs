@@ -484,10 +484,10 @@ impl App {
             (KeyCode::Char('q'), false) => {
                 self.commit_clear_selection();
                 self.drawer.commit.open = false;
-                self.layout.drawer = false;
-                self.cancel_lsp_refs();
-                self.drawer.tab = Some(Tab::References);
-                self.focus = Focus::Code;
+                if !self.drawer.call_graph.pinned {
+                    self.drawer.tab = Some(Tab::References);
+                }
+                self.close_drawer(true);
             }
             _ => return false,
         }

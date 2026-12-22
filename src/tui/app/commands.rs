@@ -174,6 +174,9 @@ impl App {
             "entries!" => self.open_entries_picker(true),
             "entry-pin" => self.entry_pin_current(),
             "entry-unpin" => self.entry_unpin_current(),
+            "entry-flow" => self.entry_flow_command(),
+            "graph-pin" => self.toggle_graph_pin(),
+            "graph-refresh" => self.refresh_graph(self.drawer.active()),
             "" => {}
             _ => self.toast(Level::Warn, format!("unknown command :{name}")),
         }

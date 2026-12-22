@@ -734,12 +734,8 @@ impl App {
         let hit_node = self.drawer.graph(tab).canvas.as_ref().and_then(|lay| lay.node_at(cx, cy));
         if let Some(nid) = hit_node {
             self.drawer.graph_mut(tab).set_canvas_focus(nid);
-            if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && self.graph_jump_canvas(tab, true) {
-                if let Some(st) = overlay_state {
-                    self.overlay = None;
-                    self.layout.drawer = st.prior_drawer;
-                    self.focus = Focus::Code;
-                }
+            if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+                self.graph_jump_canvas_with_overlay(tab, true, overlay_state);
                 return;
             }
         }
@@ -784,13 +780,7 @@ impl App {
                             let i = first + r.row(ev.row);
                             if i < self.drawer.graph(tab).rows.len() {
                                 self.drawer.graph_mut(tab).sel = i;
-                                let prev = self.current_location();
-                                self.open_selected_graph_row(tab, true);
-                                if self.current_location() != prev {
-                                    self.overlay = None;
-                                    self.layout.drawer = state.prior_drawer;
-                                    self.focus = Focus::Code;
-                                }
+                                self.open_selected_graph_row_with_overlay(tab, true, Some(state));
                             }
                         }
                         _ => {}

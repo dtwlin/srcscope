@@ -1,16 +1,21 @@
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::{App, AppEvent, Focus, Level, Overlay, Prompt, PromptKind, Tab};
+use crate::entry::{self, DefKey};
 use crate::graph::export::{self, ExportFormat};
 use crate::graph::layout::CanvasLayout;
 use crate::graph::model::{
-    self, CallDir, DEFAULT_DEPTH, Graph, GraphKind, GraphRequest, GraphRow, MAX_DEPTH, MIN_DEPTH, RowKind, UmlDetail,
+    self, CallDir, CallOpts, DEFAULT_DEPTH, Graph, GraphKind, GraphRequest, GraphRow, MAX_BRANCH_OVERRIDES, MAX_DEPTH,
+    MIN_DEPTH, RowKind, UmlDetail,
 };
+use crate::model::LanguageId;
+use crate::nav::buffer::{MAX_PARSE_BYTES, read_regular_text};
+use crate::syntax::{asm, extract, languages};
 
 /// Minimum outer drawer height (rows) required to render the 2D box-and-arrow canvas inline.
 pub const DRAWER_CANVAS_MIN_HEIGHT: u16 = 18;
@@ -35,6 +40,28 @@ pub struct GraphCanvasState {
     pub prior_drawer: bool,
 }
 
+/// What an in-flight graph request intends to commit on success.
+#[derive(Clone, Debug)]
+pub enum PendingGraphIntent {
+    /// Ordinary call graph / UML build or in-place adjustment (`d`, `+`/`-`, `o`, `n`, `f`).
+    Standard { keep_pin: bool, preserve_branch: Option<Vec<(String, String)>> },
+    /// Explicit Startup Flow (`Ctrl-g` / `:entry-flow`): pins the Call Graph tab on commit.
+    StartupFlow,
+    /// Explicit `:graph-refresh` (`R`): rebuilds saved request without disturbing pin or root.
+    Refresh { keep_pin: bool, preserve_branch: Option<Vec<(String, String)>> },
+}
+
+/// In-flight graph job tracked separately from committed pane state so a failed or canceled
+/// request never corrupts the previously displayed graph or pin.
+#[derive(Clone, Debug)]
+pub struct PendingGraphJob {
+    pub req: u64,
+    pub owner_token: u64,
+    pub request: GraphRequest,
+    pub expanded: HashSet<usize>,
+    pub intent: PendingGraphIntent,
+}
+
 /// State for one graph tab (`CallGraph` or `Uml`) inside the bottom drawer (and `Space G`).
 #[derive(Default)]
 pub struct GraphPaneState {
@@ -55,12 +82,50 @@ pub struct GraphPaneState {
     pub error: Option<String>,
     pub request: Option<GraphRequest>,
     pub expanded: HashSet<usize>,
+    /// True when the Call Graph tab is pinned in the bottom drawer (session-only).
+    pub pinned: bool,
+    /// True when external edits or index updates occurred since this graph was built.
+    pub stale: bool,
+    /// Content revision at which `graph` was built.
+    pub built_rev: u64,
+    /// Monotonic ownership token invalidated on new requests, cancel, close, or pin protection.
+    pub owner_token: u64,
+    /// Pending worker job (committed atomically on success).
+    pub pending: Option<PendingGraphJob>,
+    /// Node ID currently matching the code cursor's enclosing definition (`◀ here`).
+    pub here: Option<usize>,
+    /// Exact `(path, 0-based line)` of the most recent successful jump initiated from this graph
+    /// (consumed once to prevent `◀ here` tracking from fighting stepping).
+    pub last_jump: Option<(PathBuf, usize)>,
+    /// Latest stale-jump validation request ID.
+    pub jump_req: u64,
     /// True after pressing `y` in the graph pane while waiting for `m`/`p`/`d`/`u`.
     pub awaiting_yank_format: bool,
     pub(super) cancel: Option<Arc<AtomicBool>>,
 }
 
 impl GraphPaneState {
+    /// Restores selection to the row whose `branch_path` matches `want`, falling back to its
+    /// longest visible prefix ancestor, otherwise clamping `sel`.
+    pub fn restore_branch_selection(&mut self, want: &[(String, String)]) {
+        if want.is_empty() || self.rows.is_empty() {
+            self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+            return;
+        }
+        if let Some(idx) = self.rows.iter().position(|r| r.branch_path == want) {
+            self.sel = idx;
+            return;
+        }
+        for len in (1..want.len()).rev() {
+            let prefix = &want[..len];
+            if let Some(idx) = self.rows.iter().position(|r| r.branch_path == prefix) {
+                self.sel = idx;
+                return;
+            }
+        }
+        self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+    }
+
     pub fn rebuild_rows(&mut self) {
         self.rows = match &self.graph {
             Some(g) => g.to_tree_rows(&self.expanded),
@@ -179,7 +244,47 @@ pub struct PendingExport {
 }
 
 impl App {
+    /// Reserves a new Call Graph owner token, cancelling any obsolete in-flight job or pending
+    /// `:entry-flow` discovery wait without disturbing the currently committed graph.
+    pub(super) fn reserve_call_graph_owner(&mut self) -> u64 {
+        let pane = &mut self.drawer.call_graph;
+        pane.owner_token = pane.owner_token.wrapping_add(1);
+        if let Some(old) = pane.cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        pane.pending = None;
+        pane.busy = false;
+        pane.jump_req = pane.jump_req.wrapping_add(1);
+        self.entries.pending_flow = None;
+        pane.owner_token
+    }
+
+    /// Marks the currently displayed Call Graph stale when index contents or edited files change.
+    pub(super) fn mark_call_graph_stale(&mut self) {
+        if self.drawer.call_graph.graph.is_some() {
+            self.drawer.call_graph.stale = true;
+            self.dirty = true;
+        }
+    }
+
+    /// Guard shared by `gc`, `:graph`, and `f`: prevents replacing a pinned Call Graph.
+    pub(super) fn guard_pinned_call_graph(&mut self) -> bool {
+        if !self.drawer.call_graph.pinned {
+            return false;
+        }
+        if !matches!(self.overlay, Some(Overlay::GraphCanvas(_))) {
+            self.drawer.tab = Some(Tab::CallGraph);
+            self.drawer.last_graph_tab = Some(Tab::CallGraph);
+            self.layout.drawer = true;
+        }
+        self.toast(Level::Info, "call graph is pinned — press p in the drawer to unpin".into());
+        true
+    }
+
     pub(super) fn open_call_graph(&mut self, dir_override: Option<CallDir>) {
+        if self.guard_pinned_call_graph() {
+            return;
+        }
         let Some(buf) = self.code.buf.clone() else {
             return self.toast(Level::Info, "no file open".into());
         };
@@ -209,9 +314,138 @@ impl App {
             dir,
             depth,
             expanded: HashSet::new(),
+            opts: CallOpts::default(),
         };
-        self.drawer.call_graph.expanded.clear();
-        self.start_graph(Tab::CallGraph, req);
+        self.start_graph_with_intent(
+            Tab::CallGraph,
+            req,
+            HashSet::new(),
+            PendingGraphIntent::Standard { keep_pin: false, preserve_branch: None },
+            None,
+            true,
+        );
+    }
+
+    /// Starts a pinned Startup Flow for `def` (outgoing callees, depth 1, root fanout 64,
+    /// utility noise hidden, strict file-scoped root identity).
+    pub(super) fn start_entry_flow(&mut self, def: DefKey, existing_owner: Option<u64>) {
+        let expanded = HashSet::from([0usize]);
+        let req = GraphRequest::CallGraph {
+            name: def.name.clone(),
+            rel_path: def.rel_path.clone(),
+            line: def.line,
+            col: def.col,
+            lang: def.lang,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 1,
+            expanded: expanded.clone(),
+            opts: CallOpts {
+                hide_noise: true,
+                root_expanded: true,
+                strict_root: Some(def),
+                branch_overrides: BTreeMap::new(),
+            },
+        };
+        self.start_graph_with_intent(
+            Tab::CallGraph,
+            req,
+            expanded,
+            PendingGraphIntent::StartupFlow,
+            existing_owner,
+            true,
+        );
+    }
+
+    /// Toggles pinning of the Call Graph drawer tab (`p` or `:graph-pin`).
+    pub(super) fn toggle_graph_pin(&mut self) {
+        if self.drawer.call_graph.graph.is_none() {
+            return self.toast(Level::Info, "no call graph to pin".into());
+        }
+        let next = !self.drawer.call_graph.pinned;
+        self.drawer.call_graph.pinned = next;
+        if next {
+            // Cancel any in-flight unpinned replacement so a late job cannot overwrite the pin.
+            let should_cancel = self
+                .drawer
+                .call_graph
+                .pending
+                .as_ref()
+                .is_some_and(|p| matches!(p.intent, PendingGraphIntent::Standard { keep_pin: false, .. }));
+            if should_cancel {
+                let _ = self.reserve_call_graph_owner();
+            }
+            self.toast(Level::Info, "call graph pinned".into());
+        } else {
+            self.toast(Level::Info, "call graph unpinned".into());
+        }
+        self.dirty = true;
+    }
+
+    /// Toggles utility-noise filtering (`n`) on the Call Graph tab (preserves root expansion,
+    /// strict root, and branch overrides).
+    pub(super) fn toggle_graph_noise(&mut self) {
+        let Some(GraphRequest::CallGraph {
+            name,
+            rel_path,
+            line,
+            col,
+            lang,
+            symbol_id,
+            dir,
+            depth,
+            expanded,
+            mut opts,
+        }) = self.drawer.call_graph.request.clone()
+        else {
+            return self.toast(Level::Info, "no call graph open".into());
+        };
+        opts.hide_noise = !opts.hide_noise;
+        let next_expanded =
+            if opts.root_expanded || expanded.contains(&0) { HashSet::from([0usize]) } else { HashSet::new() };
+        let preserve_branch =
+            self.drawer.call_graph.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
+        let keep_pin = self.drawer.call_graph.pinned;
+        let req = GraphRequest::CallGraph {
+            name,
+            rel_path,
+            line,
+            col,
+            lang,
+            symbol_id,
+            dir,
+            depth,
+            expanded: next_expanded.clone(),
+            opts,
+        };
+        self.start_graph_with_intent(
+            Tab::CallGraph,
+            req,
+            next_expanded,
+            PendingGraphIntent::Standard { keep_pin, preserve_branch },
+            None,
+            false,
+        );
+    }
+
+    /// Rebuilds the currently displayed graph using its saved request and options (`:graph-refresh` / `R`).
+    /// Allowed while pinned; never substitutes the current cursor position.
+    pub(super) fn refresh_graph(&mut self, tab: Tab) {
+        let Some(req) = self.drawer.graph(tab).request.clone() else {
+            return self.toast(Level::Info, "no graph to refresh".into());
+        };
+        let expanded = self.drawer.graph(tab).expanded.clone();
+        let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
+        let preserve_branch =
+            self.drawer.graph(tab).selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
+        self.start_graph_with_intent(
+            tab,
+            req,
+            expanded,
+            PendingGraphIntent::Refresh { keep_pin, preserve_branch },
+            None,
+            false,
+        );
     }
 
     pub(super) fn open_uml_symbol(&mut self) {
@@ -273,26 +507,65 @@ impl App {
     }
 
     pub(super) fn start_graph(&mut self, tab: Tab, request: GraphRequest) {
+        let expanded = self.drawer.graph(tab).expanded.clone();
+        let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
+        self.start_graph_with_intent(
+            tab,
+            request,
+            expanded,
+            PendingGraphIntent::Standard { keep_pin, preserve_branch: None },
+            None,
+            true,
+        );
+    }
+
+    pub(super) fn start_graph_with_intent(
+        &mut self,
+        tab: Tab,
+        request: GraphRequest,
+        expanded: HashSet<usize>,
+        intent: PendingGraphIntent,
+        existing_owner: Option<u64>,
+        open_and_focus: bool,
+    ) {
         let Some(reader) = self.index.as_ref().map(|svc| svc.reader()) else {
             return self.toast(Level::Warn, "index is not available for graphs".into());
         };
         let req_id = self.next_req();
+        let index_gen = self.index_gen;
+        let content_rev = self.index_content_rev;
         let cancel = Arc::new(AtomicBool::new(false));
+        if tab == Tab::CallGraph {
+            self.entries.pending_flow = None;
+        }
         let pane = self.drawer.graph_mut(tab);
         if let Some(old) = pane.cancel.take() {
             old.store(true, Ordering::Relaxed);
         }
+        let owner_token = match existing_owner {
+            Some(tok) if tok == pane.owner_token => tok,
+            _ => {
+                pane.owner_token = pane.owner_token.wrapping_add(1);
+                pane.owner_token
+            }
+        };
         pane.busy = true;
         pane.req = req_id;
-        pane.error = None;
+        pane.jump_req = pane.jump_req.wrapping_add(1);
         pane.awaiting_yank_format = false;
-        pane.request = Some(request.clone());
+        if pane.graph.is_none() {
+            pane.error = None;
+            pane.request = Some(request.clone());
+        }
+        pane.pending = Some(PendingGraphJob { req: req_id, owner_token, request: request.clone(), expanded, intent });
         pane.cancel = Some(cancel.clone());
-        self.drawer.tab = Some(tab);
-        self.drawer.last_graph_tab = Some(tab);
-        if !matches!(self.overlay, Some(Overlay::GraphCanvas(_))) {
-            self.layout.drawer = true;
-            self.focus = Focus::Drawer;
+        if open_and_focus {
+            self.drawer.tab = Some(tab);
+            self.drawer.last_graph_tab = Some(tab);
+            if !matches!(self.overlay, Some(Overlay::GraphCanvas(_))) {
+                self.layout.drawer = true;
+                self.focus = Focus::Drawer;
+            }
         }
         let tx = self.tx.clone();
         let root = self.root.clone();
@@ -311,34 +584,91 @@ impl App {
             let result =
                 build_graph_hybrid(&reader, &request, &root, lsp_client.as_deref(), cursor_ctx, lsp_timeout, &cancel);
             if !cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(AppEvent::GraphLoaded { req: req_id, tab, result });
+                let _ = tx.send(AppEvent::GraphLoaded { req: req_id, tab, index_gen, content_rev, result });
             }
         });
         self.dirty = true;
     }
 
-    pub(super) fn handle_graph_loaded(&mut self, req: u64, tab: Tab, result: Result<Graph, String>) {
-        let in_overlay = matches!(self.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == tab);
-        let pane = self.drawer.graph_mut(tab);
-        if pane.req != req {
+    pub(super) fn handle_graph_loaded(
+        &mut self,
+        req: u64,
+        tab: Tab,
+        index_gen: u64,
+        content_rev: u64,
+        result: Result<Graph, String>,
+    ) {
+        if index_gen != self.index_gen {
             return;
         }
+        let in_overlay = matches!(self.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == tab);
+        let pane = self.drawer.graph_mut(tab);
+        let Some(job) = pane.pending.as_ref() else {
+            return;
+        };
+        if job.req != req || job.owner_token != pane.owner_token {
+            return;
+        }
+        let job = pane.pending.take().unwrap();
         pane.busy = false;
+        pane.cancel = None;
+
+        // Re-check pin policy before committing: never let a non-StartupFlow, non-Refresh
+        // unpinned replacement overwrite a graph that was pinned while this job ran.
+        if tab == Tab::CallGraph
+            && pane.pinned
+            && matches!(job.intent, PendingGraphIntent::Standard { keep_pin: false, .. })
+        {
+            return;
+        }
+
         match result {
             Ok(graph) => {
+                let (new_pin, preserve_branch, reset_sel_to_root) = match &job.intent {
+                    PendingGraphIntent::StartupFlow => (true, None, true),
+                    PendingGraphIntent::Standard { keep_pin, preserve_branch } => {
+                        (*keep_pin && tab == Tab::CallGraph, preserve_branch.clone(), false)
+                    }
+                    PendingGraphIntent::Refresh { keep_pin, preserve_branch } => {
+                        (*keep_pin && tab == Tab::CallGraph, preserve_branch.clone(), false)
+                    }
+                };
+                pane.request = Some(job.request);
+                pane.expanded = job.expanded;
+                pane.pinned = new_pin;
+                pane.built_rev = content_rev;
+                pane.stale = content_rev != self.index_content_rev;
+                pane.here = None;
+                pane.last_jump = None;
                 pane.canvas_focus = graph.roots.first().copied();
                 pane.canvas_auto_center = true;
                 pane.graph = Some(graph);
                 pane.error = None;
                 pane.rebuild_rows();
+                if reset_sel_to_root {
+                    pane.sel = 0;
+                } else if let Some(want_path) = preserve_branch {
+                    pane.restore_branch_selection(&want_path);
+                }
                 if in_overlay || pane.view_mode == GraphViewMode::Canvas {
                     pane.rebuild_canvas();
                 } else {
                     pane.canvas = None;
                 }
+                if matches!(job.intent, PendingGraphIntent::Refresh { .. }) {
+                    self.toast(Level::Info, "graph refreshed".into());
+                }
             }
             Err(e) => {
-                pane.error = Some(e);
+                if pane.graph.is_some() {
+                    // Preserve the previously displayed graph and its pin intact on failure.
+                    if e != "cancelled" {
+                        self.toast(Level::Warn, format!("graph update failed: {e}"));
+                    }
+                } else {
+                    pane.pinned = false;
+                    pane.error = Some(e);
+                }
             }
         }
         self.dirty = true;
@@ -412,10 +742,14 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn restore_drawer_after_canvas(&mut self, prior_drawer: bool) {
+        self.layout.drawer = prior_drawer || self.drawer.call_graph.pinned;
+    }
+
     pub(super) fn close_graph_canvas(&mut self, state: GraphCanvasState) {
-        self.layout.drawer = state.prior_drawer;
+        self.restore_drawer_after_canvas(state.prior_drawer);
         self.focus =
-            if state.prior_focus == Focus::Drawer && !state.prior_drawer { Focus::Code } else { state.prior_focus };
+            if state.prior_focus == Focus::Drawer && !self.layout.drawer { Focus::Code } else { state.prior_focus };
         self.dirty = true;
     }
 
@@ -462,23 +796,36 @@ impl App {
         self.dirty = true;
     }
 
-    /// Jumps to the currently focused node in the 2D canvas. Returns true when a jump occurred.
+    /// Jumps to the currently focused node in the 2D canvas. Returns true when a jump
+    /// completed synchronously (returns false when deferred for stale revalidation or invalid).
     pub(super) fn graph_jump_canvas(&mut self, tab: Tab, focus_code: bool) -> bool {
-        let target = {
+        self.graph_jump_canvas_with_overlay(tab, focus_code, None)
+    }
+
+    pub(super) fn graph_jump_canvas_with_overlay(
+        &mut self,
+        tab: Tab,
+        focus_code: bool,
+        from_overlay: Option<GraphCanvasState>,
+    ) -> bool {
+        let (target, def_key, expected_focus) = {
             let pane = self.drawer.graph(tab);
             let Some(fid) = pane.canvas_focus else { return false };
-            pane.graph.as_ref().and_then(|g| g.nodes.get(fid)).and_then(|n| n.target.clone())
+            let Some(node) = pane.graph.as_ref().and_then(|g| g.nodes.get(fid)) else { return false };
+            if !node.candidates.is_empty() {
+                self.toast(Level::Info, "ambiguous node — switch to tree (v) and press o to choose".into());
+                return false;
+            }
+            let Some(t) = node.target.clone() else { return false };
+            (t, node.def_key(), Some(fid))
         };
-        let Some(target) = target else { return false };
-        let path = self.root.join(&target.rel_path);
-        self.jump_to(&path, target.line as usize, target.col as usize);
-        if focus_code {
-            self.focus = Focus::Code;
-        }
-        true
+        self.execute_graph_jump(tab, target, def_key, focus_code, expected_focus, from_overlay)
     }
 
     pub(super) fn graph_recenter_active(&mut self, tab: Tab, full_screen: bool) {
+        if tab == Tab::CallGraph && self.guard_pinned_call_graph() {
+            return;
+        }
         let use_canvas = self.graph_is_canvas_active(tab, full_screen);
         let nid = if use_canvas {
             self.drawer.graph(tab).canvas_focus
@@ -492,14 +839,109 @@ impl App {
 
     pub(super) fn graph_expand_active(&mut self, tab: Tab, full_screen: bool) {
         let use_canvas = self.graph_is_canvas_active(tab, full_screen);
-        let nid = if use_canvas {
-            self.drawer.graph(tab).canvas_focus
-        } else {
-            self.drawer.graph(tab).selected().and_then(|r| r.expand_node)
-        };
-        if let Some(nid) = nid {
-            self.expand_graph_node(tab, nid);
+        if use_canvas {
+            if let Some(nid) = self.drawer.graph(tab).canvas_focus {
+                self.expand_graph_node(tab, nid);
+            }
+            return;
         }
+        let row = self.drawer.graph(tab).selected().cloned();
+        let Some(row) = row else { return };
+        match row.kind {
+            RowKind::More | RowKind::Ambiguous => {
+                if let Some(nid) = row.expand_node {
+                    self.expand_graph_node(tab, nid);
+                }
+            }
+            RowKind::Node if tab == Tab::CallGraph => {
+                if let Some(nid) = row.expand_node {
+                    self.toggle_branch_override(nid, row.depth, row.branch_path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_branch_override(&mut self, nid: usize, row_depth: usize, branch_path: Vec<(String, String)>) {
+        let (node_key, root_def, graph_depth, is_lsp, has_outgoing) = {
+            let pane = &self.drawer.call_graph;
+            let Some(g) = &pane.graph else { return };
+            let Some(node) = g.nodes.get(nid) else { return };
+            let Some(key) = node.branch_key() else { return };
+            let root_def = g.roots.first().and_then(|&rid| g.nodes.get(rid)).and_then(|n| n.def_key());
+            let has_out = g.edges.iter().any(|e| e.from == nid);
+            (key, root_def, g.depth, g.exact_server.is_some(), has_out)
+        };
+        let Some(GraphRequest::CallGraph {
+            name,
+            rel_path,
+            line,
+            col,
+            lang,
+            symbol_id,
+            dir,
+            depth,
+            expanded,
+            mut opts,
+        }) = self.drawer.call_graph.request.clone()
+        else {
+            return;
+        };
+
+        // When drilling down from an LSP-backed graph, translate the root to a strict local
+        // definition first so the local rebuild cannot silently root on a different file.
+        if is_lsp && opts.strict_root.is_none() {
+            let Some(local_root) = root_def else {
+                return self.toast(
+                    Level::Warn,
+                    "cannot drill down locally: LSP root has no local workspace definition".into(),
+                );
+            };
+            if entry::confined_workspace_file(&self.root, &local_root.rel_path).is_none() {
+                return self.toast(Level::Warn, "cannot drill down locally: LSP root is outside this workspace".into());
+            }
+            opts.strict_root = Some(local_root);
+        }
+
+        match opts.branch_overrides.get(&node_key).copied() {
+            Some(_) => {
+                opts.branch_overrides.remove(&node_key);
+            }
+            None => {
+                if opts.branch_overrides.len() >= MAX_BRANCH_OVERRIDES {
+                    return self.toast(Level::Warn, format!("branch override limit reached ({MAX_BRANCH_OVERRIDES})"));
+                }
+                // Inside global depth with visible outgoing edges: collapse; otherwise drill down.
+                let next_val = !(row_depth < graph_depth && has_outgoing);
+                opts.branch_overrides.insert(node_key, next_val);
+            }
+        }
+        let next_expanded =
+            if opts.root_expanded || expanded.contains(&0) { HashSet::from([0usize]) } else { HashSet::new() };
+        let keep_pin = self.drawer.call_graph.pinned;
+        let req = GraphRequest::CallGraph {
+            name,
+            rel_path,
+            line,
+            col,
+            lang,
+            symbol_id: if opts.strict_root.is_some() { None } else { symbol_id },
+            dir,
+            depth,
+            expanded: next_expanded.clone(),
+            opts,
+        };
+        self.start_graph_with_intent(
+            Tab::CallGraph,
+            req,
+            next_expanded,
+            PendingGraphIntent::Standard {
+                keep_pin,
+                preserve_branch: (!branch_path.is_empty()).then_some(branch_path),
+            },
+            None,
+            false,
+        );
     }
 
     pub fn graph_is_canvas_active(&self, tab: Tab, full_screen: bool) -> bool {
@@ -509,11 +951,14 @@ impl App {
     }
 
     pub(super) fn graph_cycle_dir(&mut self) {
-        if let Some(GraphRequest::CallGraph { name, rel_path, line, col, lang, symbol_id, dir, depth, .. }) =
+        if let Some(GraphRequest::CallGraph { name, rel_path, line, col, lang, symbol_id, dir, depth, opts, .. }) =
             self.drawer.call_graph.request.clone()
         {
-            self.drawer.call_graph.expanded.clear();
-            self.start_graph(
+            let next_expanded = if opts.root_expanded { HashSet::from([0usize]) } else { HashSet::new() };
+            let keep_pin = self.drawer.call_graph.pinned;
+            let preserve_branch =
+                self.drawer.call_graph.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
+            self.start_graph_with_intent(
                 Tab::CallGraph,
                 GraphRequest::CallGraph {
                     name,
@@ -524,8 +969,13 @@ impl App {
                     symbol_id,
                     dir: dir.next(),
                     depth,
-                    expanded: HashSet::new(),
+                    expanded: next_expanded.clone(),
+                    opts,
                 },
+                next_expanded,
+                PendingGraphIntent::Standard { keep_pin, preserve_branch },
+                None,
+                false,
             );
         }
     }
@@ -549,20 +999,201 @@ impl App {
         }
     }
 
-    pub(super) fn open_selected_graph_row(&mut self, tab: Tab, focus_code: bool) {
-        let row = self.drawer.graph(tab).selected().cloned();
-        let Some(row) = row else { return };
-        if matches!(row.kind, RowKind::More | RowKind::Ambiguous)
-            && let Some(nid) = row.expand_node
-        {
-            self.expand_graph_node(tab, nid);
+    pub(super) fn open_selected_graph_row(&mut self, tab: Tab, focus_code: bool) -> bool {
+        self.open_selected_graph_row_with_overlay(tab, focus_code, None)
+    }
+
+    pub(super) fn open_selected_graph_row_with_overlay(
+        &mut self,
+        tab: Tab,
+        focus_code: bool,
+        from_overlay: Option<GraphCanvasState>,
+    ) -> bool {
+        let (row, def_key) = {
+            let pane = self.drawer.graph(tab);
+            let Some(row) = pane.selected().cloned() else { return false };
+            let def = row.focus_node.and_then(|nid| pane.graph.as_ref()?.nodes.get(nid)).and_then(|n| n.def_key());
+            (row, def)
+        };
+        if matches!(row.kind, RowKind::More | RowKind::Ambiguous) {
+            if let Some(nid) = row.expand_node {
+                self.expand_graph_node(tab, nid);
+            }
+            return false;
+        }
+        let Some(target) = row.target else { return false };
+        self.execute_graph_jump(tab, target, def_key, focus_code, None, from_overlay)
+    }
+
+    fn execute_graph_jump(
+        &mut self,
+        tab: Tab,
+        target: model::NodeTarget,
+        def_key: Option<DefKey>,
+        focus_code: bool,
+        expected_focus: Option<usize>,
+        from_overlay: Option<GraphCanvasState>,
+    ) -> bool {
+        let stale = tab == Tab::CallGraph && self.drawer.call_graph.stale;
+        if stale {
+            let req = self.next_req();
+            let (owner_token, expected_sel) = {
+                let pane = self.drawer.graph_mut(tab);
+                pane.jump_req = req;
+                (pane.owner_token, pane.sel)
+            };
+            let root = self.root.clone();
+            let rules = self.macro_rules.clone();
+            let tx = self.tx.clone();
+            self.pool.spawn(move || {
+                let result = revalidate_def_target(&root, &target, def_key.as_ref(), &rules);
+                let _ = tx.send(AppEvent::GraphJumpValidated {
+                    req,
+                    tab,
+                    owner_token,
+                    expected_sel,
+                    expected_focus,
+                    focus_code,
+                    from_overlay,
+                    result,
+                });
+            });
+            return false;
+        }
+        let Some(canon) = entry::confined_workspace_file(&self.root, &target.rel_path) else {
+            self.toast(Level::Warn, format!("cannot open {}: file is missing or outside workspace", target.rel_path));
+            return false;
+        };
+        self.apply_verified_graph_jump(tab, &canon, target.line as usize, target.col as usize, focus_code, from_overlay)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn handle_graph_jump_validated(
+        &mut self,
+        req: u64,
+        tab: Tab,
+        owner_token: u64,
+        expected_sel: usize,
+        expected_focus: Option<usize>,
+        focus_code: bool,
+        from_overlay: Option<GraphCanvasState>,
+        result: Result<(PathBuf, usize, usize), String>,
+    ) {
+        let matches_state = {
+            let pane = self.drawer.graph(tab);
+            pane.jump_req == req
+                && pane.owner_token == owner_token
+                && match expected_focus {
+                    Some(fid) => pane.canvas_focus == Some(fid),
+                    None => pane.sel == expected_sel,
+                }
+        };
+        if !matches_state {
             return;
         }
-        if let Some(target) = row.target {
-            let path = self.root.join(&target.rel_path);
-            self.jump_to(&path, target.line as usize, target.col as usize);
-            if focus_code {
-                self.focus = Focus::Code;
+        match result {
+            Ok((canon, line, col)) => {
+                self.apply_verified_graph_jump(tab, &canon, line, col, focus_code, from_overlay);
+            }
+            Err(reason) => {
+                self.toast(Level::Warn, format!("{reason} — press R or :graph-refresh"));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn apply_verified_graph_jump(
+        &mut self,
+        tab: Tab,
+        canon: &Path,
+        line: usize,
+        col: usize,
+        focus_code: bool,
+        from_overlay: Option<GraphCanvasState>,
+    ) -> bool {
+        if !self.jump_to(canon, line, col) {
+            return false;
+        }
+        if tab == Tab::CallGraph {
+            self.drawer.call_graph.last_jump = self.current_location().map(|l| (l.path, l.line));
+        }
+        if let Some(st) = from_overlay {
+            self.overlay = None;
+            self.restore_drawer_after_canvas(st.prior_drawer);
+            self.focus = Focus::Code;
+        } else if focus_code {
+            self.focus = Focus::Code;
+        }
+        true
+    }
+
+    /// Steps through navigable rows of a pinned Call Graph (`]q` / `[q` from code), wrapping
+    /// and keeping focus in code.
+    pub(super) fn step_graph_row(&mut self, delta: isize) {
+        let pane = &mut self.drawer.call_graph;
+        let navigable: Vec<usize> = pane
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.target.is_some() && matches!(r.kind, RowKind::Root | RowKind::Node | RowKind::Cycle))
+            .map(|(i, _)| i)
+            .collect();
+        if navigable.is_empty() {
+            return self.toast(Level::Info, "no navigable nodes in the call graph".into());
+        }
+        let next_idx = if let Some(pos) = navigable.iter().position(|&i| i == pane.sel) {
+            let len = navigable.len() as isize;
+            navigable[((pos as isize + delta).rem_euclid(len)) as usize]
+        } else if delta >= 0 {
+            navigable.iter().copied().find(|&i| i > pane.sel).unwrap_or(navigable[0])
+        } else {
+            navigable.iter().rev().copied().find(|&i| i < pane.sel).unwrap_or(*navigable.last().unwrap())
+        };
+        pane.sel = next_idx;
+        if let Some(fid) = pane.rows[next_idx].focus_node {
+            pane.set_canvas_focus(fid);
+            pane.canvas_auto_center = true;
+        }
+        self.layout.drawer = true;
+        self.open_selected_graph_row(Tab::CallGraph, false);
+        self.dirty = true;
+    }
+
+    /// Updates `drawer.call_graph.here` from cached syntax and follows code navigation when
+    /// pinned, code-focused, and the enclosing function changed (never queries SQLite).
+    pub fn sync_call_graph_here(&mut self) {
+        let here_def = self.code_here_def();
+        let cur_loc = self.current_location().map(|l| (l.path, l.line));
+        let focus_is_code = self.focus == Focus::Code;
+        let pane = &mut self.drawer.call_graph;
+        let Some(g) = &pane.graph else {
+            pane.here = None;
+            return;
+        };
+        let here_nid = here_def.as_ref().and_then(|def| {
+            g.nodes.iter().position(|n| {
+                !n.external
+                    && n.candidates.is_empty()
+                    && n.target.as_ref().is_some_and(|t| t.rel_path == def.rel_path && t.line == def.line)
+                    && n.name == def.name
+            })
+        });
+        let prev_here = pane.here;
+        pane.here = here_nid;
+        if pane.pinned && focus_is_code && here_nid.is_some() && here_nid != prev_here {
+            if pane.last_jump.is_some() && pane.last_jump == cur_loc {
+                // Consume the graph-originated jump suppression once so subsequent code moves track.
+                pane.last_jump = None;
+                return;
+            }
+            if pane.selected().and_then(|r| r.focus_node) != here_nid
+                && let Some(row_idx) = pane.rows.iter().position(|r| r.focus_node == here_nid)
+            {
+                pane.sel = row_idx;
+                if let Some(nid) = here_nid {
+                    pane.set_canvas_focus(nid);
+                    pane.canvas_auto_center = true;
+                }
             }
         }
     }
@@ -587,9 +1218,10 @@ impl App {
             self.dirty = true;
             return;
         }
-        let next_req = {
-            let pane = self.drawer.graph_mut(tab);
-            pane.expanded.insert(nid);
+        let (next_req, next_expanded, keep_pin, preserve_branch) = {
+            let pane = self.drawer.graph(tab);
+            let mut next_exp = pane.expanded.clone();
+            next_exp.insert(nid);
             let mut req = pane.request.clone();
             if let Some(r) = &mut req {
                 match r {
@@ -600,27 +1232,38 @@ impl App {
                     }
                 }
             }
-            req
+            let branch = pane.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
+            (req, next_exp, tab == Tab::CallGraph && pane.pinned, branch)
         };
         if let Some(req) = next_req {
-            self.start_graph(tab, req);
+            self.start_graph_with_intent(
+                tab,
+                req,
+                next_expanded,
+                PendingGraphIntent::Standard { keep_pin, preserve_branch },
+                None,
+                false,
+            );
         }
     }
 
     fn recenter_graph_node(&mut self, tab: Tab, nid: usize) {
+        if tab == Tab::CallGraph && self.guard_pinned_call_graph() {
+            return;
+        }
         let node = match self.drawer.graph(tab).graph.as_ref().and_then(|g| g.nodes.get(nid)) {
             Some(n) if !n.external && n.candidates.is_empty() => n.clone(),
             _ => return self.toast(Level::Info, "select a resolved symbol to re-center".into()),
         };
-        let Some(target) = node.target else { return };
+        let Some(target) = node.target.clone() else { return };
         let req = match tab {
             Tab::CallGraph => {
-                let (dir, depth) = match self.drawer.call_graph.request {
-                    Some(GraphRequest::CallGraph { dir, depth, .. }) => (dir, depth),
-                    _ => (CallDir::Both, DEFAULT_DEPTH),
+                let (dir, depth, hide_noise) = match &self.drawer.call_graph.request {
+                    Some(GraphRequest::CallGraph { dir, depth, opts, .. }) => (*dir, *depth, opts.hide_noise),
+                    _ => (CallDir::Both, DEFAULT_DEPTH, false),
                 };
                 GraphRequest::CallGraph {
-                    name: node.name,
+                    name: node.name.clone(),
                     rel_path: target.rel_path,
                     line: target.line,
                     col: target.col,
@@ -629,6 +1272,7 @@ impl App {
                     dir,
                     depth,
                     expanded: HashSet::new(),
+                    opts: CallOpts { hide_noise, ..CallOpts::default() },
                 }
             }
             _ => {
@@ -651,8 +1295,14 @@ impl App {
                 }
             }
         };
-        self.drawer.graph_mut(tab).expanded.clear();
-        self.start_graph(tab, req);
+        self.start_graph_with_intent(
+            tab,
+            req,
+            HashSet::new(),
+            PendingGraphIntent::Standard { keep_pin: false, preserve_branch: None },
+            None,
+            false,
+        );
     }
 
     pub(super) fn graph_canvas_key(&mut self, key: KeyEvent) {
@@ -674,19 +1324,9 @@ impl App {
             (KeyCode::Char('v'), false) => self.toggle_graph_view_mode(tab, true),
             (KeyCode::Enter, false) => {
                 if in_canvas {
-                    if self.graph_jump_canvas(tab, true) {
-                        self.overlay = None;
-                        self.layout.drawer = state.prior_drawer;
-                        self.focus = Focus::Code;
-                    }
+                    self.graph_jump_canvas_with_overlay(tab, true, Some(state));
                 } else {
-                    let prev_loc = self.current_location();
-                    self.open_selected_graph_row(tab, true);
-                    if self.current_location() != prev_loc {
-                        self.overlay = None;
-                        self.layout.drawer = state.prior_drawer;
-                        self.focus = Focus::Code;
-                    }
+                    self.open_selected_graph_row_with_overlay(tab, true, Some(state));
                 }
             }
             (KeyCode::Tab, false) if in_canvas => self.drawer.graph_mut(tab).cycle_canvas_focus(1),
@@ -726,6 +1366,8 @@ impl App {
                 self.drawer.graph_mut(tab).sel = n.saturating_sub(1);
             }
             (KeyCode::Char('d'), false) if tab == Tab::CallGraph => self.graph_cycle_dir(),
+            (KeyCode::Char('n'), false) if tab == Tab::CallGraph => self.toggle_graph_noise(),
+            (KeyCode::Char('R'), false) => self.refresh_graph(tab),
             (KeyCode::Char('m'), false) if tab == Tab::Uml => self.graph_cycle_uml_detail(),
             (KeyCode::Char('+' | '='), false) => self.adjust_graph_depth(tab, 1),
             (KeyCode::Char('-'), false) => self.adjust_graph_depth(tab, -1),
@@ -801,6 +1443,9 @@ impl App {
             (KeyCode::Enter, false) if in_canvas => {
                 self.graph_jump_canvas(tab, true);
             }
+            (KeyCode::Char('s'), false) if tab == Tab::CallGraph && in_canvas => {
+                self.graph_jump_canvas(tab, false);
+            }
             (KeyCode::Char('j') | KeyCode::Down, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
@@ -819,7 +1464,15 @@ impl App {
             }
             (KeyCode::Char('g'), false) => self.drawer.graph_mut(tab).sel = 0,
             (KeyCode::Char('G'), false) => self.drawer.graph_mut(tab).sel = n.saturating_sub(1),
-            (KeyCode::Enter, false) => self.open_selected_graph_row(tab, true),
+            (KeyCode::Enter, false) => {
+                self.open_selected_graph_row(tab, true);
+            }
+            (KeyCode::Char('s'), false) if tab == Tab::CallGraph => {
+                self.open_selected_graph_row(tab, false);
+            }
+            (KeyCode::Char('p'), false) if tab == Tab::CallGraph => self.toggle_graph_pin(),
+            (KeyCode::Char('n'), false) if tab == Tab::CallGraph => self.toggle_graph_noise(),
+            (KeyCode::Char('R'), false) => self.refresh_graph(tab),
             (KeyCode::Char('d'), false) if tab == Tab::CallGraph => self.graph_cycle_dir(),
             (KeyCode::Char('m'), false) if tab == Tab::Uml => self.graph_cycle_uml_detail(),
             (KeyCode::Char('+' | '='), false) => self.adjust_graph_depth(tab, 1),
@@ -834,9 +1487,7 @@ impl App {
             (KeyCode::Char(']'), false) => self.switch_drawer_tab(1),
             (KeyCode::Esc, false) => self.focus = Focus::Code,
             (KeyCode::Char('q'), false) => {
-                self.layout.drawer = false;
-                self.cancel_lsp_refs();
-                self.focus = Focus::Code;
+                self.close_drawer(true);
             }
             _ => return false,
         }
@@ -846,6 +1497,10 @@ impl App {
 
     fn adjust_graph_depth(&mut self, tab: Tab, delta: isize) {
         let Some(mut req) = self.drawer.graph(tab).request.clone() else { return };
+        let keep_root_expanded = match &req {
+            GraphRequest::CallGraph { opts, .. } => opts.root_expanded,
+            _ => false,
+        };
         let (depth_ref, expanded_ref) = match &mut req {
             GraphRequest::CallGraph { depth, expanded, .. }
             | GraphRequest::UmlSymbol { depth, expanded, .. }
@@ -857,8 +1512,23 @@ impl App {
         }
         *depth_ref = next;
         expanded_ref.clear();
-        self.drawer.graph_mut(tab).expanded.clear();
-        self.start_graph(tab, req);
+        let next_expanded = if keep_root_expanded {
+            expanded_ref.insert(0);
+            HashSet::from([0usize])
+        } else {
+            HashSet::new()
+        };
+        let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
+        let preserve_branch =
+            self.drawer.graph(tab).selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
+        self.start_graph_with_intent(
+            tab,
+            req,
+            next_expanded,
+            PendingGraphIntent::Standard { keep_pin, preserve_branch },
+            None,
+            false,
+        );
     }
 
     pub(super) fn yank_graph(&mut self, tab: Tab, fmt: ExportFormat) {
@@ -977,6 +1647,50 @@ fn resolve_request_target(
     Some((path, line as usize, col as usize, line_text))
 }
 
+fn revalidate_def_target(
+    root: &Path,
+    target: &model::NodeTarget,
+    def_key: Option<&DefKey>,
+    macro_rules: &[crate::model::MacroRule],
+) -> Result<(PathBuf, usize, usize), String> {
+    let Some(canon) = entry::confined_workspace_file(root, &target.rel_path) else {
+        return Err(format!("{} no longer exists in workspace", target.rel_path));
+    };
+    let (bytes, _) = read_regular_text(&canon, MAX_PARSE_BYTES as u64)
+        .map_err(|e| format!("cannot read {}: {e}", target.rel_path))?
+        .ok_or_else(|| format!("{} is binary or too large to verify", target.rel_path))?;
+    let Some(def) = def_key else {
+        let line_count = bytes.split(|&b| b == b'\n').count();
+        if (target.line as usize) < line_count {
+            return Ok((canon, target.line as usize, target.col as usize));
+        }
+        return Err(format!("{}:{} no longer exists", target.rel_path, target.line + 1));
+    };
+    let extracted = if def.lang == LanguageId::Assembly {
+        asm::scan(&String::from_utf8_lossy(&bytes))
+    } else if def.lang.has_tree_sitter() {
+        let Some(tree) = languages::parse(def.lang, &bytes) else {
+            return Err(format!("could not parse {} to verify '{}'", def.rel_path, def.name));
+        };
+        extract::extract(def.lang, &tree, &bytes, &extract::ExtractOptions { macro_rules })
+    } else {
+        return Err(format!("cannot verify '{}' in unsupported file {}", def.name, def.rel_path));
+    };
+    let matched = extracted.symbols.iter().any(|s| {
+        !s.is_declaration
+            && s.name == def.name
+            && s.qualified_name == def.qualified_name
+            && s.kind == def.kind
+            && s.line == def.line
+            && s.col == def.col
+    });
+    if matched {
+        Ok((canon, def.line as usize, def.col as usize))
+    } else {
+        Err(format!("'{}' at {}:{} moved or disappeared", def.name, def.rel_path, def.line + 1))
+    }
+}
+
 fn build_graph_hybrid(
     reader: &crate::index::store::IndexReader,
     request: &GraphRequest,
@@ -986,8 +1700,9 @@ fn build_graph_hybrid(
     timeout: std::time::Duration,
     cancel: &AtomicBool,
 ) -> Result<Graph, String> {
-    if let (GraphRequest::CallGraph { lang, dir, depth, expanded, rel_path, line, col, .. }, Some(client)) =
+    if let (GraphRequest::CallGraph { lang, dir, depth, expanded, rel_path, line, col, opts, .. }, Some(client)) =
         (request, lsp_client)
+        && !opts.requires_local()
         && let Some((path, cur_line, cur_col, line_text)) =
             resolve_request_target(root, rel_path, *line, *col, *lang, client, cursor_ctx.as_ref())
     {

@@ -248,15 +248,15 @@ impl App {
             }
             Action::Quit => self.quit = true,
             Action::CloseOrHint => {
-                if self.layout.drawer {
-                    self.layout.drawer = false;
-                    self.cancel_lsp_refs();
-                    self.focus = Focus::Code;
+                if self.layout.drawer && self.close_drawer(false) {
+                    // Closed or returned to pinned Call Graph tab.
                 } else if self.layout.preview {
                     self.layout.preview = false;
                     self.cancel_lsp_preview();
                 } else if self.layout.ai {
                     self.close_ai_panel();
+                } else if self.layout.drawer && self.drawer.call_graph.pinned {
+                    self.toast(Level::Info, "call graph is pinned — press p in the drawer to unpin".into());
                 } else {
                     self.toast(Level::Info, "read-only viewer: press :q or ZQ to quit".into());
                 }
@@ -301,7 +301,9 @@ impl App {
         }
         self.drawer.refs.busy = false;
         self.drawer.grep.busy = false;
-        self.drawer.call_graph.busy = false;
+        let _ = self.reserve_call_graph_owner();
+        self.drawer.uml.owner_token = self.drawer.uml.owner_token.wrapping_add(1);
+        self.drawer.uml.pending = None;
         self.drawer.uml.busy = false;
         self.drawer.commit.busy = false;
         self.blame.busy = false;

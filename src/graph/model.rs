@@ -4,9 +4,10 @@
 //! edge carries heuristic provenance; ambiguous callees with multiple definitions are never
 //! silently collapsed to a single target.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::entry::{self, DefKey, FileDefMatch};
 use crate::index::store::{IndexReader, StoredSymbol, StoredTypeRelation};
 use crate::model::{EdgeKind, LanguageId, RelationKind, SymbolKind, Visibility};
 
@@ -17,9 +18,47 @@ pub const DEFAULT_FANOUT: usize = 12;
 pub const MAX_EXPANDED_FANOUT: usize = 64;
 pub const MAX_NODES: usize = 256;
 pub const MAX_MEMBERS_PER_TYPE: usize = 48;
+/// Maximum number of per-branch expand/collapse overrides tracked in one request.
+pub const MAX_BRANCH_OVERRIDES: usize = 64;
+/// Maximum raw outgoing call sites scanned per node when utility-noise filtering is on.
+pub const MAX_NOISE_SCAN_SITES: usize = 512;
 /// Hard cap on flattened tree rows emitted by [`Graph::to_tree_rows`] to prevent
 /// exponential blowup on dense DAGs and mutually connected type graphs.
 pub const MAX_TREE_ROWS: usize = 4_096;
+
+const NOISE_EXACT: &[&str] = &[
+    "trace", "debug", "info", "warn", "error", "log", "printf", "fprintf", "snprintf", "println", "eprintln", "print",
+    "panic", "unwrap", "expect", "clone", "len", "is_empty", "free", "malloc", "memcpy", "memset", "strlen",
+];
+
+const NOISE_PREFIXES: &[&str] = &["log_", "LOG_", "assert", "ASSERT"];
+
+/// Returns true for common logging/assertion/allocation utility calls hidden by the `n` toggle.
+pub fn is_noise_callee(name: &str) -> bool {
+    let bare = name.strip_suffix('!').unwrap_or(name);
+    NOISE_EXACT.contains(&bare) || NOISE_PREFIXES.iter().any(|p| bare.starts_with(p))
+}
+
+/// Extra options for [`GraphRequest::CallGraph`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallOpts {
+    /// Filter common utility/logging callees in outgoing call traversal.
+    pub hide_noise: bool,
+    /// Preserve the root node's expanded fanout cap (64) across depth/filter/direction rebuilds.
+    pub root_expanded: bool,
+    /// Strict file-scoped definition identity for the root (never falls back to another file).
+    pub strict_root: Option<DefKey>,
+    /// Explicit per-branch overrides keyed by `(rel_path, qualified_name)`:
+    /// `true` forces expansion beyond global depth; `false` forces collapse inside global depth.
+    pub branch_overrides: BTreeMap<(String, String), bool>,
+}
+
+impl CallOpts {
+    /// True when local-only call-graph features (noise filtering or branch overrides) are active.
+    pub fn requires_local(&self) -> bool {
+        self.hide_noise || !self.branch_overrides.is_empty()
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CallDir {
@@ -159,6 +198,34 @@ pub struct GraphNode {
     pub external: bool,
 }
 
+impl GraphNode {
+    /// Stable definition identity when this node represents a resolved non-external symbol.
+    pub fn def_key(&self) -> Option<DefKey> {
+        if self.external || !self.candidates.is_empty() {
+            return None;
+        }
+        let target = self.target.as_ref()?;
+        Some(DefKey {
+            rel_path: target.rel_path.clone(),
+            lang: self.lang,
+            qualified_name: self.qualified_name.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            line: target.line,
+            col: target.col,
+        })
+    }
+
+    /// Stable `(rel_path, qualified_name)` branch key for expand/collapse overrides.
+    pub fn branch_key(&self) -> Option<(String, String)> {
+        if self.external || !self.candidates.is_empty() {
+            return None;
+        }
+        let target = self.target.as_ref()?;
+        Some((target.rel_path.clone(), self.qualified_name.clone()))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphEdge {
     pub from: usize,
@@ -182,6 +249,10 @@ pub struct Graph {
     pub notes: Vec<String>,
     /// Set when the graph was built from a trusted language server (e.g. `"rust-analyzer"`).
     pub exact_server: Option<&'static str>,
+    /// Node IDs explicitly expanded beyond `depth` via `CallOpts::branch_overrides`.
+    pub deepened: HashSet<usize>,
+    /// Node IDs explicitly collapsed inside `depth` via `CallOpts::branch_overrides`.
+    pub collapsed: HashSet<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -196,6 +267,7 @@ pub enum GraphRequest {
         dir: CallDir,
         depth: usize,
         expanded: HashSet<usize>,
+        opts: CallOpts,
     },
     UmlSymbol {
         name: String,
@@ -238,15 +310,19 @@ pub struct GraphRow {
     pub target: Option<NodeTarget>,
     /// Node to re-center on (`f`).
     pub focus_node: Option<usize>,
-    /// Node whose capped fanout or ambiguous candidates can be expanded (`o`).
+    /// Node whose capped fanout, ambiguous candidates, or branch override can be toggled (`o`).
     pub expand_node: Option<usize>,
+    /// Tree nesting depth (0 for root, 1 for direct children, etc.).
+    pub depth: usize,
+    /// Stable ancestor chain of `(rel_path, qualified_name)` keys identifying this row across rebuilds.
+    pub branch_path: Vec<(String, String)>,
 }
 
 /// Dispatches a [`GraphRequest`] against `reader`.
 pub fn build(reader: &IndexReader, req: &GraphRequest, cancel: &AtomicBool) -> Result<Graph, String> {
     match req {
-        GraphRequest::CallGraph { name, rel_path, line, lang, symbol_id, dir, depth, expanded, .. } => {
-            build_call_graph(reader, name, rel_path, *line, *lang, *symbol_id, *dir, *depth, expanded, cancel)
+        GraphRequest::CallGraph { name, rel_path, line, lang, symbol_id, dir, depth, expanded, opts, .. } => {
+            build_call_graph(reader, name, rel_path, *line, *lang, *symbol_id, *dir, *depth, expanded, opts, cancel)
         }
         GraphRequest::UmlSymbol { name, rel_path, line, lang, symbol_id, detail, depth, expanded, .. } => {
             build_uml_symbol(reader, name, rel_path, *line, *lang, *symbol_id, *detail, *depth, expanded, cancel)
@@ -452,6 +528,57 @@ fn pick_best_symbol(
         .cloned()
 }
 
+/// Applies forward call-graph candidate narrowing (definitions preferred over prototypes,
+/// statically typed owner-type qualifier narrowing, and same-file private resolution).
+pub(crate) fn narrow_candidates(
+    mut cands: Vec<StoredSymbol>,
+    qualifier: Option<&str>,
+    lang: LanguageId,
+    caller_rel: &str,
+) -> Vec<StoredSymbol> {
+    cands.retain(|s| s.kind.is_callable());
+    // Prefer real definitions when both definitions and header prototypes exist.
+    if cands.iter().any(|s| !s.is_declaration) {
+        cands.retain(|s| !s.is_declaration);
+    }
+    // Narrow by qualifier only for statically typed languages where qualifier names a type.
+    let dynamic_lang =
+        matches!(lang, LanguageId::Python | LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript);
+    if !dynamic_lang && let Some(q) = qualifier {
+        let narrowed: Vec<StoredSymbol> =
+            cands.iter().filter(|s| s.owner_type.as_deref() == Some(q)).cloned().collect();
+        if !narrowed.is_empty() {
+            cands = narrowed;
+        }
+    }
+    // Same-file private C/asm definitions resolve locally.
+    let same_file_priv: Vec<StoredSymbol> =
+        cands.iter().filter(|s| s.rel_path == caller_rel && s.visibility == Visibility::Private).cloned().collect();
+    if same_file_priv.len() == 1 {
+        cands = same_file_priv;
+    }
+    cands
+}
+
+fn lookup_same_file_symbols(
+    reader: &IndexReader,
+    rel_path: &str,
+    name: &str,
+    lang: LanguageId,
+) -> Result<Vec<StoredSymbol>, String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for alias in native_aliases(name, lang) {
+        let rows = reader.symbols_by_name_in_file(rel_path, &alias).map_err(|e| format!("index read failed: {e}"))?;
+        for s in rows {
+            if seen.insert(s.id) {
+                out.push(s);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_call_graph(
     reader: &IndexReader,
@@ -463,14 +590,42 @@ fn build_call_graph(
     dir: CallDir,
     depth: usize,
     expanded: &HashSet<usize>,
+    opts: &CallOpts,
     cancel: &AtomicBool,
 ) -> Result<Graph, String> {
     let depth = depth.clamp(MIN_DEPTH, MAX_DEPTH);
-    let root_sym = if let Some(id) = symbol_id {
+    let root_sym = if let Some(def) = &opts.strict_root {
+        match entry::resolve_def_in_file(reader, def)? {
+            FileDefMatch::Found(_, Some(id)) => {
+                reader.symbol_by_id(id).map_err(|e| format!("index read failed: {e}"))?
+            }
+            FileDefMatch::Found(_, None) | FileDefMatch::Missing => {
+                return Err(format!("root '{}' in {} is no longer indexed", def.name, def.rel_path));
+            }
+            FileDefMatch::Ambiguous => {
+                return Err(format!("root '{}' in {} is ambiguous after edits", def.name, def.rel_path));
+            }
+        }
+    } else if let Some(id) = symbol_id {
         reader.symbol_by_id(id).map_err(|e| format!("index read failed: {e}"))?
     } else {
-        let by_name = if !name.is_empty() { lookup_symbols(reader, name, lang, 32)? } else { Vec::new() };
-        pick_best_symbol(&by_name, rel_path, line, true, false)
+        // Prefer same-file callable definitions before applying global name limits so
+        // multi-binary repositories with >32 `main` functions still root in the open file.
+        let same_file = if !name.is_empty() && !rel_path.is_empty() {
+            lookup_same_file_symbols(reader, rel_path, name, lang)?
+        } else {
+            Vec::new()
+        };
+        pick_best_symbol(&same_file, rel_path, line, true, false)
+            .or_else(|| {
+                if !name.is_empty() {
+                    lookup_symbols(reader, name, lang, 32)
+                        .ok()
+                        .and_then(|by_name| pick_best_symbol(&by_name, rel_path, line, true, false))
+                } else {
+                    None
+                }
+            })
             .or_else(|| reader.enclosing_symbol(rel_path, line).ok().flatten().filter(|s| s.kind.is_callable()))
     };
     let Some(root_sym) = root_sym else {
@@ -488,6 +643,11 @@ fn build_call_graph(
         b.note_once("method calls are heuristic without a type checker");
     }
 
+    let mut deepened: HashSet<usize> = HashSet::new();
+    let mut collapsed: HashSet<usize> = HashSet::new();
+    let mut hidden_noise_total: usize = 0;
+    let mut raw_scan_truncated = false;
+
     // 1. Callees BFS.
     if matches!(dir, CallDir::Callees | CallDir::Both) {
         let mut queue: VecDeque<(usize, usize)> = VecDeque::from([(root_id, 0)]);
@@ -496,20 +656,48 @@ fn build_call_graph(
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
-            if d >= depth {
-                continue;
-            }
             let Some(sym_id) = b.nodes[nid].symbol_id else { continue };
             let node_lang = b.nodes[nid].lang;
             let node_rel = b.nodes[nid].target.as_ref().map(|t| t.rel_path.clone()).unwrap_or_default();
-            let cap = if expanded.contains(&nid) { MAX_EXPANDED_FANOUT } else { DEFAULT_FANOUT };
-            let raw_calls = reader.outgoing_calls(sym_id, cap * 4).map_err(|e| format!("index read failed: {e}"))?;
+            let branch_key = (node_rel.clone(), b.nodes[nid].qualified_name.clone());
+            let override_state = if nid == root_id { None } else { opts.branch_overrides.get(&branch_key).copied() };
+            if override_state == Some(false) {
+                collapsed.insert(nid);
+                continue;
+            }
+            let force_expand = override_state == Some(true);
+            if force_expand {
+                deepened.insert(nid);
+            }
+            if d >= depth && !force_expand {
+                continue;
+            }
+
+            let cap = if expanded.contains(&nid) || (nid == root_id && opts.root_expanded) {
+                MAX_EXPANDED_FANOUT
+            } else {
+                DEFAULT_FANOUT
+            };
+            let fetch_limit = if opts.hide_noise { (cap * 8).min(MAX_NOISE_SCAN_SITES) } else { cap * 4 };
+            let mut raw_calls =
+                reader.outgoing_calls(sym_id, fetch_limit + 1).map_err(|e| format!("index read failed: {e}"))?;
+            if raw_calls.len() > fetch_limit {
+                raw_calls.truncate(fetch_limit);
+                if opts.hide_noise {
+                    raw_scan_truncated = true;
+                }
+            }
             let mut dedup = Vec::new();
             let mut seen_callee: HashSet<(String, Option<String>)> = HashSet::new();
             for c in raw_calls {
                 if seen_callee.insert((c.callee.clone(), c.qualifier.clone())) {
                     dedup.push(c);
                 }
+            }
+            if opts.hide_noise {
+                let before = dedup.len();
+                dedup.retain(|c| !is_noise_callee(&c.callee));
+                hidden_noise_total = hidden_noise_total.saturating_add(before - dedup.len());
             }
             if dedup.len() > cap {
                 *b.capped.entry(nid).or_default() += dedup.len() - cap;
@@ -523,33 +711,23 @@ fn build_call_graph(
                     _ => GraphEdgeKind::Calls,
                 };
                 let site = Some((call.rel_path.clone(), call.line, call.col));
-                let mut cands = lookup_symbols(reader, &call.callee, node_lang, 16)?;
-                cands.retain(|s| s.kind.is_callable());
-                // Prefer real definitions when both definitions and header prototypes exist.
-                if cands.iter().any(|s| !s.is_declaration) {
-                    cands.retain(|s| !s.is_declaration);
-                }
-                // Narrow by qualifier only for statically typed languages where qualifier names a type.
-                let dynamic_lang = matches!(
-                    node_lang,
-                    LanguageId::Python | LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript
-                );
-                if !dynamic_lang && let Some(q) = &call.qualifier {
-                    let narrowed: Vec<StoredSymbol> =
-                        cands.iter().filter(|s| s.owner_type.as_deref() == Some(q.as_str())).cloned().collect();
-                    if !narrowed.is_empty() {
-                        cands = narrowed;
-                    }
-                }
-                // Same-file private C/asm definitions resolve locally.
-                let same_file_priv: Vec<StoredSymbol> = cands
-                    .iter()
-                    .filter(|s| s.rel_path == node_rel && s.visibility == Visibility::Private)
-                    .cloned()
+                // Check same-file private definitions BEFORE global lookup limits so >16
+                // global definitions never hide a local `static` helper.
+                let same_file_cands = if !node_rel.is_empty() {
+                    lookup_same_file_symbols(reader, &node_rel, &call.callee, node_lang)?
+                } else {
+                    Vec::new()
+                };
+                let same_file_priv: Vec<StoredSymbol> = same_file_cands
+                    .into_iter()
+                    .filter(|s| s.kind.is_callable() && !s.is_declaration && s.visibility == Visibility::Private)
                     .collect();
-                if same_file_priv.len() == 1 {
-                    cands = same_file_priv;
-                }
+                let cands = if same_file_priv.len() == 1 {
+                    same_file_priv
+                } else {
+                    let global = lookup_symbols(reader, &call.callee, node_lang, 16)?;
+                    narrow_candidates(global, call.qualifier.as_deref(), node_lang, &node_rel)
+                };
                 match cands.len() {
                     0 => {
                         if let Some(tid) = b.add_external(&call.callee, SymbolKind::Function, node_lang, site.clone()) {
@@ -650,6 +828,17 @@ fn build_call_graph(
         }
     }
 
+    if hidden_noise_total > 0 {
+        let label = if hidden_noise_total == 1 {
+            "1 utility call hidden (n)".into()
+        } else {
+            format!("{hidden_noise_total} utility calls hidden (n)")
+        };
+        b.note_once(label);
+    }
+    if raw_scan_truncated {
+        b.note_once(format!("raw call-site scan capped at {MAX_NOISE_SCAN_SITES} — some callees may be omitted"));
+    }
     if b.truncated_nodes {
         b.note_once(format!("capped at {MAX_NODES} nodes"));
     }
@@ -663,6 +852,8 @@ fn build_call_graph(
         capped: b.capped,
         notes: b.notes,
         exact_server: None,
+        deepened,
+        collapsed,
     })
 }
 
@@ -846,6 +1037,8 @@ fn build_uml_from_roots(
         capped: b.capped,
         notes: b.notes,
         exact_server: None,
+        deepened: HashSet::new(),
+        collapsed: HashSet::new(),
     })
 }
 
@@ -958,6 +1151,7 @@ impl Graph {
                         break;
                     }
                     let node = &self.nodes[root];
+                    let root_branch: Vec<(String, String)> = node.branch_key().into_iter().collect();
                     out.push(GraphRow {
                         text: format!("● {} {}", node.kind.label(), node.qualified_name),
                         detail: node_loc(node),
@@ -965,6 +1159,8 @@ impl Graph {
                         target: node.target.clone(),
                         focus_node: Some(root),
                         expand_node: None,
+                        depth: 0,
+                        branch_path: root_branch.clone(),
                     });
                     if matches!(dir, CallDir::Callees | CallDir::Both) && !capped_rows {
                         if dir == CallDir::Both {
@@ -972,6 +1168,7 @@ impl Graph {
                         }
                         let mut path = HashSet::from([root]);
                         let mut seen = HashSet::from([root]);
+                        let mut branch = root_branch.clone();
                         self.walk_calls(
                             root,
                             true,
@@ -981,6 +1178,7 @@ impl Graph {
                             &out_adj,
                             &mut path,
                             &mut seen,
+                            &mut branch,
                             &mut out,
                             &mut capped_rows,
                         );
@@ -991,6 +1189,7 @@ impl Graph {
                         }
                         let mut path = HashSet::from([root]);
                         let mut seen = HashSet::from([root]);
+                        let mut branch = root_branch;
                         self.walk_calls(
                             root,
                             false,
@@ -1000,6 +1199,7 @@ impl Graph {
                             &in_adj,
                             &mut path,
                             &mut seen,
+                            &mut branch,
                             &mut out,
                             &mut capped_rows,
                         );
@@ -1039,6 +1239,8 @@ impl Graph {
                 target: None,
                 focus_node: None,
                 expand_node: None,
+                depth: 0,
+                branch_path: Vec::new(),
             });
         }
         out
@@ -1055,10 +1257,17 @@ impl Graph {
         adj: &[Vec<&GraphEdge>],
         path: &mut HashSet<usize>,
         seen: &mut HashSet<usize>,
+        branch_stack: &mut Vec<(String, String)>,
         out: &mut Vec<GraphRow>,
         capped_rows: &mut bool,
     ) {
-        if depth >= self.depth || *capped_rows {
+        if *capped_rows {
+            return;
+        }
+        if outgoing && self.collapsed.contains(&nid) {
+            return;
+        }
+        if depth >= self.depth && !(outgoing && self.deepened.contains(&nid)) {
             return;
         }
         let edges = adj.get(nid).map(Vec::as_slice).unwrap_or(&[]);
@@ -1076,6 +1285,8 @@ impl Graph {
                 target: None,
                 focus_node: None,
                 expand_node: None,
+                depth: depth + 1,
+                branch_path: Vec::new(),
             });
             return;
         }
@@ -1089,12 +1300,17 @@ impl Graph {
             let next_prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
             let child_id = if outgoing { edge.to } else { edge.from };
             let Some(child) = self.nodes.get(child_id) else { continue };
+            let child_depth = depth + 1;
             let arrow = match (outgoing, !child.candidates.is_empty()) {
                 (true, true) => "┄→",
                 (true, false) => "→",
                 (false, true) => "┄←",
                 (false, false) => "←",
             };
+            let child_key = child.branch_key().unwrap_or_else(|| (String::new(), child.qualified_name.clone()));
+            let mut row_branch = branch_stack.clone();
+            row_branch.push(child_key.clone());
+
             if path.contains(&child_id) {
                 out.push(GraphRow {
                     text: format!("{prefix}{branch}{arrow} ↻ -> {}", child.qualified_name),
@@ -1103,6 +1319,8 @@ impl Graph {
                     target: child.target.clone(),
                     focus_node: Some(child_id),
                     expand_node: None,
+                    depth: child_depth,
+                    branch_path: row_branch,
                 });
                 continue;
             }
@@ -1116,6 +1334,8 @@ impl Graph {
                     target: child.target.clone(),
                     focus_node: None,
                     expand_node: Some(child_id),
+                    depth: child_depth,
+                    branch_path: row_branch.clone(),
                 });
                 if open {
                     for (ci, cand) in child.candidates.iter().enumerate() {
@@ -1125,6 +1345,8 @@ impl Graph {
                         }
                         let clast = ci + 1 == child.candidates.len();
                         let cbranch = if clast { "└── " } else { "├── " };
+                        let mut cand_branch = row_branch.clone();
+                        cand_branch.push((cand.rel_path.clone(), cand.qualified_name.clone()));
                         out.push(GraphRow {
                             text: format!("{next_prefix}{cbranch}? {} {}", cand.kind.label(), cand.qualified_name),
                             detail: format!("{}:{}", cand.rel_path, cand.line + 1),
@@ -1137,12 +1359,16 @@ impl Graph {
                             }),
                             focus_node: None,
                             expand_node: None,
+                            depth: child_depth + 1,
+                            branch_path: cand_branch,
                         });
                     }
                 }
                 continue;
             }
-            let already_expanded = !child.external && !seen.insert(child_id);
+            let force_deep = outgoing && self.deepened.contains(&child_id);
+            let is_collapsed = outgoing && self.collapsed.contains(&child_id);
+            let already_expanded = !child.external && !seen.insert(child_id) && !force_deep;
             let qual = edge.label.as_deref().map(|q| format!(" via {q}")).unwrap_or_default();
             let mut detail = if child.external {
                 edge.call_site
@@ -1152,7 +1378,15 @@ impl Graph {
             } else {
                 node_loc(child)
             };
-            if already_expanded && depth + 1 < self.depth && !adj.get(child_id).is_none_or(Vec::is_empty) {
+            if is_collapsed {
+                if !detail.is_empty() {
+                    detail.push_str(" · ");
+                }
+                detail.push_str("collapsed (o)");
+            } else if already_expanded
+                && (child_depth < self.depth || force_deep)
+                && !adj.get(child_id).is_none_or(Vec::is_empty)
+            {
                 if !detail.is_empty() {
                     detail.push_str(" · ");
                 }
@@ -1164,22 +1398,27 @@ impl Graph {
                 kind: RowKind::Node,
                 target: child.target.clone(),
                 focus_node: (!child.external).then_some(child_id),
-                expand_node: None,
+                expand_node: (outgoing && !child.external).then_some(child_id),
+                depth: child_depth,
+                branch_path: row_branch,
             });
-            if !child.external && !already_expanded {
+            if !child.external && !already_expanded && !is_collapsed {
                 path.insert(child_id);
+                branch_stack.push(child_key);
                 self.walk_calls(
                     child_id,
                     outgoing,
-                    depth + 1,
+                    child_depth,
                     &next_prefix,
                     expanded,
                     adj,
                     path,
                     seen,
+                    branch_stack,
                     out,
                     capped_rows,
                 );
+                branch_stack.pop();
                 path.remove(&child_id);
             }
         }
@@ -1188,13 +1427,21 @@ impl Graph {
                 *capped_rows = true;
                 return;
             }
+            let at_node_limit = self.nodes.len() >= MAX_NODES;
+            let text = if at_node_limit {
+                format!("{prefix}└── … {capped} more (node limit {MAX_NODES} reached)")
+            } else {
+                format!("{prefix}└── … {capped} more (press o to expand)")
+            };
             out.push(GraphRow {
-                text: format!("{prefix}└── … {capped} more (press o to expand)"),
+                text,
                 detail: String::new(),
                 kind: RowKind::More,
                 target: None,
                 focus_node: None,
-                expand_node: Some(nid),
+                expand_node: (!at_node_limit).then_some(nid),
+                depth: depth + 1,
+                branch_path: Vec::new(),
             });
         }
     }
@@ -1230,6 +1477,8 @@ impl Graph {
                 target: node.target.clone(),
                 focus_node: Some(nid),
                 expand_node: None,
+                depth: 0,
+                branch_path: Vec::new(),
             });
         }
         let show_fields = detail == UmlDetail::All;
@@ -1275,6 +1524,8 @@ impl Graph {
                     }),
                     focus_node: None,
                     expand_node: None,
+                    depth: depth + 1,
+                    branch_path: Vec::new(),
                 });
             }
         }
@@ -1299,6 +1550,8 @@ impl Graph {
                     }),
                     focus_node: None,
                     expand_node: None,
+                    depth: depth + 1,
+                    branch_path: Vec::new(),
                 });
             }
         }
@@ -1331,6 +1584,8 @@ impl Graph {
                     target: other.target.clone(),
                     focus_node: Some(other_id),
                     expand_node: None,
+                    depth: depth + 1,
+                    branch_path: Vec::new(),
                 });
                 continue;
             }
@@ -1344,6 +1599,8 @@ impl Graph {
                     target: other.target.clone(),
                     focus_node: None,
                     expand_node: Some(other_id),
+                    depth: depth + 1,
+                    branch_path: Vec::new(),
                 });
                 if open {
                     for (ci, cand) in other.candidates.iter().enumerate() {
@@ -1365,6 +1622,8 @@ impl Graph {
                             }),
                             focus_node: None,
                             expand_node: None,
+                            depth: depth + 2,
+                            branch_path: Vec::new(),
                         });
                     }
                 }
@@ -1385,6 +1644,8 @@ impl Graph {
                 target: other.target.clone(),
                 focus_node: (!other.external).then_some(other_id),
                 expand_node: None,
+                depth: depth + 1,
+                branch_path: Vec::new(),
             });
             if !other.external && !already_expanded {
                 path.insert(other_id);
@@ -1416,6 +1677,8 @@ impl Graph {
                 target: None,
                 focus_node: None,
                 expand_node: Some(nid),
+                depth: depth + 1,
+                branch_path: Vec::new(),
             });
         }
     }
@@ -1429,6 +1692,8 @@ fn section_row(title: &str) -> GraphRow {
         target: None,
         focus_node: None,
         expand_node: None,
+        depth: 0,
+        branch_path: Vec::new(),
     }
 }
 
@@ -1488,6 +1753,7 @@ mod tests {
             dir: CallDir::Both,
             depth: 3,
             expanded: HashSet::new(),
+            opts: CallOpts::default(),
         };
         let g = build(&reader, &req, &cancel).unwrap();
         let rows = g.to_tree_rows(&HashSet::new());
@@ -1612,6 +1878,8 @@ mod tests {
             capped: HashMap::new(),
             notes: Vec::new(),
             exact_server: None,
+            deepened: HashSet::new(),
+            collapsed: HashSet::new(),
         };
         let t0 = std::time::Instant::now();
         let rows = uml.to_tree_rows(&HashSet::new());
@@ -1635,10 +1903,127 @@ mod tests {
             capped: HashMap::new(),
             notes: Vec::new(),
             exact_server: None,
+            deepened: HashSet::new(),
+            collapsed: HashSet::new(),
         };
         let t0 = std::time::Instant::now();
         let rows = cg.to_tree_rows(&HashSet::new());
         assert!(rows.len() <= MAX_TREE_ROWS + 1, "rows={}", rows.len());
         assert!(t0.elapsed() < std::time::Duration::from_millis(200), "took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn noise_filter_branch_overrides_and_strict_root_behave_deterministically() {
+        let (_dir, store) = index_files(&[
+            (
+                "src/main.c",
+                "void printf(const char *s) {}\n\
+                 void log_info(const char *s) {}\n\
+                 void login(void) {}\n\
+                 void leaf(void) {}\n\
+                 void init_hw(void) { leaf(); }\n\
+                 int main(void) {\n\
+                     printf(\"hi\");\n\
+                     log_info(\"boot\");\n\
+                     login();\n\
+                     init_hw();\n\
+                     return 0;\n\
+                 }\n",
+            ),
+            ("other/main.c", "void other_callee(void) {}\nint main(void) { other_callee(); return 0; }\n"),
+        ]);
+        let reader = store.reader();
+        let cancel = AtomicBool::new(false);
+
+        let strict_def = DefKey {
+            rel_path: "src/main.c".into(),
+            lang: LanguageId::C,
+            qualified_name: "main".into(),
+            name: "main".into(),
+            kind: SymbolKind::Function,
+            line: 5,
+            col: 4,
+        };
+        let mut opts = CallOpts {
+            hide_noise: true,
+            root_expanded: true,
+            strict_root: Some(strict_def.clone()),
+            branch_overrides: BTreeMap::new(),
+        };
+        let req = GraphRequest::CallGraph {
+            name: "main".into(),
+            rel_path: "src/main.c".into(),
+            line: 5,
+            col: 4,
+            lang: LanguageId::C,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 1,
+            expanded: HashSet::from([0]),
+            opts: opts.clone(),
+        };
+        let g = build(&reader, &req, &cancel).unwrap();
+        let names: Vec<&str> = g.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert!(names.contains(&"login"), "login must NOT be filtered as noise: {names:?}");
+        assert!(names.contains(&"init_hw"), "init_hw missing: {names:?}");
+        assert!(!names.contains(&"printf"), "printf should be hidden: {names:?}");
+        assert!(!names.contains(&"log_info"), "log_info should be hidden: {names:?}");
+        assert!(!names.contains(&"leaf"), "depth 1 should not expand init_hw yet: {names:?}");
+        assert!(g.notes.iter().any(|n| n.contains("2 utility calls hidden")), "{:?}", g.notes);
+
+        // Deepen `init_hw` in place at depth 1 -> reveals `leaf`.
+        opts.branch_overrides.insert(("src/main.c".into(), "init_hw".into()), true);
+        let req2 = GraphRequest::CallGraph {
+            name: "main".into(),
+            rel_path: "src/main.c".into(),
+            line: 5,
+            col: 4,
+            lang: LanguageId::C,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 1,
+            expanded: HashSet::from([0]),
+            opts: opts.clone(),
+        };
+        let g2 = build(&reader, &req2, &cancel).unwrap();
+        let rows2 = g2.to_tree_rows(&HashSet::from([0]));
+        assert!(rows2.iter().any(|r| r.text.contains("leaf")), "deepened node should show leaf: {rows2:?}");
+
+        // Explicit collapse at depth 2 hides `leaf` even inside global depth.
+        opts.branch_overrides.insert(("src/main.c".into(), "init_hw".into()), false);
+        let req3 = GraphRequest::CallGraph {
+            name: "main".into(),
+            rel_path: "src/main.c".into(),
+            line: 5,
+            col: 4,
+            lang: LanguageId::C,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 2,
+            expanded: HashSet::from([0]),
+            opts,
+        };
+        let g3 = build(&reader, &req3, &cancel).unwrap();
+        let rows3 = g3.to_tree_rows(&HashSet::from([0]));
+        assert!(!rows3.iter().any(|r| r.text.contains("leaf")), "collapsed branch must hide leaf: {rows3:?}");
+        assert!(rows3.iter().any(|r| r.detail.contains("collapsed (o)")), "{rows3:?}");
+
+        // Missing strict root must error instead of falling back to `other/main.c`.
+        let missing_req = GraphRequest::CallGraph {
+            name: "main".into(),
+            rel_path: "gone/main.c".into(),
+            line: 0,
+            col: 0,
+            lang: LanguageId::C,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 1,
+            expanded: HashSet::new(),
+            opts: CallOpts {
+                strict_root: Some(DefKey { rel_path: "gone/main.c".into(), ..strict_def }),
+                ..Default::default()
+            },
+        };
+        assert!(build(&reader, &missing_req, &cancel).is_err(), "strict root must never fall back to another file");
     }
 }

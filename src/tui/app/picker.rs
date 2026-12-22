@@ -383,6 +383,9 @@ impl App {
                 return;
             }
             KeyCode::Enter => return self.picker_accept(),
+            KeyCode::Char('g') if ctrl && p.kind == PickerKind::EntryPoints => {
+                return self.entry_flow_from_picker();
+            }
             KeyCode::Char('x') if ctrl && p.kind == PickerKind::EntryPoints => {
                 return self.unpin_selected_entry_in_picker();
             }

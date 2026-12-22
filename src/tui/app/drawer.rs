@@ -242,7 +242,52 @@ impl App {
         self.dirty = true;
     }
 
+    /// Unified drawer close honoring a pinned Call Graph tab.
+    /// Returns `true` when the drawer closed or switched back to the pinned Call Graph,
+    /// and `false` when `explicit == false` left the pinned Call Graph open.
+    pub(super) fn close_drawer(&mut self, explicit: bool) -> bool {
+        let pinned = self.drawer.call_graph.pinned;
+        let active = self.drawer.active();
+        if !pinned {
+            let _ = self.reserve_call_graph_owner();
+            self.layout.drawer = false;
+            self.cancel_lsp_refs();
+            if self.focus == Focus::Drawer {
+                self.focus = Focus::Code;
+            }
+            self.dirty = true;
+            return true;
+        }
+        if active != Tab::CallGraph {
+            if active == Tab::Commit {
+                self.commit_clear_selection();
+                self.drawer.commit.open = false;
+            }
+            self.cancel_lsp_refs();
+            self.drawer.tab = Some(Tab::CallGraph);
+            self.drawer.last_graph_tab = Some(Tab::CallGraph);
+            self.dirty = true;
+            return true;
+        }
+        if explicit {
+            self.drawer.call_graph.pinned = false;
+            let _ = self.reserve_call_graph_owner();
+            self.layout.drawer = false;
+            self.cancel_lsp_refs();
+            if self.focus == Focus::Drawer {
+                self.focus = Focus::Code;
+            }
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn step_hit(&mut self, delta: isize) {
+        if self.drawer.active() == Tab::CallGraph && self.drawer.call_graph.pinned {
+            self.step_graph_row(delta);
+            return;
+        }
         let tab = match self.drawer.active() {
             Tab::Grep => Tab::Grep,
             Tab::References => Tab::References,
@@ -324,9 +369,7 @@ impl App {
             (KeyCode::Char(']'), false) => self.switch_drawer_tab(1),
             (KeyCode::Esc, false) => self.focus = Focus::Code,
             (KeyCode::Char('q'), false) => {
-                self.layout.drawer = false;
-                self.cancel_lsp_refs();
-                self.focus = Focus::Code;
+                self.close_drawer(true);
             }
             _ => return false,
         }

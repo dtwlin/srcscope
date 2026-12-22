@@ -92,11 +92,17 @@ pub(super) fn draw_graph_canvas_inner(
     } else {
         String::new()
     };
-    let ind_w = text::line_width(&right_ind, 4).min(width / 2);
-    let left_w = width.saturating_sub(ind_w);
+    let stale_badge = if pane.stale && pane.graph.is_some() { "  [Stale · Refresh (R)]" } else { "" };
+    let stale_w = text::line_width(stale_badge, 4).min(width / 3);
+    let ind_w = text::line_width(&right_ind, 4).min(width.saturating_sub(stale_w) / 2);
+    let left_w = width.saturating_sub(ind_w + stale_w);
     let mut status_spans = vec![Span::styled(clip(&status, left_w), t.dim)];
+    if !stale_badge.is_empty() && stale_w > 0 {
+        status_spans.push(Span::styled(clip(stale_badge, stale_w), t.warn));
+    }
     if ind_w > 0 {
-        let pad = left_w.saturating_sub(text::line_width(&status_spans[0].content, 4));
+        let used = text::line_width(&status_spans[0].content, 4) + stale_w;
+        let pad = width.saturating_sub(used + ind_w);
         if pad > 0 {
             status_spans.push(Span::styled(" ".repeat(pad), t.dim));
         }
@@ -153,10 +159,31 @@ pub(super) fn draw_graph_canvas_inner(
             }
         }
     }
+    // Draw live `◀` cursor-location marker one column right of the matching node box.
+    if tab == Tab::CallGraph
+        && let Some(here_nid) = pane.here
+        && let Some(b) = lay.box_for(here_nid)
+    {
+        let mx = b.x + b.width;
+        let my = b.y;
+        if mx >= pan_x && my >= pan_y {
+            let vx = mx - pan_x;
+            let vy = my - pan_y;
+            if vx < vw
+                && vy < vh
+                && let Some(dst) = buf.cell_mut((body_rect.x + vx as u16, body_rect.y + vy as u16))
+            {
+                dst.set_char('◀').set_style(t.base.patch(t.matched));
+            }
+        }
+    }
 }
 
 /// Draws the full-screen `Space G` graph overlay (supports both 2D Canvas and Tree via `v`).
 pub(super) fn draw_graph_canvas_overlay(f: &mut Frame, app: &mut App, area: Rect, tab: Tab, hits: &mut Vec<Region>) {
+    if tab == Tab::CallGraph {
+        app.sync_call_graph_here();
+    }
     let main = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
     if main.width < 10 || main.height < 5 {
         return;
@@ -206,7 +233,7 @@ pub(super) fn draw_graph_canvas_overlay(f: &mut Frame, app: &mut App, area: Rect
                 " Tab:node hjkl/drag:pan Enter:jump v:tree m:detail +/-:depth f:center o:expand y:yank x:export Esc:close "
             }
             _ => {
-                " Tab:node hjkl/drag:pan Enter:jump v:tree d:dir +/-:depth f:center o:expand y:yank x:export Esc:close "
+                " Tab:node hjkl/drag:pan Enter:jump v:tree d:dir n:noise R:refresh +/-:depth f:center o:expand Esc:close "
             }
         }
     } else {

@@ -345,6 +345,8 @@ fn canvas_layout_and_adversarial_export_security() {
         capped: HashMap::new(),
         notes: Vec::new(),
         exact_server: None,
+        deepened: Default::default(),
+        collapsed: Default::default(),
     };
 
     let lay = CanvasLayout::build(&g, &HashSet::new(), Some(0));

@@ -499,3 +499,292 @@ fn partial_discovery_shows_partial_title_before_done() {
     assert_eq!(entries[0].name(), "Reset_Handler");
     h.app.shutdown();
 }
+
+fn make_startup_flow_workspace() -> (tempfile::TempDir, PathBuf) {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    write(&root, ".git/HEAD", "ref: refs/heads/main\n");
+    let mut main_src = String::from(
+        "void printf(const char *s) {}\n\
+         void log_info(const char *s) {}\n\
+         void login(void) {}\n\
+         void leaf_work(void) {}\n\
+         void init_hw(void) {\n\
+             leaf_work();\n\
+         }\n",
+    );
+    // Add 14 distinct stage helpers so root has >12 callees (testing root's 64-child allowance across `+`).
+    for i in 1..=14 {
+        main_src.push_str(&format!("void stage_{i:02}(void) {{}}\n"));
+    }
+    main_src.push_str(
+        "int main(void) {\n\
+             printf(\"boot\\n\");\n\
+             log_info(\"starting\");\n\
+             login();\n\
+             init_hw();\n",
+    );
+    for i in 1..=14 {
+        main_src.push_str(&format!("    stage_{i:02}();\n"));
+    }
+    main_src.push_str("    return 0;\n}\n");
+    write(&root, "src/main.c", &main_src);
+    write(&root, "tests/test_flow.c", "void test_step(void) {}\nvoid test_entry(void) { test_step(); }\n");
+    (ws, root)
+}
+
+#[test]
+fn pinned_startup_flow_noise_drill_peek_stepping_tracking_and_pin_protection() {
+    use srcscope::tui::app::{Focus, Tab};
+
+    let (ws, root) = make_startup_flow_workspace();
+    let mut h = Harness::open(ws, root.clone(), "src/main.c");
+
+    // Open Space r, filter to src/main.c, press Ctrl-g -> jumps to main and opens pinned Startup Flow!
+    let _ = h.open_entries_and_wait();
+    h.keys("src/main.c");
+    h.ctrl('g');
+    assert!(h.app.overlay.is_none(), "picker should close on Ctrl-g");
+    assert!(
+        h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 15),
+        "Startup Flow did not load"
+    );
+    assert!(h.app.layout.drawer);
+    assert_eq!(h.app.focus, Focus::Drawer);
+    assert_eq!(h.app.drawer.active(), Tab::CallGraph);
+    assert!(h.app.drawer.call_graph.pinned, "Startup Flow must be pinned");
+    assert_eq!(h.app.drawer.call_graph.sel, 0, "Startup Flow starts with root selected");
+
+    let screen = h.render();
+    assert!(screen.contains("Call Graph [Pin]"), "tab must show [Pin]:\n{screen}");
+    assert!(screen.contains("login"), "login must remain visible:\n{screen}");
+    assert!(screen.contains("init_hw"), "init_hw must be visible:\n{screen}");
+    assert!(!screen.contains("→ printf"), "printf should be hidden by noise filter:\n{screen}");
+    assert!(
+        h.app.drawer.call_graph.rows.iter().any(|r| r.text.contains("stage_14")),
+        "root fanout must be 64 so stage_14 is visible"
+    );
+
+    // `+` increases global depth while keeping all 14 stages visible (root_expanded preserved).
+    h.key(KeyCode::Char('+'));
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(
+        h.app.drawer.call_graph.rows.iter().any(|r| r.text.contains("stage_14")),
+        "root 64-child allowance must survive + depth change"
+    );
+    h.key(KeyCode::Char('-'));
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+
+    // `n` toggles utility noise off -> `printf` appears; second `n` hides it again.
+    h.key(KeyCode::Char('n'));
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(h.app.drawer.call_graph.rows.iter().any(|r| r.text.contains("printf")), "pressing n should reveal printf");
+    h.key(KeyCode::Char('n'));
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(!h.app.drawer.call_graph.rows.iter().any(|r| r.text.contains("printf")));
+
+    // Move selection to `init_hw` and press `o` -> drills down to reveal `leaf_work`, keeping `init_hw` selected!
+    let hw_idx = h.app.drawer.call_graph.rows.iter().position(|r| r.text.contains("init_hw")).expect("init_hw row");
+    h.app.drawer.call_graph.sel = hw_idx;
+    h.key(KeyCode::Char('o'));
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(
+        h.app.drawer.call_graph.rows.iter().any(|r| r.text.contains("leaf_work")),
+        "o on callee must drill down to reveal leaf_work"
+    );
+    assert!(
+        h.app.drawer.call_graph.selected().is_some_and(|r| r.text.contains("init_hw")),
+        "branch selection must stay on init_hw after drill-down"
+    );
+    // Second `o` collapses `leaf_work`.
+    h.key(KeyCode::Char('o'));
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(!h.app.drawer.call_graph.rows.iter().any(|r| r.text.contains("leaf_work")));
+
+    // `s` shows `init_hw` in code while keeping Focus::Drawer.
+    h.key(KeyCode::Char('s'));
+    assert_eq!(h.app.focus, Focus::Drawer, "s must keep focus in the drawer");
+    assert_eq!(h.app.code.cur.line, 4, "s must jump code pane to init_hw definition");
+
+    // `f` is blocked while pinned.
+    h.key(KeyCode::Char('f'));
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("pinned")),
+        "f must be blocked with toast while pinned"
+    );
+
+    // `Enter` jumps and moves focus to Code.
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.focus, Focus::Code);
+
+    // `]q` and `[q` from code step through navigable rows of the pinned Call Graph without leaving Code.
+    let sel_before = h.app.drawer.call_graph.sel;
+    h.keys("]q");
+    assert_eq!(h.app.focus, Focus::Code);
+    assert_ne!(h.app.drawer.call_graph.sel, sel_before, "]q must step to next node");
+    h.keys("[q");
+    assert_eq!(h.app.drawer.call_graph.sel, sel_before, "[q must step back");
+
+    // Live `◀ here` tracking follows moving code cursor into `login` (line 2).
+    h.app.open_path(&root.join("src/main.c"), Some(srcscope::tui::view::Cursor::new(2, 5)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    let tracked_screen = h.render();
+    assert!(tracked_screen.contains("◀ here"), "render must draw ◀ here marker:\n{tracked_screen}");
+    assert!(
+        h.app.drawer.call_graph.selected().is_some_and(|r| r.text.contains("login")),
+        "pinned graph selection must track cursor entering login"
+    );
+
+    // `gc` is blocked while pinned.
+    h.keys("gc");
+    assert!(h.app.toast.as_ref().is_some_and(|t| t.text.contains("pinned")));
+    assert_eq!(h.app.drawer.call_graph.graph.as_ref().unwrap().nodes[0].name, "main");
+
+    // `q` from code closes an open preview pane FIRST, then keeps pinned drawer open and toasts!
+    h.app.layout.preview = true;
+    h.key(KeyCode::Char('q'));
+    assert!(!h.app.layout.preview, "q from code must close preview before staying on pinned drawer");
+    assert!(h.app.layout.drawer, "pinned drawer must remain open");
+    h.key(KeyCode::Char('q'));
+    assert!(h.app.layout.drawer, "second q from code must keep pinned drawer open");
+    assert!(h.app.toast.as_ref().is_some_and(|t| t.text.contains("pinned")));
+
+    // Switch to References tab, press `q` in drawer -> returns to pinned Call Graph instead of closing!
+    h.app.drawer.tab = Some(Tab::References);
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('q'));
+    assert!(h.app.layout.drawer, "q on another tab must not close pinned drawer");
+    assert_eq!(h.app.drawer.active(), Tab::CallGraph);
+    assert!(h.app.drawer.call_graph.pinned);
+
+    // Full-screen `Space G` exit must preserve pinned drawer even if prior_drawer were false.
+    h.app.focus = Focus::Code;
+    h.key(KeyCode::Char(' '));
+    h.key(KeyCode::Char('G'));
+    assert!(matches!(h.app.overlay, Some(Overlay::GraphCanvas(_))));
+    h.key(KeyCode::Esc);
+    assert!(h.app.overlay.is_none());
+    assert!(h.app.layout.drawer, "closing Space G must keep pinned drawer open");
+
+    // Focus drawer on Call Graph, press `p` to unpin, then `q` closes!
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('p'));
+    assert!(!h.app.drawer.call_graph.pinned);
+    h.key(KeyCode::Char('q'));
+    assert!(!h.app.layout.drawer);
+    h.app.shutdown();
+}
+
+#[test]
+fn stale_pinned_graph_revalidates_jumps_refreshes_and_ignores_late_events() {
+    use srcscope::tui::app::Focus;
+
+    let (ws, root) = make_startup_flow_workspace();
+    let data = tempfile::tempdir().unwrap();
+    let data_dir = data.path().to_path_buf();
+    let mut h =
+        Harness::open_with_data(Some(ws), root.clone(), None, data_dir.clone(), "src/main.c", Config::default(), true);
+
+    // Pin a test entry, open a blank line / file without enclosing function, run `:entry-flow` -> honors pinned test!
+    h.app.open_path(&root.join("tests/test_flow.c"), Some(srcscope::tui::view::Cursor::new(1, 5)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.command("entry-pin");
+    // Open a text file with no enclosing function and invoke `:entry-flow`.
+    write(&root, "notes.txt", "plain text\n");
+    h.app.open_path(&root.join("notes.txt"), Some(srcscope::tui::view::Cursor::new(0, 0)), false);
+    h.command("entry-flow");
+    assert!(
+        h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 15),
+        ":entry-flow with pinned test did not finish"
+    );
+    assert!(h.app.drawer.call_graph.pinned);
+    assert_eq!(h.app.drawer.call_graph.graph.as_ref().unwrap().nodes[0].name, "test_entry");
+
+    // Now replace with src/main.c's Startup Flow.
+    h.app.open_path(&root.join("src/main.c"), Some(srcscope::tui::view::Cursor::new(22, 4)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.command("entry-flow");
+    assert!(
+        h.pump(
+            |a| !a.drawer.call_graph.busy
+                && a.drawer.call_graph.graph.as_ref().is_some_and(|g| g.nodes[0].name == "main"),
+            15
+        ),
+        "Startup Flow for main did not load"
+    );
+
+    // Externally edit `src/main.c` moving `init_hw` down by 5 lines, and trigger stale marking.
+    let orig = std::fs::read_to_string(root.join("src/main.c")).unwrap();
+    let shifted = orig.replacen("void init_hw", "\n\n\n\n\nvoid init_hw", 1);
+    std::fs::write(root.join("src/main.c"), shifted).unwrap();
+    h.app.drawer.call_graph.stale = true;
+
+    let stale_screen = h.render();
+    assert!(stale_screen.contains("Stale"), "stale badge must render:\n{stale_screen}");
+
+    // Unchanged function `login` (still at line 2) passes revalidation and jumps!
+    let login_idx = h.app.drawer.call_graph.rows.iter().position(|r| r.text.contains("login")).expect("login row");
+    h.app.drawer.call_graph.sel = login_idx;
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('s'));
+    assert!(
+        h.pump(|a| a.code.cur.line == 2, 10),
+        "unchanged target in stale graph should still jump after verification"
+    );
+
+    // Moved function `init_hw` MUST NOT jump to the stale line, leaving cursor at line 2!
+    let hw_idx = h.app.drawer.call_graph.rows.iter().position(|r| r.text.contains("init_hw")).expect("init_hw row");
+    h.app.drawer.call_graph.sel = hw_idx;
+    h.key(KeyCode::Char('s'));
+    assert!(
+        h.pump(|a| a.toast.as_ref().is_some_and(|t| t.text.contains("moved or disappeared")), 10),
+        "moved target in stale graph must report error instead of jumping"
+    );
+    assert_eq!(h.app.code.cur.line, 2, "failed stale jump must leave cursor untouched");
+
+    // Stale late GraphLoaded with wrong req/owner must be ignored without disturbing the pinned graph.
+    h.app.handle_event(AppEvent::GraphLoaded {
+        req: 999_999,
+        tab: srcscope::tui::app::Tab::CallGraph,
+        index_gen: 999_999,
+        content_rev: 0,
+        result: Err("stale error".into()),
+    });
+    assert!(h.app.drawer.call_graph.pinned);
+    assert_eq!(h.app.drawer.call_graph.graph.as_ref().unwrap().nodes[0].name, "main");
+
+    // Reload changed file so the index picks up the shifted `init_hw`, wait for the reindex
+    // batch to advance `index_content_rev`, then press `R` to refresh while pinned.
+    let rev_before = h.app.index_content_rev;
+    h.app.reload_active(false);
+    assert!(h.pump(|a| a.index_content_rev > rev_before, 10), "reload reindex batch did not arrive");
+    assert!(h.app.drawer.call_graph.stale);
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('R'));
+    assert!(
+        h.pump(|a| !a.drawer.call_graph.busy && !a.drawer.call_graph.stale, 15),
+        "explicit R refresh did not clear stale state"
+    );
+    assert!(h.app.drawer.call_graph.pinned, "refresh must preserve drawer pin");
+    assert_eq!(h.app.drawer.call_graph.graph.as_ref().unwrap().nodes[0].name, "main");
+    // After refresh, jumping to `init_hw` now lands on its shifted line (9)!
+    let hw_idx2 = h
+        .app
+        .drawer
+        .call_graph
+        .rows
+        .iter()
+        .position(|r| r.text.contains("init_hw"))
+        .expect("init_hw row after refresh");
+    h.app.drawer.call_graph.sel = hw_idx2;
+    h.key(KeyCode::Char('s'));
+    assert_eq!(h.app.code.cur.line, 9, "refreshed graph should jump to the new line of init_hw");
+
+    // Restarting srcscope must NOT persist the transient drawer pin.
+    h.app.shutdown();
+    let keep_ws = h._ws.take();
+    drop(h);
+    let mut h2 = Harness::open_with_data(keep_ws, root, Some(data), data_dir, "src/main.c", Config::default(), true);
+    assert!(!h2.app.drawer.call_graph.pinned, "drawer pin must be session-only and not survive restart");
+    h2.app.shutdown();
+}

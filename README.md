@@ -37,13 +37,18 @@ repository.
   While a server is starting or indexing (`$/progress`), srcscope keeps serving local
   results at 0 ms. Use `:lsp` to inspect/control servers and `srcscope eval` to measure
   local-vs-LSP accuracy.
-- **Structure views & Git Blame**: interactive call graphs (`gc`) and UML class/type
-  diagrams (`gu` / `Space g`) rendered as compact Unicode trees or as a pannable **2D
-  box-and-arrow canvas** (`Space G` full-screen, or `v` in a drawer at least 18 rows
-  tall, with Sugiyama layered layout, `Tab`/`Shift-Tab` node focus, mouse drag pan,
-  and `[x/W, y/H]` indicator), cycle markers, expandable heuristic candidates, clipboard
-  yank (`y`), and injection-safe `:export-graph[!] <fmt> [path]` (Mermaid, PlantUML, DOT,
-  Unicode); read-only inline `git blame` gutter (`gb`) and commit diff viewer (`gB`).
+- **Structure views & Git Blame**: interactive call graphs (`gc`), pinned Startup Flow
+  (`Ctrl-g` in Entry Points or `:entry-flow`, pinning the bottom Call Graph drawer for
+  the session with utility-noise filtering `n`, per-node drill-down/collapse `o`, `s`
+  peek without leaving the drawer, `]q`/`[q` stepping from code, live `◀ here` cursor
+  tracking, and stale-graph detection with explicit `R` / `:graph-refresh` and jump
+  revalidation), and UML class/type diagrams (`gu` / `Space g`) rendered as compact
+  Unicode trees or as a pannable **2D box-and-arrow canvas** (`Space G` full-screen, or
+  `v` in a drawer at least 18 rows tall, with Sugiyama layered layout, `Tab`/`Shift-Tab`
+  node focus, mouse drag pan, and `[x/W, y/H]` indicator), cycle markers, expandable
+  heuristic candidates, clipboard yank (`y`), and injection-safe
+  `:export-graph[!] <fmt> [path]` (Mermaid, PlantUML, DOT, Unicode); read-only inline
+  `git blame` gutter (`gb`) and commit diff viewer (`gB`).
 - **Optional AI explanations (Gemini API)**: explain a symbol or visual selection (`ge` /
   `Space a`), explain the current file (`Space A`), or ask anchored follow-up questions
   (`Space q`) inside a Markdown-rendered streaming side panel (which auto-docks at the
@@ -116,7 +121,8 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `Ctrl-o`, `Ctrl-i` (`Tab`) | back, forward |
 | `K` | hover; press again to scroll it |
 | `Space f` / `Ctrl-p`, `Space s`, `Space o` | find file, symbol, symbol in file |
-| `Space r`, `:entries[!]`, `:entry-pin` / `:entry-unpin` | entry points picker (static build/linker discovery), force refresh, pin/unpin enclosing function (`Ctrl-x` unpins in picker) |
+| `Space r`, `:entries[!]`, `:entry-pin` / `:entry-unpin` | entry points picker (static build/linker discovery; `Enter` opens, `Ctrl-g` opens pinned Startup Flow, `Ctrl-x` unpins), force refresh, persistent workspace pins |
+| `:entry-flow`, `p`/`:graph-pin`, `n`, `o`, `s`, `R`/`:graph-refresh` | pinned Startup Flow (session-only drawer pin; distinct from saved workspace entry pins), toggle utility-noise filter, drill/collapse callee, peek in code keeping focus, refresh stale graph |
 | `Space /` | grep the workspace (regex, smart case) |
 | `Space e`, `Space t`, `Space p` | file tree, outline, definition preview |
 | `ge` / `Space a`, `Space A`, `Space q` | AI explain symbol/selection, explain file, ask follow-up |

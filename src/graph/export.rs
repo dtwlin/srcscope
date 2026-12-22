@@ -876,6 +876,8 @@ mod tests {
             capped: Default::default(),
             notes: vec!["Heuristic (name match)".into()],
             exact_server: None,
+            deepened: Default::default(),
+            collapsed: Default::default(),
         }
     }
 

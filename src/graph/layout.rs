@@ -1069,6 +1069,8 @@ mod tests {
             capped: HashMap::new(),
             notes: Vec::new(),
             exact_server: None,
+            deepened: HashSet::new(),
+            collapsed: HashSet::new(),
         }
     }
 

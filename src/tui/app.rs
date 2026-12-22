@@ -120,7 +120,20 @@ pub enum AppEvent {
     GraphLoaded {
         req: u64,
         tab: Tab,
+        index_gen: u64,
+        content_rev: u64,
         result: Result<crate::graph::model::Graph, String>,
+    },
+    /// Stale-graph jump target verification finished off the UI thread.
+    GraphJumpValidated {
+        req: u64,
+        tab: Tab,
+        owner_token: u64,
+        expected_sel: usize,
+        expected_focus: Option<usize>,
+        focus_code: bool,
+        from_overlay: Option<GraphCanvasState>,
+        result: Result<(PathBuf, usize, usize), String>,
     },
     /// Static entry-point discovery finished off the UI thread.
     EntriesLoaded {
@@ -769,7 +782,28 @@ impl App {
             }
             AppEvent::BlameLoaded { req, path, rev, result } => self.handle_blame_loaded(req, path, rev, result),
             AppEvent::CommitLoaded { req, result } => self.handle_commit_loaded(req, result),
-            AppEvent::GraphLoaded { req, tab, result } => self.handle_graph_loaded(req, tab, result),
+            AppEvent::GraphLoaded { req, tab, index_gen, content_rev, result } => {
+                self.handle_graph_loaded(req, tab, index_gen, content_rev, result)
+            }
+            AppEvent::GraphJumpValidated {
+                req,
+                tab,
+                owner_token,
+                expected_sel,
+                expected_focus,
+                focus_code,
+                from_overlay,
+                result,
+            } => self.handle_graph_jump_validated(
+                req,
+                tab,
+                owner_token,
+                expected_sel,
+                expected_focus,
+                focus_code,
+                from_overlay,
+                result,
+            ),
             AppEvent::EntriesLoaded { req, index_gen, content_rev, result } => {
                 self.handle_entries_loaded(req, index_gen, content_rev, result)
             }

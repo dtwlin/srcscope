@@ -5,13 +5,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{App, AppEvent, Focus, Level, Overlay, PickItem, Picker, PickerKind};
-use crate::entry::{self, DiscoverInput, Discovery, EntryKind, EntryPoint};
+use super::{App, AppEvent, Focus, Level, Overlay, PickItem, Picker, PickerKind, Tab};
+use crate::entry::{self, DefKey, DiscoverInput, Discovery, EntryKind, EntryPoint};
 use crate::index::walker::Phase;
 use crate::session::{MAX_PINNED_ENTRIES, PinnedEntry};
 use crate::text;
 use crate::tui::render::clip;
 use crate::tui::view::Cursor;
+
+/// Pending `:entry-flow` waiting for discovery to finish before launching the Startup Flow.
+#[derive(Clone, Debug)]
+pub(super) struct PendingEntryFlow {
+    pub owner_token: u64,
+    pub index_gen: u64,
+}
 
 #[derive(Default)]
 pub struct EntriesState {
@@ -27,6 +34,8 @@ pub struct EntriesState {
     pub error: Option<String>,
     /// Coalesces incremental refreshes requested while a job is already running.
     refresh_queued: bool,
+    /// Pending `:entry-flow` waiting on discovery.
+    pub(super) pending_flow: Option<PendingEntryFlow>,
     /// Per-workspace manual entry pins persisted in `Session`.
     pub pins: Vec<PinnedEntry>,
     req: u64,
@@ -47,6 +56,11 @@ impl App {
         }
         self.entries.busy = false;
         self.entries.refresh_queued = false;
+        if let Some(pf) = self.entries.pending_flow.take()
+            && self.drawer.call_graph.owner_token == pf.owner_token
+        {
+            self.drawer.call_graph.busy = false;
+        }
         self.entries.req = self.entries.req.wrapping_add(1);
         if let Some(Overlay::Picker(p)) = &mut self.overlay
             && p.kind == PickerKind::EntryPoints
@@ -65,6 +79,11 @@ impl App {
         }
         self.entries.busy = false;
         self.entries.refresh_queued = false;
+        if let Some(pf) = self.entries.pending_flow.take()
+            && self.drawer.call_graph.owner_token == pf.owner_token
+        {
+            self.drawer.call_graph.busy = false;
+        }
         self.entries.req = self.entries.req.wrapping_add(1);
         let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
         if refresh_if_open && picker_open && self.index.is_some() {
@@ -79,6 +98,7 @@ impl App {
     pub(super) fn on_entries_index_ready(&mut self) {
         self.index_initial_done = true;
         self.entries.error = None;
+        self.mark_call_graph_stale();
         self.invalidate_entries(true);
     }
 
@@ -89,6 +109,7 @@ impl App {
         }
         self.entries.cache = None;
         self.index_content_rev = self.index_content_rev.wrapping_add(1);
+        self.mark_call_graph_stale();
         let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
         if picker_open && self.index.is_some() {
             if self.entries.busy {
@@ -109,6 +130,11 @@ impl App {
         }
         self.entries.busy = false;
         self.entries.refresh_queued = false;
+        if let Some(pf) = self.entries.pending_flow.take()
+            && self.drawer.call_graph.owner_token == pf.owner_token
+        {
+            self.drawer.call_graph.busy = false;
+        }
         self.entries.error = Some(msg.to_string());
         if let Some(Overlay::Picker(p)) = &mut self.overlay
             && p.kind == PickerKind::EntryPoints
@@ -284,6 +310,23 @@ impl App {
                         p.sel = pos;
                     }
                 }
+                if let Some(pf) = self.entries.pending_flow.take() {
+                    if pf.index_gen == self.index_gen
+                        && pf.owner_token == self.drawer.call_graph.owner_token
+                        && self.layout.drawer
+                    {
+                        self.drawer.call_graph.busy = false;
+                        if let Some(ep) = arc.entries.iter().find(|e| e.is_eligible_for_auto())
+                            && let Some(def) = ep.def_key().cloned()
+                        {
+                            self.launch_entry_flow_for_def(def, true, Some(pf.owner_token));
+                        } else {
+                            self.toast(Level::Info, "no function-level entry point found".into());
+                        }
+                    } else if pf.owner_token == self.drawer.call_graph.owner_token {
+                        self.drawer.call_graph.busy = false;
+                    }
+                }
                 if requeue
                     && matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints)
                     && self.index.is_some()
@@ -295,6 +338,11 @@ impl App {
                 }
             }
             Err(e) => {
+                if let Some(pf) = self.entries.pending_flow.take()
+                    && pf.owner_token == self.drawer.call_graph.owner_token
+                {
+                    self.drawer.call_graph.busy = false;
+                }
                 if e != "cancelled" {
                     self.entries.error = Some(e.clone());
                 }
@@ -335,6 +383,128 @@ impl App {
         self.focus = Focus::Code;
     }
 
+    /// Launches pinned Startup Flow for the highlighted Entry Points picker row (`Ctrl-g`).
+    /// Reads from the currently displayed snapshot even while a refresh is in flight.
+    pub(super) fn entry_flow_from_picker(&mut self) {
+        let ep = match &self.overlay {
+            Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints => p
+                .items
+                .get(p.sel)
+                .and_then(|it| it.entry_idx)
+                .and_then(|idx| self.entries.displayed.as_ref()?.entries.get(idx))
+                .cloned(),
+            _ => None,
+        };
+        let Some(ep) = ep else {
+            return self.toast(Level::Info, "no entry selected yet".into());
+        };
+        let Some(canon) = entry::confined_workspace_file(&self.root, ep.rel_path()) else {
+            return self.toast(
+                Level::Warn,
+                format!("cannot open {}: file is missing or outside workspace", text::sanitize_inline(ep.rel_path())),
+            );
+        };
+        match &ep.kind {
+            EntryKind::Resolved { def, .. } => {
+                let def = def.clone();
+                self.overlay = None;
+                let opened = self.open_path(&canon, Some(Cursor::new(def.line as usize, def.col as usize)), true);
+                if !opened {
+                    return;
+                }
+                self.center_if_offscreen();
+                self.launch_entry_flow_for_def(def, false, None);
+            }
+            EntryKind::FileOnly { .. } => {
+                self.overlay = None;
+                if self.open_path(&canon, None, true) {
+                    self.center_if_offscreen();
+                    self.focus = Focus::Code;
+                }
+                self.toast(Level::Info, "file-level entry — no function-level startup flow".into());
+            }
+            EntryKind::Unresolved { line, col, ambiguous, .. } => {
+                self.overlay = None;
+                if self.open_path(&canon, Some(Cursor::new(*line as usize, *col as usize)), true) {
+                    self.center_if_offscreen();
+                    self.focus = Focus::Code;
+                }
+                let reason = if *ambiguous {
+                    "ambiguous entry definition — refresh with :entries!"
+                } else {
+                    "unresolved entry — no function-level startup flow (refresh with :entries!)"
+                };
+                self.toast(Level::Info, reason.into());
+            }
+        }
+    }
+
+    /// Launches pinned Startup Flow (`:entry-flow`): uses the enclosing function if present,
+    /// otherwise the highest-ranked auto-eligible entry (including pinned tests).
+    pub(super) fn entry_flow_command(&mut self) {
+        if self.is_markdown_preview() {
+            return self.toast(Level::Info, "switch to raw view (Space M) for this action".into());
+        }
+        if self.index.is_none() {
+            return self.toast(Level::Warn, "index is not available for graphs".into());
+        }
+        if let Some(def) = self.code_here_def() {
+            self.launch_entry_flow_for_def(def, false, None);
+            return;
+        }
+        if let Some(buf) = &self.code.buf
+            && buf.lang.is_indexed()
+            && buf.parseable()
+            && self.syntax_for(buf).is_none()
+            && self.parsing.contains(&(buf.path.clone(), buf.rev))
+        {
+            return self.toast(Level::Info, "parsing file — try again in a moment".into());
+        }
+        // No enclosing function: pick the top-ranked auto-eligible entry.
+        if let Some(cached) = self.entries.cache.clone()
+            && !cached.partial
+            && self.entries.cache_rev == self.index_content_rev
+        {
+            if let Some(ep) = cached.entries.iter().find(|e| e.is_eligible_for_auto())
+                && let Some(def) = ep.def_key().cloned()
+            {
+                self.launch_entry_flow_for_def(def, true, None);
+            } else {
+                self.toast(Level::Info, "no function-level entry point found".into());
+            }
+            return;
+        }
+        // Cache missing or stale: reserve Call Graph owner token and queue behind discovery.
+        let owner_token = self.reserve_call_graph_owner();
+        self.entries.pending_flow = Some(PendingEntryFlow { owner_token, index_gen: self.index_gen });
+        self.drawer.tab = Some(Tab::CallGraph);
+        self.drawer.last_graph_tab = Some(Tab::CallGraph);
+        self.drawer.call_graph.busy = true;
+        self.layout.drawer = true;
+        self.focus = Focus::Drawer;
+        self.start_entries_discovery();
+        self.dirty = true;
+    }
+
+    fn launch_entry_flow_for_def(&mut self, def: DefKey, jump_first: bool, existing_owner: Option<u64>) {
+        if jump_first {
+            let Some(canon) = entry::confined_workspace_file(&self.root, &def.rel_path) else {
+                return self.toast(
+                    Level::Warn,
+                    format!(
+                        "cannot open {}: file is missing or outside workspace",
+                        text::sanitize_inline(&def.rel_path)
+                    ),
+                );
+            };
+            if !self.open_path(&canon, Some(Cursor::new(def.line as usize, def.col as usize)), true) {
+                return;
+            }
+            self.center_if_offscreen();
+        }
+        self.start_entry_flow(def, existing_owner);
+    }
+
     /// Removes the highlighted pinned entry (including an unresolved pin) directly from the picker.
     pub(super) fn unpin_selected_entry_in_picker(&mut self) {
         let ep = match &self.overlay {
@@ -371,7 +541,11 @@ impl App {
             return self.toast(Level::Info, "no file open".into());
         };
         let Some(sym) = self.enclosing_entry_symbol(&buf, self.code.cur.line) else {
-            let msg = if self.syntax_for(&buf).is_none() && self.parsing.contains(&(buf.path.clone(), buf.rev)) {
+            let msg = if buf.lang.is_indexed()
+                && buf.parseable()
+                && self.syntax_for(&buf).is_none()
+                && self.parsing.contains(&(buf.path.clone(), buf.rev))
+            {
                 "parsing file — try again in a moment"
             } else {
                 "no function under the cursor"
