@@ -800,23 +800,28 @@ impl IndexReader {
     }
 
     /// Entry-eligible definitions (`!is_declaration`, kind Function/Method/Label) matching
-    /// `name`, applying filters in SQL before the limit. Returns `(rows, truncated)`.
+    /// `name`, applying filters in SQL before the limit. When `langs` is `Some`, restricts
+    /// strictly to those exact languages (no `compatible_family()` expansion). Returns
+    /// `(rows, truncated)`.
     pub fn entry_symbols_by_name(
         &self,
         name: &str,
-        lang: Option<LanguageId>,
+        langs: Option<&[LanguageId]>,
         limit: usize,
     ) -> Result<(Vec<StoredSymbol>, bool)> {
         let Some(conn) = self.pool.get()? else { return Ok((Vec::new(), false)) };
         let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-        let sql = match lang {
-            Some(l) => format!(
-                "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
-                 WHERE s.name = ?1 AND s.is_declaration = 0 AND s.kind IN (1, 2, 8) AND f.lang IN ({})
-                 ORDER BY f.rel_path, s.line, s.col, s.id
-                 LIMIT ?2",
-                lang_in_clause(l)
-            ),
+        let sql = match langs {
+            Some([]) => return Ok((Vec::new(), false)),
+            Some(ls) => {
+                let clause = ls.iter().map(|l| (*l as u8).to_string()).collect::<Vec<_>>().join(", ");
+                format!(
+                    "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
+                     WHERE s.name = ?1 AND s.is_declaration = 0 AND s.kind IN (1, 2, 8) AND f.lang IN ({clause})
+                     ORDER BY f.rel_path, s.line, s.col, s.id
+                     LIMIT ?2"
+                )
+            }
             None => format!(
                 "SELECT {SYMBOL_COLS} FROM symbols s JOIN files f ON f.id = s.file_id
                  WHERE s.name = ?1 AND s.is_declaration = 0 AND s.kind IN (1, 2, 8)
@@ -881,46 +886,58 @@ impl IndexReader {
         let min_n = i64::try_from(min_call_sites).unwrap_or(i64::MAX);
         let pool_fetch = i64::try_from(candidate_pool.saturating_add(1)).unwrap_or(i64::MAX);
         let out_fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-        // Check whether the top-N pool itself hit its bound.
+        // Check whether the top-N pool itself hit its bound even when every pooled caller is
+        // filtered out (returning a single sentinel row with NULL symbol columns in that case).
         let pool_sql = format!(
-            "SELECT {SYMBOL_COLS}, t.n, t.pool_hit
-             FROM (
-                 SELECT sid, n,
-                        (CASE WHEN COUNT(*) OVER () > ?2 THEN 1 ELSE 0 END) AS pool_hit
-                 FROM (
-                     SELECT enclosing_symbol_id AS sid, COUNT(*) AS n
-                     FROM call_edges
-                     WHERE enclosing_symbol_id IS NOT NULL AND edge_kind IN (1, 2)
-                     GROUP BY enclosing_symbol_id
-                     HAVING n >= ?1
-                     ORDER BY n DESC, sid ASC
-                     LIMIT ?3
-                 )
+            "WITH pool_raw AS MATERIALIZED (
+                 SELECT enclosing_symbol_id AS sid, COUNT(*) AS n
+                 FROM call_edges
+                 WHERE enclosing_symbol_id IS NOT NULL AND edge_kind IN (1, 2)
+                 GROUP BY enclosing_symbol_id
+                 HAVING n >= ?1
+                 ORDER BY n DESC, sid ASC
+                 LIMIT ?3
+             ),
+             pool AS (
+                 SELECT sid, n
+                 FROM pool_raw
+                 ORDER BY n DESC, sid ASC
                  LIMIT ?2
-             ) t
-             JOIN symbols s ON s.id = t.sid
-             JOIN files f ON f.id = s.file_id
-             WHERE s.is_declaration = 0 AND s.kind IN (1, 2, 8)
-               AND NOT EXISTS (
-                   SELECT 1 FROM call_edges c
-                   JOIN files ef ON ef.id = c.file_id
-                   WHERE c.callee_name = s.name
-                     AND c.edge_kind IN (1, 2)
-                     AND (
-                         ef.lang = f.lang
-                         OR (f.lang IN (2, 3, 4) AND ef.lang IN (2, 3, 4))
-                         OR (f.lang IN (8, 9, 10) AND ef.lang IN (8, 9, 10))
-                     )
-               )
-             ORDER BY t.n DESC, f.rel_path ASC, s.line ASC, s.col ASC, s.id ASC
-             LIMIT ?4"
+             ),
+             filtered AS (
+                 SELECT {SYMBOL_COLS}, p.n AS n
+                 FROM pool p
+                 JOIN symbols s ON s.id = p.sid
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.is_declaration = 0 AND s.kind IN (1, 2, 8)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM call_edges c
+                       JOIN files ef ON ef.id = c.file_id
+                       WHERE c.callee_name = s.name
+                         AND c.edge_kind IN (1, 2)
+                         AND (
+                             ef.lang = f.lang
+                             OR (f.lang IN (2, 3, 4) AND ef.lang IN (2, 3, 4))
+                             OR (f.lang IN (8, 9, 10) AND ef.lang IN (8, 9, 10))
+                         )
+                   )
+                 ORDER BY p.n DESC, f.rel_path ASC, s.line ASC, s.col ASC, s.id ASC
+                 LIMIT ?4
+             )
+             SELECT fl.*, meta.pool_hit
+             FROM (SELECT (CASE WHEN (SELECT COUNT(*) FROM pool_raw) > ?2 THEN 1 ELSE 0 END) AS pool_hit) meta
+             LEFT JOIN filtered fl ON 1 = 1
+             ORDER BY fl.n DESC, fl.rel_path ASC, fl.line ASC, fl.col ASC, fl.id ASC"
         );
         let pool_cap = i64::try_from(candidate_pool).unwrap_or(i64::MAX);
         let mut stmt = guard.conn.prepare_cached(&pool_sql)?;
         let rows = stmt.query_map(params![min_n, pool_cap, pool_fetch, out_fetch], |r| {
+            let pool_hit = r.get::<_, i64>(17)? != 0;
+            if r.get::<_, Option<i64>>(0)?.is_none() {
+                return Ok((None, 0usize, pool_hit));
+            }
             let sym = row_to_symbol(r, 0)?;
             let count = usize::try_from(r.get::<_, i64>(16)?).unwrap_or(0);
-            let pool_hit = r.get::<_, i64>(17)? != 0;
             Ok((sym, count, pool_hit))
         })?;
         let mut out = Vec::new();
@@ -2181,5 +2198,112 @@ mod tests {
         let (all, more) = snap2.incoming_calls_page("target", LanguageId::C, 10, 0).unwrap();
         assert_eq!(all.len(), 6);
         assert!(!more);
+    }
+
+    #[test]
+    fn entry_symbols_by_name_filters_exact_languages_without_family_starvation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        let mut w = store.writer().unwrap();
+
+        let mut batch = Vec::new();
+        for i in 0..10 {
+            batch.push(IndexedFile {
+                rel_path: format!("a_{i:02}.c"),
+                lang: LanguageId::C,
+                stamp: DiskStamp { mtime_ns: 1, size: 10 },
+                line_count: 5,
+                extract: FileExtract { symbols: vec![sym("start", 1, None)], ..Default::default() },
+            });
+        }
+        batch.push(IndexedFile {
+            rel_path: "z_boot.S".into(),
+            lang: LanguageId::Assembly,
+            stamp: DiskStamp { mtime_ns: 1, size: 10 },
+            line_count: 5,
+            extract: FileExtract {
+                symbols: vec![ExtractedSymbol { kind: SymbolKind::Label, ..sym("start", 1, None) }],
+                ..Default::default()
+            },
+        });
+        w.write_batch(&batch).unwrap();
+        w.finish().unwrap();
+
+        let reader = store.reader();
+        // Exact Assembly slice must not be starved by the 10 C functions sorting earlier.
+        let (asm_rows, asm_trunc) = reader.entry_symbols_by_name("start", Some(&[LanguageId::Assembly]), 5).unwrap();
+        assert!(!asm_trunc);
+        assert_eq!(asm_rows.len(), 1);
+        assert_eq!(asm_rows[0].rel_path, "z_boot.S");
+
+        // Exact C/C++ slice excludes Assembly and reports truncation accurately at limit 5.
+        let (c_rows, c_trunc) =
+            reader.entry_symbols_by_name("start", Some(&[LanguageId::C, LanguageId::Cpp]), 5).unwrap();
+        assert!(c_trunc);
+        assert_eq!(c_rows.len(), 5);
+        assert!(c_rows.iter().all(|s| s.lang == LanguageId::C));
+
+        // Empty language slice safely returns empty without invalid SQL.
+        let (empty_rows, empty_trunc) = reader.entry_symbols_by_name("start", Some(&[]), 5).unwrap();
+        assert!(empty_rows.is_empty());
+        assert!(!empty_trunc);
+    }
+
+    #[test]
+    fn call_root_candidates_reports_truncated_when_all_top_pool_entries_filtered_out() {
+        use crate::model::ExtractedCall;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path(), 2).unwrap();
+        let mut w = store.writer().unwrap();
+
+        let mk_call = |callee: &str, line: u32, enclosing: u32| ExtractedCall {
+            callee: callee.into(),
+            qualifier: None,
+            line,
+            col: 4,
+            kind: EdgeKind::Call,
+            enclosing: Some(enclosing),
+        };
+
+        // f0, f1, f2 each have 3 outgoing calls and mutually call each other (so every function
+        // in the top-3 pool has an incoming call and is filtered out). f3 has 2 outgoing calls
+        // and no incoming call, sitting just outside candidate_pool = 3.
+        let c_file = IndexedFile {
+            rel_path: "src/app.c".into(),
+            lang: LanguageId::C,
+            stamp: DiskStamp { mtime_ns: 1, size: 100 },
+            line_count: 50,
+            extract: FileExtract {
+                symbols: vec![sym("f0", 1, None), sym("f1", 10, None), sym("f2", 20, None), sym("f3", 30, None)],
+                calls: vec![
+                    mk_call("f1", 2, 0),
+                    mk_call("x0", 3, 0),
+                    mk_call("y0", 4, 0),
+                    mk_call("f2", 11, 1),
+                    mk_call("x1", 12, 1),
+                    mk_call("y1", 13, 1),
+                    mk_call("f0", 21, 2),
+                    mk_call("x2", 22, 2),
+                    mk_call("y2", 23, 2),
+                    mk_call("x3", 31, 3),
+                    mk_call("y3", 32, 3),
+                ],
+                ..Default::default()
+            },
+        };
+        w.write_batch(&[c_file]).unwrap();
+        w.finish().unwrap();
+
+        let reader = store.reader();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (roots, trunc) = reader.call_root_candidates(2, 3, 50, &cancel).unwrap();
+        assert!(roots.is_empty(), "all top-3 callers have incoming calls: {roots:?}");
+        assert!(trunc, "pool_hit must still report truncated when 0 rows survive filtering");
+
+        let (roots_full, trunc_full) = reader.call_root_candidates(2, 4, 50, &cancel).unwrap();
+        assert!(!trunc_full);
+        assert_eq!(roots_full.len(), 1);
+        assert_eq!(roots_full[0].0.name, "f3");
     }
 }

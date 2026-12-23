@@ -38,7 +38,7 @@ repository.
   results at 0 ms. Use `:lsp` to inspect/control servers and `srcscope eval` to measure
   local-vs-LSP accuracy.
 - **Structure views & Git Blame**: interactive call graphs (`gc`), pinned Startup Flow
-  (`Ctrl-g` in Entry Points or `:entry-flow`), reverse **Entry Path** (`g p` /
+  (`Ctrl-g` in Entry Points or `:entry-flow`), reverse **Entry Path** (`gp` /
   `:entry-path`) tracing up to 5 possible static routes from discovered entry points to
   the enclosing function, and UML class/type diagrams (`gu` / `Space g`). Views render
   as compact Unicode trees or as a pannable **2D box-and-arrow canvas** (`Space G`
@@ -84,8 +84,8 @@ repository.
 - **Mouse or keyboard**: everything works from the keyboard; the mouse adds wheel
   scrolling, click to place the cursor or open an item, right-click context menus across
   every pane (code, active selection, sidebar, drawer, graphs, AI panel), Ctrl+click (or
-  Alt+click) to go to a definition, drag to select code (`y` copies), and drag to pan the
-  2D graph canvas.
+  Alt+click) to go to a definition, drag to select code or commit diffs (`y` copies), and
+  drag to pan the 2D graph canvas.
 
 ## Install
 
@@ -121,7 +121,7 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `:trust`, `:untrust`, `:lsp` | manage workspace LSP trust and inspect/start/stop/restart servers |
 | `gr` | references (`[R]`/`[W]`/`[C]` badges; `w` filters writes/reads, `/` filters, `!text` excludes) |
 | `gc`, `gu`, `Space g`, `Space G` | call graph, UML for type, UML for file, full-screen 2D graph canvas (`v` toggles tree/canvas, `Tab` cycles nodes) |
-| `gb`, `gB` | toggle read-only `git blame` gutter, show commit diff for cursor line |
+| `gb`, `gB` | toggle read-only `git blame` gutter, show commit diff for cursor line (drag selects, `y` copies, `m` toggles `+/-` markers) |
 | `gf`, `ga` | open include/import (or Markdown links picker in preview), header ↔ source |
 | `Space M`, `:markdown [preview\|raw]` | toggle rendered Markdown preview vs. raw source |
 | `Ctrl-o`, `Ctrl-i` (`Tab`) | back, forward |
@@ -129,7 +129,7 @@ Press `F1` inside the viewer for the full key list. The essentials:
 | `Space f` / `Ctrl-p`, `Space s`, `Space o` | find file, symbol, symbol in file |
 | `Space r`, `:entries[!]`, `:entry-pin` / `:entry-unpin` | entry points picker (static build/linker discovery; `Enter` opens, `Ctrl-g` opens pinned Startup Flow, `Ctrl-x` unpins), force refresh, persistent workspace pins |
 | `:entry-flow`, `p`/`:graph-pin`, `n`, `o`, `s`, `R`/`:graph-refresh` | pinned Startup Flow (session-only drawer pin; distinct from saved workspace entry pins), toggle utility-noise filter, drill/collapse callee, peek in code keeping focus, refresh stale graph |
-| `g p`, `:entry-path`, `,` / `.`, `o`, `:export-routes[!]` | trace up to 5 static Entry Paths to the enclosing function, switch routes, choose a call site on multi-site hops, export all routes separately (default `y`/`x`/`:export-graph` exports only the active route) |
+| `gp`, `:entry-path`, `,` / `.`, `o`, `:export-routes[!]` | trace up to 5 static Entry Paths to the enclosing function, switch routes, choose a call site on multi-site hops, export all routes separately (default `y`/`x`/`:export-graph` exports only the active route) |
 | `Space /` | grep the workspace (regex, smart case) |
 | `Space e`, `Space t`, `Space p` | file tree, outline, definition preview |
 | `ge` / `Space a`, `Space A`, `Space q` | AI explain symbol/selection, explain file, ask follow-up |
@@ -150,7 +150,7 @@ Mouse support is on by default. Every mouse action has a keyboard equivalent.
 | Click | focus a pane, place the cursor, switch tabs, open an item, or focus a 2D canvas node |
 | Right-click | open a context menu for code, selection, sidebar, drawer, graph, preview, or AI panel |
 | Ctrl+click or Alt+click | go to definition (`gd`), or jump straight to a clicked 2D canvas node; `Ctrl-o` comes back |
-| Drag | select text in code (`y` copies, `Esc` clears), or pan the 2D graph canvas |
+| Drag | select text in code or commit diffs (`y` copies, `Esc` clears; `m` toggles `+/-` markers in commit diffs), or pan the 2D graph canvas |
 | Click a sticky header | jump to that scope |
 | Click a Markdown badge or link | toggle `[MD Preview]`/`[MD Raw]`, or follow local relative / `#heading` links |
 
@@ -182,7 +182,7 @@ a build target tag does not prove that a specific binary calls a function.
 - **Workspace entry pins vs. transient drawer pins:** `:entry-pin` / `:entry-unpin`
   (and `Ctrl-x` in `Space r`) persist up to 64 workspace starting points in your session
   file. Pinning a test harness puts it in the same top tier as any other pin (in the
-  picker, `g p`, and `:entry-flow` defaults); unpinned tests stay at the end of the
+  picker, `gp`, and `:entry-flow` defaults); unpinned tests stay at the end of the
   picker and out of automatic entry matching. By contrast, `p` / `:graph-pin` pins the
   currently displayed Call Graph tab in the bottom drawer for the current session only
   so accidental navigation does not replace it.
@@ -191,7 +191,7 @@ a build target tag does not prove that a specific binary calls a function.
   Entry Path hop rows jump to the caller's **incoming call site**, aggregating multiple
   calls between the same caller and callee into one hop; press `o` or click `[N sites]`
   to preview and choose a specific call site.
-- **Confidence, route ordering, and limits:** `g p` / `:entry-path` runs one bounded
+- **Confidence, route ordering, and limits:** `gp` / `:entry-path` runs one bounded
   reverse search (up to 1,000 visited definitions, 12 hops, 24 distinct eligible callers
   per callee, 512 raw sites per callee, 20,000 path states, 512 candidates, and 32,768
   retained sites) and publishes up to 5 routes together. Unambiguous routes always rank
@@ -285,7 +285,7 @@ Linux and macOS.
 - Index cache: `$XDG_CACHE_HOME/srcscope/` (`~/.cache/srcscope/`;
   macOS: `~/Library/Caches/srcscope/`), one subdirectory per workspace. Safe to delete;
   it is rebuilt on demand, or run with `--reindex`.
-- Session (last position, bookmarks, jump history), trusted workspace roots
+- Session (last position, bookmarks, jump history, pinned entry points), trusted workspace roots
   (`trusted_workspaces.json`), and per-repository AI consent (`ai_consent.json`): in the
   state directory, `$XDG_STATE_HOME/srcscope/` (`~/.local/state/srcscope/`;
   macOS: `~/Library/Application Support/srcscope/`).

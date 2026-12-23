@@ -24,12 +24,55 @@ pub type Term = Terminal<CrosstermBackend<Stdout>>;
 
 /// Enables mouse reporting for button presses, releases, drags, and the wheel, in SGR
 /// encoding. Unlike crossterm's `EnableMouseCapture`, plain pointer motion (mode 1003)
-/// is not requested, so moving the mouse does not flood the input thread with events.
+/// is not requested during normal browsing, so moving the mouse does not flood the input
+/// thread with events.
 pub struct EnableMouse;
 
 impl crossterm::Command for EnableMouse {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
         f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> std::io::Result<()> {
+        crossterm::Command::execute_winapi(&crossterm::event::EnableMouseCapture)
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        false
+    }
+}
+
+/// Enables any-event pointer-motion reporting (DEC mode 1003) in addition to clicks,
+/// drags, and SGR encoding so hovering highlights items inside an open context menu.
+pub struct EnableMouseHover;
+
+impl crossterm::Command for EnableMouseHover {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h")
+    }
+
+    #[cfg(windows)]
+    fn execute_winapi(&self) -> std::io::Result<()> {
+        crossterm::Command::execute_winapi(&crossterm::event::EnableMouseCapture)
+    }
+
+    #[cfg(windows)]
+    fn is_ansi_code_supported(&self) -> bool {
+        false
+    }
+}
+
+/// Disables any-event pointer-motion reporting (mode 1003) and immediately re-enables
+/// button/drag/SGR reporting (1000/1002/1006), because xterm-compatible terminals treat
+/// modes 1000, 1002, and 1003 as mutually exclusive and clearing 1003 alone turns mouse
+/// tracking off completely.
+pub struct DisableMouseHover;
+
+impl crossterm::Command for DisableMouseHover {
+    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        f.write_str("\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h")
     }
 
     #[cfg(windows)]
@@ -75,8 +118,22 @@ pub fn leave_tui() {
 }
 
 /// Turns mouse reporting on or off while the viewer runs (`:mouse`).
+/// Always clears mode 1003 (`DisableMouseHover`) when enabling normal mouse reporting so
+/// all-motion hover tracking can never stay stuck on.
 pub fn set_mouse(on: bool) -> std::io::Result<()> {
-    if on { execute!(stdout(), EnableMouse) } else { execute!(stdout(), DisableMouseCapture) }
+    if on { execute!(stdout(), DisableMouseHover) } else { execute!(stdout(), DisableMouseCapture) }
+}
+
+/// Toggles pointer-hover tracking (mode 1003) dynamically for open context menus without
+/// losing button/drag tracking when hover tracking turns back off.
+pub fn set_mouse_hover(mouse_on: bool, hover_on: bool) -> std::io::Result<()> {
+    if !mouse_on {
+        execute!(stdout(), DisableMouseCapture)
+    } else if hover_on {
+        execute!(stdout(), EnableMouseHover)
+    } else {
+        execute!(stdout(), DisableMouseHover)
+    }
 }
 
 pub fn new_terminal() -> std::io::Result<Term> {
@@ -481,6 +538,25 @@ mod tests {
         crossterm::Command::write_ansi(&EnableMouse, &mut s).unwrap();
         assert_eq!(s, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
         assert!(!s.contains("1003"), "all-motion tracking floods the input thread");
+    }
+
+    #[test]
+    fn mouse_hover_enables_1003_and_disable_restores_button_and_drag_tracking() {
+        let mut on = String::new();
+        crossterm::Command::write_ansi(&EnableMouseHover, &mut on).unwrap();
+        assert_eq!(on, "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+
+        let mut off = String::new();
+        crossterm::Command::write_ansi(&DisableMouseHover, &mut off).unwrap();
+        assert_eq!(off, "\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        assert!(
+            off.find("1003l").unwrap() < off.find("1000h").unwrap(),
+            "1003l must precede re-enabling 1000/1002/1006 for xterm/tmux compatibility"
+        );
+
+        let mut full_off = String::new();
+        crossterm::Command::write_ansi(&DisableMouseCapture, &mut full_off).unwrap();
+        assert!(full_off.contains("1003l"), "leave_tui/DisableMouseCapture must also clear 1003: {full_off}");
     }
 
     #[test]

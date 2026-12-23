@@ -48,14 +48,16 @@ pub struct GraphCanvasState {
 #[derive(Clone, Debug)]
 pub enum PendingGraphIntent {
     /// Ordinary call graph / UML build or in-place adjustment (`d`, `+`/`-`, `o`, `n`, `f`).
-    Standard { keep_pin: bool, preserve_branch: Option<Vec<(String, String)>> },
+    /// When `preserve_live_pin` is true (in-place adjustments), commits keep the live `pane.pinned`
+    /// state rather than clobbering concurrent `p` toggles; when false (`gc`, `f`), commits
+    /// enforce unpinned.
+    Standard { preserve_live_pin: bool, preserve_branch: Option<Vec<(String, String)>> },
     /// Explicit Startup Flow (`Ctrl-g` / `:entry-flow`): pins the Call Graph tab on commit.
     StartupFlow,
-    /// Explicit Entry Path (`g p` / `:entry-path`).
+    /// Explicit Entry Path (`gp` / `:entry-path`).
     EntryPath,
-    /// Explicit `:graph-refresh` (`R`): rebuilds saved request without disturbing pin or root.
+    /// Explicit `:graph-refresh` (`R`): rebuilds saved request while preserving live `pane.pinned`.
     Refresh {
-        keep_pin: bool,
         preserve_branch: Option<Vec<(String, String)>>,
         preserve_route_keys: Option<Vec<DefKey>>,
         preserve_node_key: Option<DefKey>,
@@ -107,6 +109,8 @@ pub struct GraphPaneState {
     pub stale: bool,
     /// Content revision at which `graph` was built.
     pub built_rev: u64,
+    /// Monotonic generation incremented ONLY when `graph` commits in `handle_graph_loaded`.
+    pub graph_gen: u64,
     /// Monotonic ownership token invalidated on new requests, cancel, close, or pin protection.
     pub owner_token: u64,
     /// Pending worker job (committed atomically on success).
@@ -208,6 +212,7 @@ impl GraphPaneState {
             None => 0,
         };
         let route_changed = r_idx != self.active_route;
+        let focus_changed = self.canvas_focus != Some(step_idx);
         self.active_route = r_idx;
         self.canvas_focus = Some(step_idx);
         if route_changed {
@@ -217,6 +222,9 @@ impl GraphPaneState {
             } else {
                 self.projected_nodes.clear();
             }
+        } else if focus_changed {
+            self.canvas = None;
+            self.canvas_auto_center = true;
         }
     }
 
@@ -462,7 +470,7 @@ impl App {
             Tab::CallGraph,
             req,
             HashSet::new(),
-            PendingGraphIntent::Standard { keep_pin: false, preserve_branch: None },
+            PendingGraphIntent::Standard { preserve_live_pin: false, preserve_branch: None },
             None,
             true,
         );
@@ -509,7 +517,6 @@ impl App {
         lang: LanguageId,
         entries: Vec<EntryKey>,
         is_refresh: bool,
-        keep_pin: bool,
         preserve_route_keys: Option<Vec<DefKey>>,
         preserve_node_key: Option<DefKey>,
         existing_owner: Option<u64>,
@@ -517,7 +524,7 @@ impl App {
     ) {
         let req = GraphRequest::EntryPath { strict_target, rel_path, line, lang, entries };
         let intent = if is_refresh {
-            PendingGraphIntent::Refresh { keep_pin, preserve_branch: None, preserve_route_keys, preserve_node_key }
+            PendingGraphIntent::Refresh { preserve_branch: None, preserve_route_keys, preserve_node_key }
         } else {
             PendingGraphIntent::EntryPath
         };
@@ -535,7 +542,10 @@ impl App {
         if next {
             // Cancel any in-flight unpinned replacement so a late job cannot overwrite the pin.
             let should_cancel = self.drawer.call_graph.pending.as_ref().is_some_and(|p| {
-                matches!(p.intent, PendingGraphIntent::Standard { keep_pin: false, .. } | PendingGraphIntent::EntryPath)
+                matches!(
+                    p.intent,
+                    PendingGraphIntent::Standard { preserve_live_pin: false, .. } | PendingGraphIntent::EntryPath
+                )
             }) || self.entries.pending_path.as_ref().is_some_and(|pp| !pp.is_refresh);
             if should_cancel {
                 let _ = self.reserve_call_graph_owner();
@@ -573,7 +583,6 @@ impl App {
             if opts.root_expanded || expanded.contains(&0) { HashSet::from([0usize]) } else { HashSet::new() };
         let preserve_branch =
             self.drawer.call_graph.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
-        let keep_pin = self.drawer.call_graph.pinned;
         let req = GraphRequest::CallGraph {
             name,
             rel_path,
@@ -590,20 +599,47 @@ impl App {
             Tab::CallGraph,
             req,
             next_expanded,
-            PendingGraphIntent::Standard { keep_pin, preserve_branch },
+            PendingGraphIntent::Standard { preserve_live_pin: true, preserve_branch },
             None,
             false,
         );
     }
 
+    /// Resolves the target graph tab for `:graph-refresh` strictly to `Tab::CallGraph` or
+    /// `Tab::Uml` (never aliasing a non-graph drawer tab such as References/Grep/Commit).
+    pub(super) fn refresh_active_graph(&mut self) {
+        let overlay_tab = match self.overlay {
+            Some(Overlay::GraphCanvas(st)) => Some(st.tab),
+            _ => None,
+        };
+        let target = overlay_tab
+            .filter(|&t| matches!(t, Tab::CallGraph | Tab::Uml) && self.drawer.graph(t).request.is_some())
+            .or_else(|| match self.drawer.active() {
+                Tab::CallGraph if self.drawer.call_graph.request.is_some() => Some(Tab::CallGraph),
+                Tab::Uml if self.drawer.uml.request.is_some() => Some(Tab::Uml),
+                _ => self
+                    .drawer
+                    .last_graph_tab
+                    .filter(|&t| matches!(t, Tab::CallGraph | Tab::Uml) && self.drawer.graph(t).request.is_some())
+                    .or_else(|| self.drawer.call_graph.request.is_some().then_some(Tab::CallGraph))
+                    .or_else(|| self.drawer.uml.request.is_some().then_some(Tab::Uml)),
+            });
+        match target {
+            Some(tab) => self.refresh_graph(tab),
+            None => self.toast(Level::Info, "no graph to refresh".into()),
+        }
+    }
+
     /// Rebuilds the currently displayed graph using its saved request and options (`:graph-refresh` / `R`).
     /// Allowed while pinned; never substitutes the current cursor position.
     pub(super) fn refresh_graph(&mut self, tab: Tab) {
+        if !matches!(tab, Tab::CallGraph | Tab::Uml) {
+            return self.refresh_active_graph();
+        }
         let Some(req) = self.drawer.graph(tab).request.clone() else {
             return self.toast(Level::Info, "no graph to refresh".into());
         };
         if let GraphRequest::EntryPath { strict_target, rel_path, line, lang, .. } = req {
-            let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
             let (preserve_route_keys, preserve_node_key) = self.capture_entry_path_selection();
             // Prefer the resolved target's `DefKey` from the existing graph if `strict_target` was None.
             let resolved_target = strict_target.or_else(|| {
@@ -619,26 +655,19 @@ impl App {
                 rel_path,
                 line,
                 lang,
-                keep_pin,
                 preserve_route_keys,
                 preserve_node_key,
             );
             return;
         }
         let expanded = self.drawer.graph(tab).expanded.clone();
-        let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
         let preserve_branch =
             self.drawer.graph(tab).selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
         self.start_graph_with_intent(
             tab,
             req,
             expanded,
-            PendingGraphIntent::Refresh {
-                keep_pin,
-                preserve_branch,
-                preserve_route_keys: None,
-                preserve_node_key: None,
-            },
+            PendingGraphIntent::Refresh { preserve_branch, preserve_route_keys: None, preserve_node_key: None },
             None,
             false,
         );
@@ -768,12 +797,11 @@ impl App {
 
     pub(super) fn start_graph(&mut self, tab: Tab, request: GraphRequest) {
         let expanded = self.drawer.graph(tab).expanded.clone();
-        let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
         self.start_graph_with_intent(
             tab,
             request,
             expanded,
-            PendingGraphIntent::Standard { keep_pin, preserve_branch: None },
+            PendingGraphIntent::Standard { preserve_live_pin: false, preserve_branch: None },
             None,
             true,
         );
@@ -887,7 +915,7 @@ impl App {
             && pane.pinned
             && matches!(
                 job.intent,
-                PendingGraphIntent::Standard { keep_pin: false, .. } | PendingGraphIntent::EntryPath
+                PendingGraphIntent::Standard { preserve_live_pin: false, .. } | PendingGraphIntent::EntryPath
             )
         {
             return;
@@ -899,16 +927,15 @@ impl App {
                 let (new_pin, preserve_branch, preserve_route, preserve_node, reset_sel_to_root) = match &job.intent {
                     PendingGraphIntent::StartupFlow => (true, None, None, None, true),
                     PendingGraphIntent::EntryPath => (false, None, None, None, true),
-                    PendingGraphIntent::Standard { keep_pin, preserve_branch } => {
-                        (*keep_pin && tab == Tab::CallGraph, preserve_branch.clone(), None, None, false)
-                    }
-                    PendingGraphIntent::Refresh {
-                        keep_pin,
-                        preserve_branch,
-                        preserve_route_keys,
-                        preserve_node_key,
-                    } => (
-                        *keep_pin && tab == Tab::CallGraph,
+                    PendingGraphIntent::Standard { preserve_live_pin, preserve_branch } => (
+                        *preserve_live_pin && tab == Tab::CallGraph && pane.pinned,
+                        preserve_branch.clone(),
+                        None,
+                        None,
+                        false,
+                    ),
+                    PendingGraphIntent::Refresh { preserve_branch, preserve_route_keys, preserve_node_key } => (
+                        tab == Tab::CallGraph && pane.pinned,
                         preserve_branch.clone(),
                         preserve_route_keys.clone(),
                         preserve_node_key.clone(),
@@ -932,6 +959,8 @@ impl App {
                 pane.expanded = job.expanded;
                 pane.pinned = new_pin;
                 pane.built_rev = content_rev;
+                pane.graph_gen = pane.graph_gen.wrapping_add(1);
+                pane.jump_req = pane.jump_req.wrapping_add(1);
                 pane.stale = content_rev != self.index_content_rev;
                 pane.here = None;
                 pane.last_jump = None;
@@ -1065,6 +1094,9 @@ impl App {
             let Some(buf) = self.code.buf.clone() else {
                 return self.toast(Level::Info, "no file open".into());
             };
+            if self.is_markdown_preview() {
+                return self.toast(Level::Info, "switch to raw view (Space M) for this action".into());
+            }
             if self.index.is_none() {
                 return self.toast(Level::Warn, "index is not available for graphs".into());
             }
@@ -1109,6 +1141,8 @@ impl App {
     }
 
     pub(super) fn close_graph_canvas(&mut self, state: GraphCanvasState) {
+        let pane = self.drawer.graph_mut(state.tab);
+        pane.jump_req = pane.jump_req.wrapping_add(1);
         self.restore_drawer_after_canvas(state.prior_drawer);
         self.focus =
             if state.prior_focus == Focus::Drawer && !self.layout.drawer { Focus::Code } else { state.prior_focus };
@@ -1216,26 +1250,19 @@ impl App {
                 from_overlay,
             );
         }
-        let (target, def_key, expected_focus) = {
+        let (target, validation, expected_focus) = {
             let pane = self.drawer.graph(tab);
             let Some(fid) = pane.canvas_focus else { return false };
-            let Some(node) = pane.graph.as_ref().and_then(|g| g.nodes.get(fid)) else { return false };
+            let Some(g) = &pane.graph else { return false };
+            let Some(node) = g.nodes.get(fid) else { return false };
             if !node.candidates.is_empty() {
                 self.toast(Level::Info, "ambiguous node — switch to tree (v) and press o to choose".into());
                 return false;
             }
             let Some(t) = node.target.clone() else { return false };
-            (t, node.def_key(), Some(fid))
+            (t, node_def_validation(g, node), Some(fid))
         };
-        self.execute_graph_jump(
-            tab,
-            target,
-            JumpValidationKind::Definition(def_key),
-            focus_code,
-            expected_focus,
-            None,
-            from_overlay,
-        )
+        self.execute_graph_jump(tab, target, validation, focus_code, expected_focus, None, from_overlay)
     }
 
     pub(super) fn graph_recenter_active(&mut self, tab: Tab, full_screen: bool) {
@@ -1334,7 +1361,7 @@ impl App {
         hop_idx: usize,
         prior_canvas: Option<GraphCanvasState>,
     ) {
-        let (title, items, active_site, owner_token, graph_req) = {
+        let (title, items, active_site, owner_token, graph_req, graph_gen) = {
             let pane = &self.drawer.call_graph;
             let Some(g) = &pane.graph else { return };
             let Some(ep) = &g.entry_paths else { return };
@@ -1388,10 +1415,17 @@ impl App {
                     }
                 })
                 .collect();
-            (title, items, chosen.min(hop.sites.len().saturating_sub(1)), pane.owner_token, pane.req)
+            (title, items, chosen.min(hop.sites.len().saturating_sub(1)), pane.owner_token, pane.req, pane.graph_gen)
         };
-        let ctx =
-            CallSitePickerCtx { owner_token, graph_req, route_idx, hop_idx, prior_canvas, prior_focus: self.focus };
+        let ctx = CallSitePickerCtx {
+            owner_token,
+            graph_req,
+            graph_gen,
+            route_idx,
+            hop_idx,
+            prior_canvas,
+            prior_focus: self.focus,
+        };
         self.overlay = Some(Overlay::Picker(Picker {
             kind: PickerKind::CallSites,
             title,
@@ -1415,7 +1449,7 @@ impl App {
         let Some(site_idx) = item.site_idx else { return };
         let valid_target = {
             let pane = &self.drawer.call_graph;
-            if pane.owner_token != ctx.owner_token || pane.req != ctx.graph_req {
+            if pane.owner_token != ctx.owner_token || pane.req != ctx.graph_req || pane.graph_gen != ctx.graph_gen {
                 None
             } else {
                 pane.graph.as_ref().and_then(|g| {
@@ -1461,12 +1495,9 @@ impl App {
             Some((ctx.route_idx, ctx.hop_idx, site_idx)),
             ctx.prior_canvas,
         );
-        if !jumped
-            && self.drawer.call_graph.stale
-            && let Some(c) = ctx.prior_canvas
-        {
-            // While stale revalidation runs asynchronously, restore the prior canvas overlay
-            // until validation completes (which will close it on success).
+        if !jumped && let Some(c) = ctx.prior_canvas {
+            // Restore the prior canvas overlay both while stale revalidation runs
+            // asynchronously and if a synchronous jump failed (e.g. file deleted on disk).
             self.overlay = Some(Overlay::GraphCanvas(c));
         }
         self.dirty = true;
@@ -1528,7 +1559,6 @@ impl App {
         }
         let next_expanded =
             if opts.root_expanded || expanded.contains(&0) { HashSet::from([0usize]) } else { HashSet::new() };
-        let keep_pin = self.drawer.call_graph.pinned;
         let req = GraphRequest::CallGraph {
             name,
             rel_path,
@@ -1546,7 +1576,7 @@ impl App {
             req,
             next_expanded,
             PendingGraphIntent::Standard {
-                keep_pin,
+                preserve_live_pin: true,
                 preserve_branch: (!branch_path.is_empty()).then_some(branch_path),
             },
             None,
@@ -1568,7 +1598,6 @@ impl App {
             self.drawer.call_graph.request.clone()
         {
             let next_expanded = if opts.root_expanded { HashSet::from([0usize]) } else { HashSet::new() };
-            let keep_pin = self.drawer.call_graph.pinned;
             let preserve_branch =
                 self.drawer.call_graph.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
             self.start_graph_with_intent(
@@ -1586,7 +1615,7 @@ impl App {
                     opts,
                 },
                 next_expanded,
-                PendingGraphIntent::Standard { keep_pin, preserve_branch },
+                PendingGraphIntent::Standard { preserve_live_pin: true, preserve_branch },
                 None,
                 false,
             );
@@ -1652,8 +1681,14 @@ impl App {
                     (row, JumpValidationKind::Definition(def), None)
                 }
             } else {
-                let def = row.focus_node.and_then(|nid| pane.graph.as_ref()?.nodes.get(nid)).and_then(|n| n.def_key());
-                (row, JumpValidationKind::Definition(def), None)
+                let val = row
+                    .focus_node
+                    .and_then(|nid| {
+                        let g = pane.graph.as_ref()?;
+                        Some(node_def_validation(g, g.nodes.get(nid)?))
+                    })
+                    .unwrap_or(JumpValidationKind::Definition(None));
+                (row, val, None)
             }
         };
         if matches!(row.kind, RowKind::More | RowKind::Ambiguous) {
@@ -1730,6 +1765,13 @@ impl App {
         result: Result<(PathBuf, usize, usize), String>,
     ) {
         if expected_content_rev != self.index_content_rev {
+            return;
+        }
+        let context_ok = match from_overlay {
+            Some(_) => matches!(self.overlay, Some(Overlay::GraphCanvas(cur)) if cur.tab == tab),
+            None => self.overlay.is_none() && self.layout.drawer && self.drawer.active() == tab,
+        };
+        if !context_ok {
             return;
         }
         let matches_state = {
@@ -1901,7 +1943,7 @@ impl App {
             self.dirty = true;
             return;
         }
-        let (next_req, next_expanded, keep_pin, preserve_branch) = {
+        let (next_req, next_expanded, preserve_branch) = {
             let pane = self.drawer.graph(tab);
             let mut next_exp = pane.expanded.clone();
             next_exp.insert(nid);
@@ -1917,14 +1959,14 @@ impl App {
                 }
             }
             let branch = pane.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
-            (req, next_exp, tab == Tab::CallGraph && pane.pinned, branch)
+            (req, next_exp, branch)
         };
         if let Some(req) = next_req {
             self.start_graph_with_intent(
                 tab,
                 req,
                 next_expanded,
-                PendingGraphIntent::Standard { keep_pin, preserve_branch },
+                PendingGraphIntent::Standard { preserve_live_pin: true, preserve_branch },
                 None,
                 false,
             );
@@ -1983,7 +2025,7 @@ impl App {
             tab,
             req,
             HashSet::new(),
-            PendingGraphIntent::Standard { keep_pin: false, preserve_branch: None },
+            PendingGraphIntent::Standard { preserve_live_pin: false, preserve_branch: None },
             None,
             false,
         );
@@ -2155,24 +2197,32 @@ impl App {
                 p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('d'), true) => {
-                let p = self.drawer.graph_mut(tab);
-                p.sel = (p.sel + page.max(1) / 2).min(n.saturating_sub(1));
-                p.sync_active_route_from_tree_sel();
+                if !in_canvas {
+                    let p = self.drawer.graph_mut(tab);
+                    p.sel = (p.sel + page.max(1) / 2).min(n.saturating_sub(1));
+                    p.sync_active_route_from_tree_sel();
+                }
             }
             (KeyCode::Char('u'), true) => {
-                let p = self.drawer.graph_mut(tab);
-                p.sel = p.sel.saturating_sub(page.max(1) / 2);
-                p.sync_active_route_from_tree_sel();
+                if !in_canvas {
+                    let p = self.drawer.graph_mut(tab);
+                    p.sel = p.sel.saturating_sub(page.max(1) / 2);
+                    p.sync_active_route_from_tree_sel();
+                }
             }
             (KeyCode::Char('g'), false) => {
-                let p = self.drawer.graph_mut(tab);
-                p.sel = 0;
-                p.sync_active_route_from_tree_sel();
+                if !in_canvas {
+                    let p = self.drawer.graph_mut(tab);
+                    p.sel = 0;
+                    p.sync_active_route_from_tree_sel();
+                }
             }
             (KeyCode::Char('G'), false) => {
-                let p = self.drawer.graph_mut(tab);
-                p.sel = n.saturating_sub(1);
-                p.sync_active_route_from_tree_sel();
+                if !in_canvas {
+                    let p = self.drawer.graph_mut(tab);
+                    p.sel = n.saturating_sub(1);
+                    p.sync_active_route_from_tree_sel();
+                }
             }
             (KeyCode::Char(','), false) if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() => {
                 self.select_entry_route(-1);
@@ -2238,14 +2288,13 @@ impl App {
         } else {
             HashSet::new()
         };
-        let keep_pin = tab == Tab::CallGraph && self.drawer.call_graph.pinned;
         let preserve_branch =
             self.drawer.graph(tab).selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
         self.start_graph_with_intent(
             tab,
             req,
             next_expanded,
-            PendingGraphIntent::Standard { keep_pin, preserve_branch },
+            PendingGraphIntent::Standard { preserve_live_pin: true, preserve_branch },
             None,
             false,
         );
@@ -2274,7 +2323,7 @@ impl App {
 
     pub(super) fn yank_all_routes(&mut self, fmt: ExportFormat) {
         if !self.drawer.call_graph.is_entry_path() {
-            return self.toast(Level::Info, "no entry path open — press g p or :entry-path first".into());
+            return self.toast(Level::Info, "no entry path open — press gp or :entry-path first".into());
         }
         let Some(text) = self.render_graph_for_export(Tab::CallGraph, fmt, true) else {
             return self.toast(Level::Info, "no entry path to copy".into());
@@ -2314,7 +2363,7 @@ impl App {
         };
         let Some(tab) = active_tab else {
             let msg = if all_routes {
-                "no entry path open — press g p or :entry-path first"
+                "no entry path open — press gp or :entry-path first"
             } else {
                 "no graph open — press gc, gu, or Space g first"
             };
@@ -2410,6 +2459,7 @@ fn resolve_request_target(
 #[derive(Clone, Debug)]
 enum JumpValidationKind {
     Definition(Option<DefKey>),
+    LspDefinition(DefKey),
     CallSite {
         caller: Option<DefKey>,
         callee_name: String,
@@ -2417,6 +2467,13 @@ enum JumpValidationKind {
         qualifier: Option<String>,
         lang: LanguageId,
     },
+}
+
+fn node_def_validation(g: &Graph, node: &model::GraphNode) -> JumpValidationKind {
+    match (g.exact_server.is_some(), node.def_key()) {
+        (true, Some(def)) => JumpValidationKind::LspDefinition(def),
+        (_, def) => JumpValidationKind::Definition(def),
+    }
 }
 
 fn entry_head_validation(g: &Graph, route: &model::EntryRoute, head: &model::GraphNode) -> JumpValidationKind {
@@ -2511,6 +2568,39 @@ fn revalidate_jump_target(
                 Ok((canon, def.line as usize, def.col as usize))
             } else {
                 Err(format!("'{}' at {}:{} moved or disappeared", def.name, def.rel_path, def.line + 1))
+            }
+        }
+        JumpValidationKind::LspDefinition(def) => {
+            let lang = match languages::detect(Path::new(&def.rel_path), &bytes) {
+                LanguageId::PlainText => def.lang,
+                detected => detected,
+            };
+            if lang == LanguageId::Assembly || lang.has_tree_sitter() {
+                let extracted = extract_for_revalidation(lang, &bytes, &def.rel_path, &def.name, macro_rules)?;
+                // LSP servers format `qualified_name`, `kind`, and `col` differently from
+                // tree-sitter (and may include qualifiers or signatures in `name`), so match
+                // any extracted symbol on `def.line` whose name corresponds to `def.name`.
+                let base_name = def.name.split('(').next().unwrap_or(&def.name);
+                let short_name = base_name.rsplit([':', '.']).next().unwrap_or(base_name);
+                let matched = extracted.symbols.iter().any(|s| {
+                    (s.line == def.line || s.start_line == def.line)
+                        && (s.name == def.name
+                            || s.qualified_name == def.name
+                            || s.name == short_name
+                            || s.qualified_name == base_name)
+                });
+                if matched {
+                    Ok((canon, target.line as usize, target.col as usize))
+                } else {
+                    Err(format!("'{}' at {}:{} moved or disappeared", def.name, def.rel_path, def.line + 1))
+                }
+            } else {
+                let line_count = bytes.split(|&b| b == b'\n').count();
+                if (target.line as usize) < line_count {
+                    Ok((canon, target.line as usize, target.col as usize))
+                } else {
+                    Err(format!("{}:{} no longer exists", target.rel_path, target.line + 1))
+                }
             }
         }
         JumpValidationKind::CallSite { caller, callee_name, edge_kind, qualifier, lang } => {

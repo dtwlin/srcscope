@@ -179,7 +179,7 @@ impl App {
             "entry-flow" => self.entry_flow_command(),
             "entry-path" => self.open_entry_path(),
             "graph-pin" => self.toggle_graph_pin(),
-            "graph-refresh" => self.refresh_graph(self.drawer.active()),
+            "graph-refresh" => self.refresh_active_graph(),
             "" => {}
             _ => self.toast(Level::Warn, format!("unknown command :{name}")),
         }

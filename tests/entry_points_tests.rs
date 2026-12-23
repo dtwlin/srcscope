@@ -108,17 +108,31 @@ impl Harness {
     }
 
     fn render(&mut self) -> String {
-        let mut term = Terminal::new(TestBackend::new(W, H)).unwrap();
+        self.render_size(W, H)
+    }
+
+    fn render_size(&mut self, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| render::draw(f, &mut self.app)).unwrap();
         let buf = term.backend().buffer();
         let mut out = String::new();
-        for y in 0..H {
-            for x in 0..W {
+        for y in 0..h {
+            for x in 0..w {
                 out.push_str(buf[(x, y)].symbol());
             }
             out.push('\n');
         }
         out
+    }
+
+    fn settle(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if let Ok(ev) = self.rx.recv_timeout(Duration::from_millis(10)) {
+                self.app.handle_event(ev);
+            }
+            self.app.tick();
+        }
     }
 
     fn open_entries_and_wait(&mut self) -> Vec<EntryPoint> {
@@ -861,9 +875,9 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
     assert_eq!(h.app.drawer.call_graph.active_route, 0);
 
     // Render narrow 60-col screen to confirm `Route 1/5` selector and `[3 sites (o)]` badge appear.
-    let screen = h.render();
-    assert!(screen.contains("Route 1/5"), "route selector must render:\n{screen}");
-    assert!(screen.contains("[3 sites (o)]"), "multi-site hop badge must render:\n{screen}");
+    let screen = h.render_size(60, 24);
+    assert!(screen.contains("Route 1/5"), "route selector must render at 60 cols:\n{screen}");
+    assert!(screen.contains("[3 sites (o)]"), "multi-site hop badge must render at 60 cols:\n{screen}");
 
     // Switching routes with `.` and `,` (and clickable arrows) never jumps code!
     let code_line_before = h.app.code.cur.line;
@@ -873,7 +887,7 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
     assert_eq!(h.app.code.cur.line, code_line_before, "switching routes must never jump code");
     assert_eq!(h.app.code.buf.as_ref().unwrap().path, code_path_before);
 
-    // Click the clickable `‹` arrow region to go back to Route 1/5.
+    // Click the clickable `‹` and `›` arrow regions to step routes.
     let _ = h.render();
     let prev_rect = h
         .app
@@ -890,6 +904,24 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(h.app.drawer.call_graph.active_route, 0);
+    let _ = h.render();
+    let next_rect = h
+        .app
+        .hits
+        .iter()
+        .rev()
+        .find(|r| matches!(r.target, HitTarget::GraphRouteNext { full_screen: false }))
+        .expect("clickable next route arrow")
+        .rect;
+    h.app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: next_rect.x,
+        row: next_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(h.app.drawer.call_graph.active_route, 1);
+    h.key(KeyCode::Char(','));
+    assert_eq!(h.app.drawer.call_graph.active_route, 0);
 
     // Open full-screen `Space G` 2D Canvas: must render ONLY the single active route (<= 13 cards,
     // including `deep_target`, and ZERO nodes from other routes).
@@ -903,6 +935,15 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
         h.app.drawer.call_graph.graph.as_ref().unwrap().entry_paths.as_ref().unwrap().routes[0].node_ids.len();
     assert_eq!(lay.boxes.len(), route0_len, "2D canvas must show exactly the 1 active complete route");
     assert_eq!(lay.omitted_nodes, 0, "destination must never be omitted");
+    // Entry Path Tree-to-Canvas same-route focus change must invalidate & rebuild the canvas focus box.
+    let focus_before = h.app.drawer.call_graph.canvas_focus;
+    h.key(KeyCode::Char('v'));
+    h.key(KeyCode::Char('j'));
+    assert_eq!(h.app.drawer.call_graph.active_route, 0);
+    assert_ne!(h.app.drawer.call_graph.canvas_focus, focus_before);
+    assert!(h.app.drawer.call_graph.canvas.is_none(), "same-route tree move must invalidate stale canvas");
+    h.key(KeyCode::Char('v'));
+    assert!(h.app.drawer.call_graph.canvas.is_some(), "canvas must rebuild with updated focus");
     // Switch route inside full-screen `Space G` via `.` and back via `,`.
     h.key(KeyCode::Char('.'));
     assert_eq!(h.app.drawer.call_graph.active_route, 1);
@@ -926,6 +967,22 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
     h.key(KeyCode::Char('s'));
     assert_eq!(h.app.code.cur.line, 7, "default site jump must visit first site in source order");
 
+    // Verify Drawer Canvas mode ignores G/g/Ctrl-d/Ctrl-u without switching routes or stealing focus.
+    h.app.layout.drawer_height = 20;
+    let _ = h.render_size(W, 44);
+    h.key(KeyCode::Char('v'));
+    assert!(h.app.graph_is_canvas_active(Tab::CallGraph, false));
+    h.key(KeyCode::Char('G'));
+    h.key(KeyCode::Char('g'));
+    h.ctrl('d');
+    h.ctrl('u');
+    assert_eq!(h.app.drawer.call_graph.active_route, 0, "G/g/Ctrl-d/Ctrl-u in Drawer Canvas must not switch routes");
+    assert_eq!(h.app.focus, Focus::Drawer, "G/g/Ctrl-d/Ctrl-u in Drawer Canvas must not steal focus to Code");
+    h.key(KeyCode::Char('v'));
+    h.app.layout.drawer_height = 12;
+    h.app.drawer.call_graph.sel = hop_row;
+    h.app.drawer.call_graph.sync_active_route_from_tree_sel();
+
     // Open call-site chooser via `o`, verify preview & 3 items, cancel with `Esc` without jumping!
     h.key(KeyCode::Char('o'));
     assert!(
@@ -936,6 +993,56 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
     h.key(KeyCode::Esc);
     assert!(h.app.overlay.is_none());
     assert_eq!(h.app.code.cur.line, 7, "Esc from call-site chooser must not jump");
+
+    // Verify Entry Path right-click menu omits Expand/Direction/Noise and puts Close drawer last,
+    // and verify wheel over `[3 sites (o)]` scrolls the drawer list.
+    let _ = h.render();
+    let badge_rect = h
+        .app
+        .hits
+        .iter()
+        .rev()
+        .find(|r| matches!(r.target, HitTarget::GraphHopSites { route_idx: 0, .. }))
+        .expect("clickable site badge")
+        .rect;
+    h.app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: badge_rect.x,
+        row: badge_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    match &h.app.overlay {
+        Some(Overlay::ContextMenu(m)) => {
+            let labels: Vec<&str> = m
+                .entries
+                .iter()
+                .filter_map(|e| match e {
+                    srcscope::tui::app::MenuEntry::Item { label, .. } => Some(*label),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(labels.last().copied(), Some("Close drawer"), "Close drawer must be last: {labels:?}");
+            assert!(!labels.contains(&"Expand node"), "Entry Path must omit Expand node: {labels:?}");
+            assert!(!labels.contains(&"Cycle direction"), "Entry Path must omit Cycle direction: {labels:?}");
+            assert!(
+                !labels.iter().any(|l| l.contains("utility noise")),
+                "Entry Path must omit utility noise: {labels:?}"
+            );
+            assert!(labels.contains(&"Choose call site"), "multi-site hop must offer Choose call site: {labels:?}");
+        }
+        _ => panic!("expected Entry Path context menu"),
+    }
+    h.key(KeyCode::Esc);
+    let sel_before_wheel = h.app.drawer.call_graph.sel;
+    h.app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: badge_rect.x,
+        row: badge_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_ne!(h.app.drawer.call_graph.sel, sel_before_wheel, "wheel over GraphHopSites must scroll drawer");
+    h.app.drawer.call_graph.sel = hop_row;
+    h.app.drawer.call_graph.sync_active_route_from_tree_sel();
 
     // Click `[3 sites (o)]` badge to open chooser, pick the 3rd site (line 9), verify jump & persistence!
     let _ = h.render();
@@ -1018,6 +1125,24 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
     let written = std::fs::read_to_string(&all_export_path).expect("all_routes.mmd written after confirmation");
     assert!(written.contains("r1_n0") && written.contains("r5_n0"), "{written}");
 
+    // Overwriting an existing file without `!` fails after confirmation; `:export-routes!` succeeds.
+    h.command(&format!("export-routes mermaid {}", all_export_path.display()));
+    assert!(matches!(&h.app.overlay, Some(Overlay::ConfirmExport(_))));
+    h.key(KeyCode::Char('y'));
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("exists")),
+        "export-routes without ! must refuse overwrite: {:?}",
+        h.app.toast.as_ref().map(|t| &t.text)
+    );
+    h.command(&format!("export-routes! mermaid {}", all_export_path.display()));
+    assert!(matches!(&h.app.overlay, Some(Overlay::ConfirmExport(_))));
+    h.key(KeyCode::Char('y'));
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("wrote")),
+        "export-routes! must overwrite existing file: {:?}",
+        h.app.toast.as_ref().map(|t| &t.text)
+    );
+
     // `[` and `]` drawer tab shortcuts stay unchanged.
     h.app.focus = Focus::Drawer;
     h.key(KeyCode::Char(']'));
@@ -1097,4 +1222,329 @@ fn entry_path_ownership_waits_for_index_and_respects_pin_and_cancel() {
     h.app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
     assert!(!h.app.drawer.call_graph.busy);
     h.app.shutdown();
+}
+
+#[test]
+fn graph_refresh_from_non_graph_tab_and_concurrent_pin_toggle() {
+    use srcscope::tui::app::{Focus, Tab};
+
+    let (ws, root) = make_startup_flow_workspace();
+    let mut h = Harness::open(ws, root.clone(), "src/main.c");
+
+    // 1. Open pinned Startup Flow on `main`, switch drawer to References, run `:graph-refresh`:
+    // pin must remain intact and Call Graph must refresh cleanly.
+    h.app.open_path(&root.join("src/main.c"), Some(srcscope::tui::view::Cursor::new(22, 4)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.command("entry-flow");
+    assert!(h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 15));
+    assert!(h.app.drawer.call_graph.pinned);
+    h.app.drawer.tab = Some(Tab::References);
+    h.app.drawer.call_graph.stale = true;
+    h.command("graph-refresh");
+    assert!(h.pump(|a| !a.drawer.call_graph.busy && !a.drawer.call_graph.stale, 15));
+    assert!(h.app.drawer.call_graph.pinned, ":graph-refresh from References must not unpin Call Graph");
+
+    // 2. Concurrent `p` pin while unpinned refresh is in flight must stay pinned on commit.
+    h.app.drawer.tab = Some(Tab::CallGraph);
+    h.app.focus = Focus::Drawer;
+    h.key(KeyCode::Char('p'));
+    assert!(!h.app.drawer.call_graph.pinned);
+    h.key(KeyCode::Char('R'));
+    assert!(h.app.drawer.call_graph.busy);
+    h.key(KeyCode::Char('p'));
+    assert!(h.app.drawer.call_graph.pinned);
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(h.app.drawer.call_graph.pinned, "concurrent pin during R refresh must not be clobbered");
+
+    // 3. Concurrent `p` unpin while pinned refresh or noise toggle is in flight must stay unpinned.
+    h.key(KeyCode::Char('R'));
+    assert!(h.app.drawer.call_graph.busy);
+    h.key(KeyCode::Char('p'));
+    assert!(!h.app.drawer.call_graph.pinned);
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(!h.app.drawer.call_graph.pinned, "concurrent unpin during R refresh must not be clobbered");
+
+    h.key(KeyCode::Char('p'));
+    assert!(h.app.drawer.call_graph.pinned);
+    h.key(KeyCode::Char('n'));
+    assert!(h.app.drawer.call_graph.busy);
+    h.key(KeyCode::Char('p'));
+    assert!(!h.app.drawer.call_graph.pinned);
+    assert!(h.pump(|a| !a.drawer.call_graph.busy, 15));
+    assert!(!h.app.drawer.call_graph.pinned, "concurrent unpin during noise toggle must not be clobbered");
+    h.app.shutdown();
+
+    // 4. UML-only workspace: `:graph-refresh` from References must refresh UML instead of failing.
+    let ws2 = tempfile::tempdir().unwrap();
+    let root2 = ws2.path().canonicalize().unwrap();
+    write(&root2, ".git/HEAD", "ref: refs/heads/main\n");
+    write(&root2, "src/types.rs", "pub struct Engine { pub speed: u32 }\n");
+    let mut h2 = Harness::open(ws2, root2.clone(), "src/types.rs");
+    h2.app.open_path(&root2.join("src/types.rs"), Some(srcscope::tui::view::Cursor::new(0, 12)), false);
+    assert!(h2.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h2.keys("gu");
+    assert!(h2.pump(|a| !a.drawer.uml.busy && a.drawer.uml.graph.is_some(), 15));
+    h2.app.drawer.tab = Some(Tab::References);
+    h2.app.drawer.uml.stale = true;
+    h2.command("graph-refresh");
+    assert!(h2.pump(|a| !a.drawer.uml.busy && !a.drawer.uml.stale, 15), ":graph-refresh must refresh UML");
+    h2.app.shutdown();
+}
+
+#[test]
+fn space_g_call_sites_sync_failure_restore_stale_refresh_rejection_and_async_jump_guards() {
+    use srcscope::tui::app::Focus;
+
+    let (ws, root) = make_entry_path_workspace();
+    let mut h = Harness::open(ws, root.clone(), "src/routes.c");
+
+    h.app.open_path(&root.join("src/routes.c"), Some(srcscope::tui::view::Cursor::new(15, 5)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.command("entry-pin");
+
+    h.app.open_path(&root.join("src/routes.c"), Some(srcscope::tui::view::Cursor::new(1, 4)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.keys("gp");
+    assert!(h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.is_entry_path(), 15));
+
+    // Open full-screen `Space G` and cycle Tab to the multi-site hop (`hop_a -> shared_tail`).
+    h.app.focus = Focus::Code;
+    h.key(KeyCode::Char(' '));
+    h.key(KeyCode::Char('G'));
+    assert!(matches!(h.app.overlay, Some(Overlay::GraphCanvas(_))));
+    let _ = h.render();
+    let mut found_multi = false;
+    for _ in 0..8 {
+        if h.app.drawer.call_graph.active_entry_hop_has_multiple_sites(true) {
+            found_multi = true;
+            break;
+        }
+        h.key(KeyCode::Tab);
+    }
+    assert!(found_multi, "expected multi-site hop card in Space G");
+
+    // 1. Open CallSites from Space G and Esc restores Space G cleanly.
+    h.key(KeyCode::Char('o'));
+    assert!(matches!(
+        &h.app.overlay,
+        Some(Overlay::Picker(p))
+            if p.kind == PickerKind::CallSites
+                && p.call_site_ctx.as_ref().is_some_and(|c| c.prior_canvas.is_some())
+    ));
+    h.key(KeyCode::Esc);
+    assert!(matches!(h.app.overlay, Some(Overlay::GraphCanvas(_))));
+
+    // 2. Stale CallSites picker opened during an in-flight Entry Path refresh (`R` -> `o` before
+    // refresh commits) must be rejected by monotonic `graph_gen` once the refreshed graph commits.
+    let gen_before = h.app.drawer.call_graph.graph_gen;
+    h.key(KeyCode::Char('R'));
+    assert!(h.app.drawer.call_graph.busy);
+    h.key(KeyCode::Char('o'));
+    assert!(matches!(&h.app.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::CallSites));
+    assert!(
+        h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph_gen > gen_before, 15),
+        "refreshed Entry Path did not commit and advance graph_gen"
+    );
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    assert!(
+        matches!(h.app.overlay, Some(Overlay::GraphCanvas(_))),
+        "stale CallSites rejection must restore Space G overlay"
+    );
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("entry path changed")),
+        "stale CallSites pick must report entry path changed: {:?}",
+        h.app.toast.as_ref().map(|t| &t.text)
+    );
+    assert!(h.app.drawer.call_graph.chosen_sites.is_empty(), "rejected stale pick must not mutate chosen_sites");
+
+    // 3. Synchronous jump failure from Space G CallSites (deleted file on non-stale graph)
+    // must restore Space G instead of dropping the overlay.
+    let _ = h.render();
+    for _ in 0..8 {
+        if h.app.drawer.call_graph.active_entry_hop_has_multiple_sites(true) {
+            break;
+        }
+        h.key(KeyCode::Tab);
+    }
+    assert!(h.app.drawer.call_graph.active_entry_hop_has_multiple_sites(true));
+    assert!(!h.app.drawer.call_graph.stale);
+    let routes_path = root.join("src/routes.c");
+    let saved_routes = std::fs::read_to_string(&routes_path).unwrap();
+    std::fs::remove_file(&routes_path).unwrap();
+    h.key(KeyCode::Char('o'));
+    assert!(matches!(&h.app.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::CallSites));
+    h.key(KeyCode::Enter);
+    assert!(
+        matches!(h.app.overlay, Some(Overlay::GraphCanvas(_))),
+        "sync jump failure from Space G CallSites must restore Space G overlay"
+    );
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("cannot open")),
+        "expected missing-file toast: {:?}",
+        h.app.toast.as_ref().map(|t| &t.text)
+    );
+
+    // 4. Async `GraphJumpValidated` started from Space G must NOT clobber an unrelated overlay
+    // or jump after closing Space G.
+    std::fs::write(&routes_path, saved_routes).unwrap();
+    h.app.drawer.call_graph.stale = true;
+    let line_before = h.app.code.cur.line;
+    h.key(KeyCode::Enter); // spawns async GraphJumpValidated with from_overlay = Some(...)
+    h.key(KeyCode::Esc); // closes Space G (bumping jump_req)
+    h.key(KeyCode::F(1)); // opens unrelated Help overlay
+    assert!(matches!(h.app.overlay, Some(Overlay::Help { .. })));
+    h.settle();
+    assert!(
+        matches!(h.app.overlay, Some(Overlay::Help { .. })),
+        "late GraphJumpValidated must not dismiss unrelated Help overlay"
+    );
+    assert_eq!(h.app.code.cur.line, line_before, "cancelled Space G jump must not move cursor");
+    h.app.shutdown();
+}
+
+#[test]
+fn entry_pin_unpin_confinement_line_shift_qualifier_and_stale_entry_path() {
+    use srcscope::session::MAX_PINNED_ENTRIES;
+
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    write(&root, ".git/HEAD", "ref: refs/heads/main\n");
+    write(
+        &root,
+        "src/app.cpp",
+        "struct A {\n\
+             void run() {}\n\
+         };\n\
+         struct B {\n\
+             void run() {}\n\
+         };\n\
+         void leaf() {}\n\
+         void helper() { leaf(); }\n\
+         int main() { helper(); return 0; }\n",
+    );
+    let mut h = Harness::open(ws, root.clone(), "src/app.cpp");
+
+    // 1. Pin `A::run` (line 1); `:entry-unpin` on `B::run` (line 4) must NOT unpin `A::run`.
+    h.app.open_path(&root.join("src/app.cpp"), Some(srcscope::tui::view::Cursor::new(1, 9)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.command("entry-pin");
+    assert_eq!(h.app.entries.pins.len(), 1);
+    assert_eq!(h.app.entries.pins[0].qualified_name, "A::run");
+    assert!(h.app.is_current_entry_pinned());
+
+    h.app.open_path(&root.join("src/app.cpp"), Some(srcscope::tui::view::Cursor::new(4, 9)), false);
+    assert!(!h.app.is_current_entry_pinned(), "B::run must not appear pinned when only A::run is pinned");
+    h.command("entry-unpin");
+    assert_eq!(h.app.entries.pins.len(), 1, ":entry-unpin in B::run must not remove A::run");
+    assert_eq!(h.app.entries.pins[0].qualified_name, "A::run");
+
+    // `:entry-unpin` on `A::run` removes it cleanly.
+    h.app.open_path(&root.join("src/app.cpp"), Some(srcscope::tui::view::Cursor::new(1, 9)), false);
+    h.command("entry-unpin");
+    assert!(h.app.entries.pins.is_empty(), ":entry-unpin in A::run must remove pin");
+
+    // 2. Line-shift deduplication: pin `helper` (line 7), shift file down 4 lines -> still pinned,
+    // re-pinning does not create a duplicate, and unpinning once removes it cleanly.
+    h.app.open_path(&root.join("src/app.cpp"), Some(srcscope::tui::view::Cursor::new(7, 5)), false);
+    h.command("entry-pin");
+    assert_eq!(h.app.entries.pins.len(), 1);
+    assert_eq!(h.app.entries.pins[0].line, 7);
+
+    let orig = std::fs::read_to_string(root.join("src/app.cpp")).unwrap();
+    std::fs::write(root.join("src/app.cpp"), format!("\n\n\n\n{orig}")).unwrap();
+    let rev_before = h.app.index_content_rev;
+    h.app.reload_active(false);
+    assert!(h.pump(|a| a.index_content_rev > rev_before, 10));
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+
+    h.app.open_path(&root.join("src/app.cpp"), Some(srcscope::tui::view::Cursor::new(11, 5)), false);
+    assert!(h.app.is_current_entry_pinned(), "shifted helper() must still resolve as pinned");
+    h.command("entry-pin");
+    assert_eq!(h.app.entries.pins.len(), 1, "re-pinning shifted function must not push a duplicate");
+    assert_eq!(h.app.entries.pins[0].line, 11, "re-pinning shifted function updates its saved line");
+    h.command("entry-unpin");
+    assert!(h.app.entries.pins.is_empty(), "single :entry-unpin must remove shifted pin");
+
+    // 3. Out-of-workspace file cannot be pinned.
+    let outside = tempfile::tempdir().unwrap();
+    let ext_path = outside.path().join("outside.cpp");
+    std::fs::write(&ext_path, "void external_entry() {}\n").unwrap();
+    h.app.open_path(&ext_path, Some(srcscope::tui::view::Cursor::new(0, 6)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.command("entry-pin");
+    assert!(h.app.entries.pins.is_empty(), "external file must not be pinned");
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("outside")),
+        "expected outside-workspace toast: {:?}",
+        h.app.toast.as_ref().map(|t| &t.text)
+    );
+
+    // 4. Pin/unpin changes mark an active Entry Path graph stale.
+    h.app.open_path(&root.join("src/app.cpp"), Some(srcscope::tui::view::Cursor::new(10, 5)), false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+    h.keys("gp");
+    assert!(h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.is_entry_path(), 15));
+    assert!(!h.app.drawer.call_graph.stale);
+    h.app.open_path(&root.join("src/app.cpp"), Some(srcscope::tui::view::Cursor::new(11, 5)), false);
+    h.command("entry-pin");
+    assert!(h.app.drawer.call_graph.stale, ":entry-pin must mark active Entry Path stale");
+    h.app.drawer.call_graph.stale = false;
+    h.command("entry-unpin");
+    assert!(h.app.drawer.call_graph.stale, ":entry-unpin must mark active Entry Path stale");
+
+    // 5. 64-pin cap enforced by `:entry-pin`.
+    for i in 0..MAX_PINNED_ENTRIES {
+        h.app.entries.pins.push(PinnedEntry {
+            rel_path: "src/app.cpp".into(),
+            line: 100 + i,
+            col: 0,
+            name: format!("p{i}"),
+            qualified_name: format!("p{i}"),
+        });
+    }
+    h.command("entry-pin");
+    assert_eq!(h.app.entries.pins.len(), MAX_PINNED_ENTRIES);
+    assert!(
+        h.app.toast.as_ref().is_some_and(|t| t.text.contains("limit reached")),
+        "expected 64-pin limit toast: {:?}",
+        h.app.toast.as_ref().map(|t| &t.text)
+    );
+    h.app.shutdown();
+}
+
+#[test]
+fn entry_flow_survives_incremental_rev_bump_and_initial_index_done() {
+    // 1. Trigger A: incremental index Batch bumps `index_content_rev` while `:entry-flow`
+    // discovery is in flight -> must restart discovery and complete instead of spinning forever.
+    let (ws, root) = make_startup_flow_workspace();
+    write(&root, "notes.txt", "plain text\n");
+    let mut h = Harness::open(ws, root.clone(), "notes.txt");
+    h.app.entries.cache = None;
+    h.command("entry-flow");
+    assert!(h.app.drawer.call_graph.busy, ":entry-flow should start discovery");
+    h.app.handle_event(AppEvent::Index(1, IndexEvent::Batch(Vec::new())));
+    assert!(
+        h.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 15),
+        ":entry-flow got stuck spinning after index_content_rev bump"
+    );
+    assert!(h.app.drawer.call_graph.pinned);
+    h.app.shutdown();
+
+    // 2. Trigger B: `:entry-flow` issued while initial indexing is running must survive
+    // `on_entries_index_ready()` and open Startup Flow once Done arrives.
+    let (ws2, root2) = make_startup_flow_workspace();
+    write(&root2, "notes.txt", "plain text\n");
+    let data2 = tempfile::tempdir().unwrap();
+    let data_dir2 = data2.path().to_path_buf();
+    let mut h2 =
+        Harness::open_with_data(Some(ws2), root2, Some(data2), data_dir2, "notes.txt", Config::default(), false);
+    h2.command("entry-flow");
+    assert!(h2.app.drawer.call_graph.busy);
+    assert!(
+        h2.pump(|a| index_done(a) && !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some(), 20),
+        ":entry-flow started during initial indexing was dropped on IndexEvent::Done"
+    );
+    assert!(h2.app.drawer.call_graph.pinned);
+    h2.app.shutdown();
 }

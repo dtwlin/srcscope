@@ -1188,7 +1188,7 @@ pub(super) fn draw_drawer_graph_tree(
         let notes = if g.notes.is_empty() { String::new() } else { format!(" · {}", g.notes.join(" · ")) };
         format!("{} · {mode}{notes}", g.title)
     } else if tab == Tab::CallGraph {
-        "gc builds a call graph · g p traces paths from entry points".into()
+        "gc builds a call graph · gp traces paths from entry points".into()
     } else {
         "gu on a type (or Space g for the file) builds a UML class diagram".into()
     };
@@ -1882,12 +1882,12 @@ const PANE_HELP: [&str; 14] = [
     "  AI panel: j/k/G/g scroll · r regen · c clear · y copy · m model · S settings · i ask · q close",
     "  Pickers: type to filter · Ctrl-j/k move · Alt-j/k scroll preview · Enter open · Esc cancel",
     "  Mouse: wheel scrolls · click focuses/opens · right-click menu · Ctrl/Alt+click = gd",
-    "         drag selects code/diff (y copies) or pans canvas · Shift+drag terminal select",
+    "         drag selects code/diff (y copies, m +/- markers) or pans canvas · Shift+drag term select",
     "  Commands: :N  :e(dit)  :reload  :reindex  :blame  :graph  :uml  :export-graph[!]  :q",
     "            :entries[!]  :entry-pin  :entry-unpin  :entry-flow  :entry-path  :export-routes[!]",
     "            :graph-pin  :graph-refresh  :trust  :untrust  :lsp  :ai-config  :settings",
     "            :model [id]  :ai-clear  :sticky  :rnu  :noh  :theme [name]  :mouse  :markdown",
-    "  Entry Path (g p): static possible paths · ,/. switch route · o pick call site · ]q/[q wrap",
+    "  Entry Path (gp): static possible paths · ,/. switch route · o pick call site · ]q/[q wrap",
 ];
 
 #[cfg(test)]

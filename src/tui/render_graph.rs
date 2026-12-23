@@ -84,7 +84,7 @@ pub(super) fn draw_graph_canvas_inner(
         let notes = if g.notes.is_empty() { String::new() } else { format!(" · {}", g.notes.join(" · ")) };
         format!("{} · {mode}{notes}", g.title)
     } else if tab == Tab::CallGraph {
-        "gc builds a call graph · g p traces paths from entry points".into()
+        "gc builds a call graph · gp traces paths from entry points".into()
     } else {
         "gu on a type (or Space g for the file) builds a UML class diagram".into()
     };
@@ -328,6 +328,7 @@ pub(super) fn draw_context_menu(
     } else if menu.sel >= menu.scroll + vh {
         menu.scroll = menu.sel + 1 - vh;
     }
+    menu.scroll = menu.scroll.min(menu.entries.len().saturating_sub(vh));
     hits.push(Region::new(inner, HitTarget::ContextMenuList { first: menu.scroll }));
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(vh);

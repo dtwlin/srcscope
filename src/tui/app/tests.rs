@@ -378,3 +378,140 @@ fn a_second_instance_opens_the_index_read_only_and_says_so() {
     }
     assert_eq!(second.arena.lookup("alpha").len(), 1);
 }
+
+#[test]
+fn entry_path_refresh_guards_phase_failed_and_index_ready_ignores_racy_atomic() {
+    use std::sync::atomic::Ordering;
+
+    let mut t = test_app(&[("a.c", "void leaf(void) {}\nint main(void) { leaf(); return 0; }\n")], "a.c");
+
+    // #7.6: `index_ready_for_full_discovery` must NOT trust the racy `Progress` atomic
+    // before the UI has processed `IndexEvent::Done` / `ReadOnlyReady`.
+    assert_eq!(t.app.index_progress().unwrap().0, Phase::Done);
+    t.app.index_initial_done = false;
+    assert!(
+        !t.app.index_ready_for_full_discovery(),
+        "must rely on index_initial_done rather than the racy Progress atomic"
+    );
+
+    // #7.4: `queue_entry_path_refresh` must bail out on `Phase::Failed` instead of hanging
+    // permanently on `"Waiting for index…"`.
+    t.app.entries.cache = None;
+    t.app.index.as_ref().unwrap().progress.phase.store(Phase::Failed as u8, Ordering::Relaxed);
+    t.app.queue_entry_path_refresh(None, "a.c".into(), 0, LanguageId::C, None, None);
+    assert!(!t.app.drawer.call_graph.busy, "failed index must not leave drawer stuck busy");
+    assert!(t.app.entries.pending_path.is_none(), "failed index must not queue pending_path");
+    assert!(
+        t.app.toast.as_ref().is_some_and(|m| m.text.contains("index failed")),
+        "expected failed-index toast, got: {:?}",
+        t.app.toast.as_ref().map(|m| &m.text)
+    );
+
+    // `:entry-flow` also guards `Phase::Failed` and `IndexEvent::Error` clears waiting_for_index flow.
+    t.app.entry_flow_command();
+    assert!(!t.app.drawer.call_graph.busy);
+    assert!(t.app.entries.pending_flow.is_none());
+    assert!(t.app.toast.as_ref().is_some_and(|m| m.text.contains("index failed")));
+
+    t.app.index.as_ref().unwrap().progress.phase.store(Phase::Walking as u8, Ordering::Relaxed);
+    t.app.layout.drawer = true;
+    t.app.drawer.tab = Some(Tab::CallGraph);
+    let err_tok = t.app.reserve_call_graph_owner();
+    t.app.entries.pending_flow =
+        Some(entries::PendingEntryFlow { owner_token: err_tok, index_gen: t.app.index_gen, waiting_for_index: true });
+    t.app.drawer.call_graph.busy = true;
+    t.app.drawer.call_graph.busy_label = Some("Waiting for index…");
+    t.app.handle_event(AppEvent::Index(t.app.index_gen, IndexEvent::Error("boom".into())));
+    assert!(!t.app.drawer.call_graph.busy, "IndexEvent::Error must clear waiting_for_index pending_flow");
+    assert!(t.app.drawer.call_graph.busy_label.is_none());
+    assert!(t.app.entries.pending_flow.is_none());
+    assert!(t.app.drawer.call_graph.error.as_deref().is_some_and(|e| e.contains("boom")));
+
+    // #7.3: `on_entries_index_ready` must preserve an active `pending_flow` across
+    // `invalidate_entries(true)` and complete Startup Flow.
+    t.app.index.as_ref().unwrap().progress.phase.store(Phase::Done as u8, Ordering::Relaxed);
+    t.app.drawer.call_graph.error = None;
+    let tok = t.app.reserve_call_graph_owner();
+    t.app.entries.pending_flow =
+        Some(entries::PendingEntryFlow { owner_token: tok, index_gen: t.app.index_gen, waiting_for_index: true });
+    t.app.drawer.call_graph.busy = true;
+    t.app.on_entries_index_ready();
+    assert!(
+        t.app.entries.pending_flow.as_ref().is_some_and(|pf| !pf.waiting_for_index),
+        "on_entries_index_ready must preserve pending_flow and clear waiting_for_index"
+    );
+    assert!(t.app.drawer.call_graph.busy);
+    assert!(
+        t.pump(|a| !a.drawer.call_graph.busy && a.drawer.call_graph.graph.is_some()),
+        "preserved pending_flow did not complete after index ready"
+    );
+    assert!(t.app.drawer.call_graph.pinned);
+    t.app.shutdown();
+}
+
+#[test]
+fn lsp_backed_call_graph_stale_jump_validates_relaxed_name_and_line() {
+    use crate::graph::model::{CallDir, Graph, GraphKind, GraphNode, NodeTarget};
+    use crate::model::{SymbolKind, Visibility};
+
+    let mut t =
+        test_app(&[("a.c", "int alpha(void) { return 1; }\n"), ("b.c", "int beta(void) { return 2; }\n")], "b.c");
+
+    // Simulate an LSP-backed Call Graph node whose `qualified_name`, `kind`, and `col`
+    // differ from tree-sitter extraction (`detail::alpha`, `Method`, col 0 vs `alpha`, `Function`, col 4).
+    let node = GraphNode {
+        id: 0,
+        symbol_id: None,
+        name: "alpha".into(),
+        qualified_name: "detail::alpha".into(),
+        kind: SymbolKind::Method,
+        visibility: Visibility::Unknown,
+        lang: LanguageId::C,
+        target: Some(NodeTarget { rel_path: "a.c".into(), line: 0, col: 0, symbol_id: None }),
+        fields: Vec::new(),
+        methods: Vec::new(),
+        candidates: Vec::new(),
+        external: false,
+    };
+    let graph = Graph {
+        title: "Call Graph: alpha".into(),
+        kind: GraphKind::CallGraph { dir: CallDir::Callees },
+        depth: 1,
+        roots: vec![0],
+        nodes: vec![node],
+        edges: Vec::new(),
+        capped: HashMap::new(),
+        notes: Vec::new(),
+        exact_server: Some("clangd"),
+        deepened: HashSet::new(),
+        collapsed: HashSet::new(),
+        entry_paths: None,
+    };
+    t.app.layout.drawer = true;
+    t.app.drawer.tab = Some(Tab::CallGraph);
+    t.app.drawer.call_graph.graph = Some(graph);
+    t.app.drawer.call_graph.rebuild_rows();
+    t.app.drawer.call_graph.stale = true;
+
+    // Untouched LSP node must pass revalidation and jump despite metadata differences.
+    t.app.open_selected_graph_row(Tab::CallGraph, false);
+    assert!(
+        t.pump(|a| a.code.buf.as_ref().is_some_and(|b| b.path.ends_with("a.c"))),
+        "unchanged LSP-backed node must not be falsely rejected on stale jump"
+    );
+
+    // Shifting `alpha` down 4 lines must still be detected and blocked.
+    std::fs::write(t.root.join("a.c"), "\n\n\n\nint alpha(void) { return 1; }\n").unwrap();
+    t.app.open_path(&t.root.join("b.c"), None, false);
+    t.app.toast = None;
+    t.app.open_selected_graph_row(Tab::CallGraph, false);
+    assert!(
+        t.pump(|a| a.toast.as_ref().is_some_and(|m| m.text.contains("moved or disappeared"))),
+        "moved LSP-backed node must still be rejected"
+    );
+    assert!(
+        t.app.code.buf.as_ref().is_some_and(|b| b.path.ends_with("b.c")),
+        "rejected stale LSP jump must leave cursor in b.c"
+    );
+    t.app.shutdown();
+}

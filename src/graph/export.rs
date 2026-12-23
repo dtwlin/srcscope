@@ -119,7 +119,7 @@ pub fn render_entry_path(
         let active_idx = chosen.filter(|&i| i < hop.sites.len()).unwrap_or(0);
         let Some(site) = hop.sites.get(active_idx) else { return "calls".into() };
         let mut lbl = format!("{} at {}:{}", site.edge_kind.label(), site.rel_path, u64::from(site.line) + 1);
-        if hop.sites.len() > 1 {
+        if hop.sites.len() > 1 || hop.sites_truncated {
             let plus = if hop.sites_truncated { "+" } else { "" };
             lbl.push_str(&format!(" (site {}/{}{plus})", active_idx + 1, hop.sites.len()));
         }
@@ -1389,6 +1389,78 @@ mod tests {
                     "target must use distinct route-local IDs ({fmt:?}):\n{all}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn entry_path_export_shows_plus_badge_when_single_site_truncated() {
+        use crate::graph::model::{CallSiteInfo, EntryHop, EntryPathData, EntryRoute, NodeTarget};
+
+        let mk_node = |id: usize, name: &str, file: &str, line: u32| GraphNode {
+            id,
+            symbol_id: Some(id as i64 + 1),
+            name: name.into(),
+            qualified_name: name.into(),
+            kind: SymbolKind::Function,
+            visibility: Visibility::Public,
+            lang: LanguageId::C,
+            target: Some(NodeTarget { rel_path: file.into(), line, col: 0, symbol_id: Some(id as i64 + 1) }),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            candidates: Vec::new(),
+            external: false,
+        };
+        let mk_ep_graph = |sites_truncated: bool| Graph {
+            title: "Entry Path: target".into(),
+            kind: GraphKind::EntryPath,
+            depth: 12,
+            roots: vec![0],
+            nodes: vec![mk_node(0, "target", "src/t.c", 1), mk_node(1, "main", "src/main.c", 1)],
+            edges: Vec::new(),
+            capped: HashMap::new(),
+            notes: vec!["Possible static paths (heuristic)".into()],
+            exact_server: None,
+            deepened: HashSet::new(),
+            collapsed: HashSet::new(),
+            entry_paths: Some(EntryPathData {
+                target_node: 0,
+                partial_search: sites_truncated,
+                is_fallback_roots: false,
+                routes: vec![EntryRoute {
+                    node_ids: vec![1, 0],
+                    hops: vec![EntryHop {
+                        caller_node: 1,
+                        callee_node: 0,
+                        sites: vec![CallSiteInfo {
+                            rel_path: "src/main.c".into(),
+                            line: 2,
+                            col: 4,
+                            edge_kind: GraphEdgeKind::Calls,
+                            qualifier: None,
+                            callee_name: "target".into(),
+                            ambiguous: false,
+                        }],
+                        sites_truncated,
+                        ambiguous: false,
+                    }],
+                    head_tag: "pinned".into(),
+                    has_ambiguous_hop: false,
+                    entry_tier: Some(0),
+                    picker_rank: 0,
+                }],
+            }),
+        };
+
+        let g_trunc = mk_ep_graph(true);
+        let g_exact = mk_ep_graph(false);
+        for fmt in [ExportFormat::Mermaid, ExportFormat::PlantUml, ExportFormat::Dot, ExportFormat::Unicode] {
+            let out_trunc = render_entry_path(&g_trunc, &HashMap::new(), EntryExportScope::ActiveRoute(0), false, fmt);
+            assert!(out_trunc.contains("(site 1/1+)"), "expected (site 1/1+) in {fmt:?}:\n{out_trunc}");
+            let out_exact = render_entry_path(&g_exact, &HashMap::new(), EntryExportScope::ActiveRoute(0), false, fmt);
+            assert!(
+                !out_exact.contains("(site 1/1"),
+                "single exact site must omit site badge in {fmt:?}:\n{out_exact}"
+            );
         }
     }
 }

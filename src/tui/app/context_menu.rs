@@ -253,6 +253,15 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 act("2D graph canvas", "Space G", Action::GraphCanvas),
                 act("Toggle git blame", "gb", Action::ToggleBlame),
                 MenuEntry::Separator,
+                act("Entry points", "Space r", Action::EntryPoints),
+                item("Startup flow", ":entry-flow", MenuCommand::EntryFlow),
+                act("Path from entry point", "gp", Action::EntryPath),
+                if app.is_current_entry_pinned() {
+                    item("Unpin entry point", ":entry-unpin", MenuCommand::EntryUnpin)
+                } else {
+                    item("Pin as entry point", ":entry-pin", MenuCommand::EntryPin)
+                },
+                MenuEntry::Separator,
                 act("AI explain symbol", "ge", Action::AiExplain),
                 act("AI explain file", "Space A", Action::AiExplainFile),
                 act("Ask AI", "Space q", Action::AiAsk),
@@ -261,15 +270,6 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
                 item("Copy file path", "", MenuCommand::CopyPath),
                 act("Open in $EDITOR", "Space E", Action::Edit),
                 act("Settings", ":settings", Action::OpenSettings),
-                MenuEntry::Separator,
-                act("Entry points", "Space r", Action::EntryPoints),
-                item("Startup flow", ":entry-flow", MenuCommand::EntryFlow),
-                if app.is_current_entry_pinned() {
-                    item("Unpin entry point", ":entry-unpin", MenuCommand::EntryUnpin)
-                } else {
-                    item("Pin as entry point", ":entry-pin", MenuCommand::EntryPin)
-                },
-                act("Path from entry point", "g p", Action::EntryPath),
             ]);
             ("Code", v)
         }
@@ -397,39 +397,36 @@ pub fn build_menu(app: &App, target: HitTarget, on_selection: bool) -> Option<(&
 
 fn graph_menu(app: &App, tab: Tab, full_screen: bool) -> (&'static str, Vec<MenuEntry>) {
     let title = if tab == Tab::Uml { "UML" } else { "Call Graph" };
+    let is_entry_path = tab == Tab::CallGraph && app.drawer.call_graph.is_entry_path();
     let mut v = vec![
         item("Jump to symbol", "Enter", MenuCommand::GraphJump { tab, full_screen }),
         item("Re-center on node", "f", MenuCommand::GraphRecenter { tab, full_screen }),
-        item("Expand node", "o", MenuCommand::GraphExpand { tab, full_screen }),
-        item("Toggle Tree / Canvas", "v", MenuCommand::GraphToggleView { tab, full_screen }),
     ];
+    if is_entry_path {
+        let in_canvas = app.graph_is_canvas_active(Tab::CallGraph, full_screen);
+        if app.drawer.call_graph.active_entry_hop_has_multiple_sites(in_canvas) {
+            v.push(item("Choose call site", "o", MenuCommand::GraphChooseCallSite { full_screen }));
+        }
+        if app.drawer.call_graph.entry_route_count() > 1 {
+            v.push(item("Previous route", ",", MenuCommand::GraphRouteStep(-1)));
+            v.push(item("Next route", ".", MenuCommand::GraphRouteStep(1)));
+        }
+    } else {
+        v.push(item("Expand node", "o", MenuCommand::GraphExpand { tab, full_screen }));
+    }
+    v.push(item("Toggle Tree / Canvas", "v", MenuCommand::GraphToggleView { tab, full_screen }));
     if !full_screen {
         v.push(item("Full-screen canvas", "Space G", MenuCommand::GraphOpenFullScreen(tab)));
     }
     if tab == Tab::CallGraph {
-        v.push(item("Cycle direction", "d", MenuCommand::GraphCycleDir));
+        if !is_entry_path {
+            v.push(item("Cycle direction", "d", MenuCommand::GraphCycleDir));
+        }
     } else {
         v.push(item("Cycle UML detail", "m", MenuCommand::GraphCycleUmlDetail));
     }
-    v.extend([
-        MenuEntry::Separator,
-        item("Copy Mermaid", "ym", MenuCommand::GraphYank { tab, fmt: ExportFormat::Mermaid }),
-        item("Copy PlantUML", "yp", MenuCommand::GraphYank { tab, fmt: ExportFormat::PlantUml }),
-        item("Copy DOT", "yd", MenuCommand::GraphYank { tab, fmt: ExportFormat::Dot }),
-        item("Export to file…", "x", MenuCommand::GraphExportPrompt),
-        MenuEntry::Separator,
-        item(
-            if full_screen { "Close canvas" } else { "Close drawer" },
-            if full_screen { "Esc" } else { "q" },
-            MenuCommand::CloseTarget(if full_screen { CloseKind::Canvas } else { CloseKind::Drawer }),
-        ),
-    ]);
+    v.push(MenuEntry::Separator);
     if tab == Tab::CallGraph {
-        let hide_noise = matches!(
-            app.drawer.call_graph.request,
-            Some(crate::graph::model::GraphRequest::CallGraph { ref opts, .. }) if opts.hide_noise
-        );
-        v.push(MenuEntry::Separator);
         if !full_screen {
             v.push(item(
                 if app.drawer.call_graph.pinned { "Unpin call graph" } else { "Pin call graph" },
@@ -437,29 +434,38 @@ fn graph_menu(app: &App, tab: Tab, full_screen: bool) -> (&'static str, Vec<Menu
                 MenuCommand::GraphTogglePin,
             ));
         }
-        v.push(item(
-            if hide_noise { "Show utility noise" } else { "Hide utility noise" },
-            "n",
-            MenuCommand::GraphToggleNoise,
-        ));
-        v.push(item("Refresh graph", "R", MenuCommand::GraphRefresh(tab)));
-        if app.drawer.call_graph.is_entry_path() {
-            let in_canvas = app.graph_is_canvas_active(Tab::CallGraph, full_screen);
-            v.push(MenuEntry::Separator);
-            if app.drawer.call_graph.active_entry_hop_has_multiple_sites(in_canvas) {
-                v.push(item("Choose call site", "o", MenuCommand::GraphChooseCallSite { full_screen }));
-            }
-            if app.drawer.call_graph.entry_route_count() > 1 {
-                v.push(item("Previous route", ",", MenuCommand::GraphRouteStep(-1)));
-                v.push(item("Next route", ".", MenuCommand::GraphRouteStep(1)));
-            }
-            v.push(item("Export all routes…", ":export-routes", MenuCommand::GraphExportAllRoutesPrompt));
-            v.push(item("Copy all routes (Mermaid)", "", MenuCommand::GraphYankAllRoutes(ExportFormat::Mermaid)));
+        if !is_entry_path {
+            let hide_noise = matches!(
+                app.drawer.call_graph.request,
+                Some(crate::graph::model::GraphRequest::CallGraph { ref opts, .. }) if opts.hide_noise
+            );
+            v.push(item(
+                if hide_noise { "Show utility noise" } else { "Hide utility noise" },
+                "n",
+                MenuCommand::GraphToggleNoise,
+            ));
         }
-    } else {
-        v.push(MenuEntry::Separator);
-        v.push(item("Refresh graph", "R", MenuCommand::GraphRefresh(tab)));
     }
+    v.push(item("Refresh graph", "R", MenuCommand::GraphRefresh(tab)));
+    v.extend([
+        MenuEntry::Separator,
+        item("Copy Mermaid", "ym", MenuCommand::GraphYank { tab, fmt: ExportFormat::Mermaid }),
+        item("Copy PlantUML", "yp", MenuCommand::GraphYank { tab, fmt: ExportFormat::PlantUml }),
+        item("Copy DOT", "yd", MenuCommand::GraphYank { tab, fmt: ExportFormat::Dot }),
+        item("Export to file…", "x", MenuCommand::GraphExportPrompt),
+    ]);
+    if is_entry_path {
+        v.push(item("Copy all routes (Mermaid)", "", MenuCommand::GraphYankAllRoutes(ExportFormat::Mermaid)));
+        v.push(item("Export all routes…", ":export-routes", MenuCommand::GraphExportAllRoutesPrompt));
+    }
+    v.extend([
+        MenuEntry::Separator,
+        item(
+            if full_screen { "Close canvas" } else { "Close drawer" },
+            if full_screen { "Esc" } else { "q" },
+            MenuCommand::CloseTarget(if full_screen { CloseKind::Canvas } else { CloseKind::Drawer }),
+        ),
+    ]);
     (title, v)
 }
 
@@ -481,6 +487,20 @@ impl App {
 
     pub(super) fn context_menu_mouse(&mut self, ev: MouseEvent, hit: Option<Region>) {
         match ev.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left | MouseButton::Right) => {
+                if let Some(r) = hit
+                    && let HitTarget::ContextMenuList { first } = r.target
+                {
+                    let idx = first + r.row_index(ev.row);
+                    if let Some(Overlay::ContextMenu(m)) = &mut self.overlay
+                        && matches!(m.entries.get(idx), Some(MenuEntry::Item { .. }))
+                        && m.sel != idx
+                    {
+                        m.sel = idx;
+                        self.dirty = true;
+                    }
+                }
+            }
             MouseEventKind::ScrollDown => {
                 if let Some(Overlay::ContextMenu(m)) = &mut self.overlay {
                     m.step(1);
@@ -518,6 +538,10 @@ impl App {
         }
     }
 
+    pub(super) fn clear_context_menu_hits(&mut self) {
+        self.hits.retain(|r| !matches!(r.target, HitTarget::ContextMenuFrame | HitTarget::ContextMenuList { .. }));
+    }
+
     pub(super) fn dismiss_context_menu(&mut self) {
         let prior = self.dismiss_context_menu_returning_canvas();
         if let Some(canvas) = prior {
@@ -527,6 +551,7 @@ impl App {
     }
 
     fn dismiss_context_menu_returning_canvas(&mut self) -> Option<GraphCanvasState> {
+        self.clear_context_menu_hits();
         match self.overlay.take() {
             Some(Overlay::ContextMenu(m)) => m.prior_canvas,
             other => {
@@ -537,6 +562,7 @@ impl App {
     }
 
     fn activate_context_menu_item(&mut self) {
+        self.clear_context_menu_hits();
         let Some(Overlay::ContextMenu(m)) = self.overlay.take() else { return };
         let prior_canvas = m.prior_canvas;
         let Some(MenuEntry::Item { command, .. }) = m.entries.into_iter().nth(m.sel) else {

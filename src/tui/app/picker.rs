@@ -31,6 +31,7 @@ pub struct PickItem {
 pub struct CallSitePickerCtx {
     pub owner_token: u64,
     pub graph_req: u64,
+    pub graph_gen: u64,
     pub route_idx: usize,
     pub hop_idx: usize,
     pub prior_canvas: Option<GraphCanvasState>,

@@ -785,6 +785,11 @@ fn build_card(
                         clip_sanitized(&format!("[{}{plus} sites — o]", hop.sites.len()), max_inner),
                         CellStyle::BoxWarn,
                     ));
+                } else if hop.sites_truncated && !hop.sites.is_empty() {
+                    rows.push(CardRow::Text(
+                        clip_sanitized(&format!("[{}+ sites]", hop.sites.len()), max_inner),
+                        CellStyle::BoxWarn,
+                    ));
                 }
             }
         } else if let Some(t) = &node.target {
@@ -1198,5 +1203,58 @@ mod tests {
         let unfocused = CanvasLayout::build(&g, &HashSet::new(), None);
         let focused = CanvasLayout::build(&g, &HashSet::new(), Some(0));
         assert!(focused.boxes[0].height > unfocused.boxes[0].height);
+    }
+
+    #[test]
+    fn entry_path_canvas_shows_one_plus_sites_without_chooser_hint() {
+        use crate::graph::model::{CallSiteInfo, EntryHop, EntryPathData, EntryRoute};
+
+        let mk_site = |line: u32| CallSiteInfo {
+            rel_path: "src/main.c".into(),
+            line,
+            col: 4,
+            edge_kind: GraphEdgeKind::Calls,
+            qualifier: None,
+            callee_name: "target".into(),
+            ambiguous: false,
+        };
+        let render_text = |lay: &CanvasLayout| -> String {
+            (0..lay.height)
+                .map(|y| lay.row_slice(y).iter().filter(|c| c.ch != WIDE_CONT).map(|c| c.ch).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let build_ep = |sites: Vec<CallSiteInfo>, sites_truncated: bool| -> CanvasLayout {
+            let mut g = mk_graph(
+                vec![mk_node(0, "main", SymbolKind::Function), mk_node(1, "target", SymbolKind::Function)],
+                vec![(0, 1)],
+            );
+            g.kind = GraphKind::EntryPath;
+            g.roots = vec![1];
+            g.entry_paths = Some(EntryPathData {
+                target_node: 1,
+                partial_search: sites_truncated,
+                is_fallback_roots: false,
+                routes: vec![EntryRoute {
+                    node_ids: vec![0, 1],
+                    hops: vec![EntryHop { caller_node: 0, callee_node: 1, sites, sites_truncated, ambiguous: false }],
+                    head_tag: "pinned".into(),
+                    has_ambiguous_hop: false,
+                    entry_tier: Some(0),
+                    picker_rank: 0,
+                }],
+            });
+            CanvasLayout::build(&g, &HashSet::new(), None)
+        };
+
+        let one_trunc = render_text(&build_ep(vec![mk_site(2)], true));
+        assert!(one_trunc.contains("[1+ sites]"), "expected [1+ sites] badge:\n{one_trunc}");
+        assert!(!one_trunc.contains("[1+ sites — o]"), "1+ sites must omit chooser hint:\n{one_trunc}");
+
+        let one_exact = render_text(&build_ep(vec![mk_site(2)], false));
+        assert!(!one_exact.contains("sites]"), "single exact site must not show sites badge:\n{one_exact}");
+
+        let two_trunc = render_text(&build_ep(vec![mk_site(2), mk_site(5)], true));
+        assert!(two_trunc.contains("[2+ sites — o]"), "expected [2+ sites — o] badge:\n{two_trunc}");
     }
 }

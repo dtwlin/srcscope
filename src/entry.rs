@@ -40,7 +40,27 @@ const MAKE_MAX_DEPTH: usize = 8;
 const MAKE_MAX_EXPAND_BYTES: usize = 64 * 1024;
 const MAKE_MAX_FILE_WORK_BYTES: usize = 512 * 1024;
 const MAKE_MAX_FILE_STEPS: usize = 4_096;
+const MAKE_MAX_TARGETS: usize = 512;
+const MAKE_MAX_SOURCES_PER_TARGET: usize = 512;
+const MAKE_MAX_TOTAL_SOURCES: usize = 8_192;
+
+const CMAKE_MAX_CALL_BYTES: usize = 16 * 1024;
+const CMAKE_MAX_FILE_WORK_BYTES: usize = 512 * 1024;
+const CMAKE_MAX_EXPAND_BYTES: usize = 4 * 1024;
+const CMAKE_MAX_TARGETS: usize = 512;
+const CMAKE_MAX_SOURCES_PER_TARGET: usize = 512;
+const CMAKE_MAX_TOTAL_SOURCES: usize = 8_192;
+const CMAKE_MAX_VAR_VALUES: usize = 512;
+const CMAKE_MAX_EXPAND_ITEMS: usize = 16_384;
+
 const BAZEL_MAX_BLOCK_BYTES: usize = 16 * 1024;
+const BAZEL_MAX_FILE_WORK_BYTES: usize = 512 * 1024;
+const BAZEL_MAX_TARGETS: usize = 512;
+const BAZEL_MAX_SOURCES_PER_TARGET: usize = 512;
+const BAZEL_MAX_TOTAL_SOURCES: usize = 8_192;
+
+const MAX_COMPILE_DB_CANON_CALLS: usize = 1_024;
+const MAX_COMPILE_DB_DIR_CACHE: usize = 4_096;
 
 /// Fixed paths probed in order for `compile_commands.json` (first valid file wins).
 pub const COMPILE_COMMANDS_CANDIDATES: [&str; 5] = [
@@ -314,6 +334,10 @@ const C_CPP_NAMES: &[&str] =
 const NATIVE_RUST_NAMES: &[&str] = &["_start", "_reset", "_entry", "Reset_Handler", "reset_handler"];
 const ASM_ONLY_NAMES: &[&str] = &["start", "entry", "reset"];
 
+const C_CPP_LANGS: &[LanguageId] = &[LanguageId::C, LanguageId::Cpp];
+const NATIVE_RUST_LANGS: &[LanguageId] = &[LanguageId::C, LanguageId::Cpp, LanguageId::Assembly, LanguageId::Rust];
+const ASM_ONLY_LANGS: &[LanguageId] = &[LanguageId::Assembly];
+
 fn well_known_allowed(name: &str, lang: LanguageId) -> bool {
     if name == "main" {
         return lang.is_indexed();
@@ -576,14 +600,26 @@ impl MakeBudget {
         self.work_bytes = self.work_bytes.saturating_add(bytes);
         self.steps <= MAKE_MAX_FILE_STEPS && self.work_bytes <= MAKE_MAX_FILE_WORK_BYTES
     }
+
+    fn exhausted(&self) -> bool {
+        self.steps > MAKE_MAX_FILE_STEPS || self.work_bytes > MAKE_MAX_FILE_WORK_BYTES
+    }
+
+    fn remaining_bytes(&self) -> usize {
+        if self.exhausted() { 0 } else { MAKE_MAX_FILE_WORK_BYTES.saturating_sub(self.work_bytes) }
+    }
 }
 
 fn expand_make_value(input: &str, vars: &HashMap<String, String>, depth: usize, budget: &mut MakeBudget) -> String {
     if depth >= MAKE_MAX_DEPTH || !budget.charge(input.len()) {
-        return input.to_string();
+        return crate::util::truncate_on_char_boundary(input, MAKE_MAX_EXPAND_BYTES).to_string();
+    }
+    if !input.contains('$') {
+        return crate::util::truncate_on_char_boundary(input, MAKE_MAX_EXPAND_BYTES).to_string();
     }
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let matches = precompute_matching_delims(bytes);
+    let mut out = String::with_capacity(input.len().min(MAKE_MAX_EXPAND_BYTES));
     let mut i = 0;
     while i < bytes.len() {
         if out.len() >= MAKE_MAX_EXPAND_BYTES {
@@ -596,70 +632,127 @@ fn expand_make_value(input: &str, vars: &HashMap<String, String>, depth: usize, 
                 i += 2;
                 continue;
             }
-            if next == b'(' || next == b'{' {
-                let close = if next == b'(' { b')' } else { b'}' };
-                if let Some(end) = find_matching_delim(bytes, i + 1, next, close) {
-                    let inner = &input[i + 2..end];
-                    // Never evaluate GNU make functions (any whitespace in `$(func arg)`).
-                    if inner.chars().any(char::is_whitespace) {
-                        out.push_str(&input[i..=end]);
-                        i = end + 1;
-                        continue;
-                    }
-                    // Optional suffix substitution `$(VAR:from=to)`.
-                    let (var_name, subst) = match inner.split_once(':') {
-                        Some((v, sub)) => match sub.split_once('=') {
-                            Some((from, to)) => (v.trim(), Some((from, to))),
-                            None => (inner.trim(), None),
-                        },
-                        None => (inner.trim(), None),
-                    };
-                    if let Some(raw_val) = vars.get(var_name) {
-                        let expanded = expand_make_value(raw_val, vars, depth + 1, budget);
-                        let replaced = match subst {
-                            Some((from, to)) => apply_make_suffix_subst(&expanded, from, to),
-                            None => expanded,
-                        };
-                        let avail = MAKE_MAX_EXPAND_BYTES.saturating_sub(out.len());
-                        out.push_str(crate::util::truncate_on_char_boundary(&replaced, avail));
-                    } else {
-                        // Leave unknown variable unexpanded so downstream rule skips `$`.
-                        out.push_str(&input[i..=end]);
-                    }
+            if (next == b'(' || next == b'{')
+                && let Some(end) = matching_delim(&matches, i + 1)
+            {
+                let inner = &input[i + 2..end];
+                // Never evaluate GNU make functions (any whitespace in `$(func arg)`).
+                if inner.chars().any(char::is_whitespace) || budget.exhausted() {
+                    let avail = MAKE_MAX_EXPAND_BYTES.saturating_sub(out.len());
+                    out.push_str(crate::util::truncate_on_char_boundary(&input[i..=end], avail));
                     i = end + 1;
                     continue;
                 }
+                // Optional suffix substitution `$(VAR:from=to)`.
+                let (var_name, subst) = match inner.split_once(':') {
+                    Some((v, sub)) => match sub.split_once('=') {
+                        Some((from, to)) => (v.trim(), Some((from, to))),
+                        None => (inner.trim(), None),
+                    },
+                    None => (inner.trim(), None),
+                };
+                if let Some(raw_val) = vars.get(var_name) {
+                    let expanded = expand_make_value(raw_val, vars, depth + 1, budget);
+                    let avail = MAKE_MAX_EXPAND_BYTES.saturating_sub(out.len());
+                    match subst {
+                        Some((from, to)) => {
+                            let replaced = apply_make_suffix_subst(&expanded, from, to, avail, budget);
+                            out.push_str(&replaced);
+                        }
+                        None => {
+                            out.push_str(crate::util::truncate_on_char_boundary(&expanded, avail));
+                        }
+                    }
+                } else {
+                    // Leave unknown variable unexpanded so downstream rule skips `$`.
+                    let avail = MAKE_MAX_EXPAND_BYTES.saturating_sub(out.len());
+                    out.push_str(crate::util::truncate_on_char_boundary(&input[i..=end], avail));
+                }
+                i = end + 1;
+                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap_or('\0');
+        if out.len().saturating_add(ch.len_utf8()) > MAKE_MAX_EXPAND_BYTES {
+            break;
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
     out
 }
 
-fn find_matching_delim(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = open_idx;
-    while i < bytes.len() {
-        if bytes[i] == open {
-            depth += 1;
-        } else if bytes[i] == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
+fn precompute_matching_delims(bytes: &[u8]) -> Vec<u32> {
+    let mut matches = vec![0u32; bytes.len()];
+    let mut paren_stack: Vec<usize> = Vec::new();
+    let mut brace_stack: Vec<usize> = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren_stack.push(i),
+            b')' => {
+                if let Some(open) = paren_stack.pop()
+                    && let Ok(end) = u32::try_from(i)
+                {
+                    matches[open] = end;
+                }
             }
+            b'{' => brace_stack.push(i),
+            b'}' => {
+                if let Some(open) = brace_stack.pop()
+                    && let Ok(end) = u32::try_from(i)
+                {
+                    matches[open] = end;
+                }
+            }
+            _ => {}
         }
-        i += 1;
     }
-    None
+    matches
 }
 
-fn apply_make_suffix_subst(val: &str, from: &str, to: &str) -> String {
-    val.split_whitespace()
-        .map(|w| if let Some(stem) = w.strip_suffix(from) { format!("{stem}{to}") } else { w.to_string() })
-        .collect::<Vec<_>>()
-        .join(" ")
+fn matching_delim(matches: &[u32], open_idx: usize) -> Option<usize> {
+    matches.get(open_idx).map(|&end| end as usize).filter(|&end| end > open_idx)
+}
+
+fn apply_make_suffix_subst(val: &str, from: &str, to: &str, max_bytes: usize, budget: &mut MakeBudget) -> String {
+    let cap = max_bytes.min(budget.remaining_bytes());
+    if cap == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(val.len().min(cap));
+    for (idx, w) in val.split_whitespace().enumerate() {
+        if out.len() >= cap {
+            break;
+        }
+        if idx > 0 {
+            if out.len() + 1 > cap {
+                break;
+            }
+            out.push(' ');
+        }
+        let avail = cap - out.len();
+        if let Some(stem) = w.strip_suffix(from) {
+            let stem_part = crate::util::truncate_on_char_boundary(stem, avail);
+            out.push_str(stem_part);
+            if stem_part.len() < stem.len() {
+                break;
+            }
+            let rem = cap - out.len();
+            let to_part = crate::util::truncate_on_char_boundary(to, rem);
+            out.push_str(to_part);
+            if to_part.len() < to.len() {
+                break;
+            }
+        } else {
+            let part = crate::util::truncate_on_char_boundary(w, avail);
+            out.push_str(part);
+            if part.len() < w.len() {
+                break;
+            }
+        }
+    }
+    let _ = budget.charge(out.len());
+    out
 }
 
 const MAKE_SOURCE_EXTS: &[&str] = &[".c", ".cc", ".cpp", ".cxx", ".S", ".s", ".asm"];
@@ -757,19 +850,32 @@ pub fn parse_makefile_programs(src: &str, dir: &str, files_set: &HashSet<&str>) 
             }
             match op {
                 ":=" | "::=" => {
-                    let expanded = expand_make_value(rhs, &vars, 0, &mut budget);
+                    let expanded = if rhs.contains('$') {
+                        expand_make_value(rhs, &vars, 0, &mut budget)
+                    } else {
+                        crate::util::truncate_on_char_boundary(rhs, MAKE_MAX_EXPAND_BYTES).to_string()
+                    };
                     vars.insert(lhs.to_string(), expanded);
                 }
                 "=" => {
-                    vars.insert(lhs.to_string(), rhs.to_string());
+                    vars.insert(
+                        lhs.to_string(),
+                        crate::util::truncate_on_char_boundary(rhs, MAKE_MAX_EXPAND_BYTES).to_string(),
+                    );
                 }
                 "?=" => {
-                    vars.entry(lhs.to_string()).or_insert_with(|| rhs.to_string());
+                    vars.entry(lhs.to_string())
+                        .or_insert_with(|| crate::util::truncate_on_char_boundary(rhs, MAKE_MAX_EXPAND_BYTES).into());
                 }
                 "+=" => {
-                    let prev = vars.get(lhs).cloned().unwrap_or_default();
-                    let combined = if prev.is_empty() { rhs.to_string() } else { format!("{prev} {rhs}") };
-                    vars.insert(lhs.to_string(), combined);
+                    let entry = vars.entry(lhs.to_string()).or_default();
+                    if entry.len() < MAKE_MAX_EXPAND_BYTES && !rhs.is_empty() {
+                        if !entry.is_empty() {
+                            entry.push(' ');
+                        }
+                        let avail = MAKE_MAX_EXPAND_BYTES.saturating_sub(entry.len());
+                        entry.push_str(crate::util::truncate_on_char_boundary(rhs, avail));
+                    }
                 }
                 _ => {}
             }
@@ -783,17 +889,28 @@ pub fn parse_makefile_programs(src: &str, dir: &str, files_set: &HashSet<&str>) 
         }
     }
 
-    let mut targets: HashMap<String, Vec<String>> = HashMap::new();
+    let mut targets: HashMap<String, (Vec<String>, HashSet<String>)> = HashMap::new();
+    let mut total_sources = 0usize;
 
     // 1. Automake-style `*_PROGRAMS` with `<canon>_SOURCES`.
-    let program_keys: Vec<String> = vars.keys().filter(|k| k.ends_with("_PROGRAMS")).cloned().collect();
+    let mut program_keys: Vec<String> = vars.keys().filter(|k| k.ends_with("_PROGRAMS")).cloned().collect();
+    program_keys.sort();
     for key in program_keys {
+        if total_sources >= MAKE_MAX_TOTAL_SOURCES {
+            break;
+        }
         let Some(val) = vars.get(&key) else { continue };
         let expanded = expand_make_value(val, &vars, 0, &mut budget);
         if expanded.contains('$') {
             continue;
         }
         for prog in expanded.split_whitespace() {
+            if total_sources >= MAKE_MAX_TOTAL_SOURCES {
+                break;
+            }
+            if targets.len() >= MAKE_MAX_TARGETS && !targets.contains_key(prog) {
+                continue;
+            }
             let canon: String = prog.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             let src_key = format!("{canon}_SOURCES");
             let Some(src_raw) = vars.get(&src_key) else { continue };
@@ -801,11 +918,18 @@ pub fn parse_makefile_programs(src: &str, dir: &str, files_set: &HashSet<&str>) 
             if src_exp.contains('$') {
                 continue;
             }
-            let entry = targets.entry(prog.to_string()).or_default();
+            let (srcs, seen) = targets.entry(prog.to_string()).or_default();
             for tok in src_exp.split_whitespace() {
+                if srcs.len() >= MAKE_MAX_SOURCES_PER_TARGET || total_sources >= MAKE_MAX_TOTAL_SOURCES {
+                    break;
+                }
                 for rel in map_make_prereq_to_sources(tok, dir, files_set) {
-                    if !entry.contains(&rel) {
-                        entry.push(rel);
+                    if srcs.len() >= MAKE_MAX_SOURCES_PER_TARGET || total_sources >= MAKE_MAX_TOTAL_SOURCES {
+                        break;
+                    }
+                    if seen.insert(rel.clone()) {
+                        srcs.push(rel);
+                        total_sources += 1;
                     }
                 }
             }
@@ -814,16 +938,31 @@ pub fn parse_makefile_programs(src: &str, dir: &str, files_set: &HashSet<&str>) 
 
     // 2. Explicit rules `prog: a.o b.o`.
     for (raw_target, raw_prereqs) in raw_rules {
-        let target_exp = expand_make_value(&raw_target, &vars, 0, &mut budget);
-        let prereqs_exp = expand_make_value(&raw_prereqs, &vars, 0, &mut budget);
+        if total_sources >= MAKE_MAX_TOTAL_SOURCES {
+            break;
+        }
+        let target_exp =
+            if raw_target.contains('$') { expand_make_value(&raw_target, &vars, 0, &mut budget) } else { raw_target };
+        let prereqs_exp = if raw_prereqs.contains('$') {
+            expand_make_value(&raw_prereqs, &vars, 0, &mut budget)
+        } else {
+            raw_prereqs
+        };
         if target_exp.contains('$') || prereqs_exp.contains('$') {
             continue;
         }
         let prereqs_no_order_only = prereqs_exp.split('|').next().unwrap_or("");
         let mut resolved = Vec::new();
+        let mut resolved_seen = HashSet::new();
         for tok in prereqs_no_order_only.split_whitespace() {
+            if resolved.len() >= MAKE_MAX_SOURCES_PER_TARGET {
+                break;
+            }
             for rel in map_make_prereq_to_sources(tok, dir, files_set) {
-                if !resolved.contains(&rel) {
+                if resolved.len() >= MAKE_MAX_SOURCES_PER_TARGET {
+                    break;
+                }
+                if resolved_seen.insert(rel.clone()) {
                     resolved.push(rel);
                 }
             }
@@ -832,14 +971,24 @@ pub fn parse_makefile_programs(src: &str, dir: &str, files_set: &HashSet<&str>) 
             continue;
         }
         for t in target_exp.split_whitespace() {
+            if total_sources >= MAKE_MAX_TOTAL_SOURCES {
+                break;
+            }
             let clean_t = t.strip_prefix("./").unwrap_or(t);
             if is_phony_make_target(clean_t) {
                 continue;
             }
-            let entry = targets.entry(clean_t.to_string()).or_default();
+            if targets.len() >= MAKE_MAX_TARGETS && !targets.contains_key(clean_t) {
+                continue;
+            }
+            let (srcs, seen) = targets.entry(clean_t.to_string()).or_default();
             for rel in &resolved {
-                if !entry.contains(rel) {
-                    entry.push(rel.clone());
+                if srcs.len() >= MAKE_MAX_SOURCES_PER_TARGET || total_sources >= MAKE_MAX_TOTAL_SOURCES {
+                    break;
+                }
+                if seen.insert(rel.clone()) {
+                    srcs.push(rel.clone());
+                    total_sources += 1;
                 }
             }
         }
@@ -847,42 +996,138 @@ pub fn parse_makefile_programs(src: &str, dir: &str, files_set: &HashSet<&str>) 
 
     let mut out: Vec<TargetSpec> = targets
         .into_iter()
-        .filter(|(_, srcs)| !srcs.is_empty())
-        .map(|(name, sources)| TargetSpec { name, sources })
+        .filter(|(_, (srcs, _))| !srcs.is_empty())
+        .map(|(name, (sources, _))| TargetSpec { name, sources })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
+enum CmakeExpanded<'a> {
+    Slice(&'a [String]),
+    Single(String),
+    Borrowed(&'a str),
+    Empty,
+}
+
 /// Parses CMake `set(V ...)` and `add_executable(NAME src...)` declarations.
 pub fn parse_cmake_executables(src: &str, dir: &str) -> Vec<TargetSpec> {
-    let stripped: String = src.lines().map(|l| format!("{}\n", strip_hash_comment(l))).collect();
+    let mut stripped = String::with_capacity(src.len().saturating_add(1));
+    for line in src.lines() {
+        stripped.push_str(strip_hash_comment(line));
+        stripped.push('\n');
+    }
     let mut vars: HashMap<String, Vec<String>> = HashMap::new();
-    let mut calls: Vec<(String, Vec<String>)> = Vec::new();
+    let mut out = Vec::new();
+    let mut scan_budget = CMAKE_MAX_FILE_WORK_BYTES;
+    let mut expand_items = 0usize;
+    let mut total_sources = 0usize;
 
-    // Scan `ident(...)` invocations across lines.
+    // Scan `set(...)` and `add_executable(...)` invocations across lines.
     let bytes = stripped.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() >= CMAKE_MAX_TARGETS
+            || total_sources >= CMAKE_MAX_TOTAL_SOURCES
+            || expand_items >= CMAKE_MAX_EXPAND_ITEMS
+            || scan_budget == 0
+        {
+            break;
+        }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let cmd = &stripped[start..i];
+            let is_set = cmd.eq_ignore_ascii_case("set");
+            let is_add_exec = !is_set && cmd.eq_ignore_ascii_case("add_executable");
+            if !is_set && !is_add_exec {
+                continue;
+            }
             let mut j = i;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < bytes.len()
-                && bytes[j] == b'('
-                && let Some(end) = find_cmake_closing_paren(bytes, j)
-            {
+            if j < bytes.len() && bytes[j] == b'(' {
+                let max_scan = CMAKE_MAX_CALL_BYTES.min(scan_budget);
+                let (found, scanned) = find_cmake_closing_paren(bytes, j, max_scan);
+                scan_budget = scan_budget.saturating_sub(scanned);
+                let Some(end) = found else {
+                    i = j + 1;
+                    continue;
+                };
                 let body = &stripped[j + 1..end];
-                let cmd_low = cmd.to_ascii_lowercase();
-                if cmd_low == "set" || cmd_low == "add_executable" {
-                    let toks = tokenize_cmake_args(body);
-                    calls.push((cmd_low, toks));
+                let toks = tokenize_cmake_args(body);
+                if is_set {
+                    if let Some((var, rest)) = toks.split_first()
+                        && !var.contains('$')
+                    {
+                        // Stop before CACHE / PARENT_SCOPE keywords.
+                        let vals: Vec<String> = rest
+                            .iter()
+                            .take_while(|t| !matches!(t.as_str(), "CACHE" | "PARENT_SCOPE" | "FORCE"))
+                            .take(CMAKE_MAX_VAR_VALUES)
+                            .cloned()
+                            .collect();
+                        vars.insert(var.clone(), vals);
+                    }
+                } else if !toks.is_empty() {
+                    let name = &toks[0];
+                    let rest = &toks[1..];
+                    if !name.contains('$')
+                        && !rest.iter().any(|t| matches!(t.as_str(), "ALIAS" | "IMPORTED" | "INTERFACE"))
+                    {
+                        let mut sources = Vec::new();
+                        let mut seen_sources = HashSet::new();
+                        'tok_loop: for tok in rest {
+                            if matches!(tok.as_str(), "WIN32" | "MACOSX_BUNDLE" | "EXCLUDE_FROM_ALL") {
+                                continue;
+                            }
+                            let expanded = expand_cmake_one_level(tok, &vars);
+                            let mut push_src = |s: &str| -> bool {
+                                expand_items += 1;
+                                if expand_items > CMAKE_MAX_EXPAND_ITEMS {
+                                    return false;
+                                }
+                                if s.contains('$') || s.is_empty() || s.len() > CMAKE_MAX_EXPAND_BYTES {
+                                    return true;
+                                }
+                                let rel = join_rel(dir, s.strip_prefix("./").unwrap_or(s));
+                                if rel.is_empty() {
+                                    return true;
+                                }
+                                if seen_sources.insert(rel.clone()) {
+                                    sources.push(rel);
+                                    total_sources += 1;
+                                }
+                                sources.len() < CMAKE_MAX_SOURCES_PER_TARGET && total_sources < CMAKE_MAX_TOTAL_SOURCES
+                            };
+                            match expanded {
+                                CmakeExpanded::Slice(slice) => {
+                                    for item in slice {
+                                        if !push_src(item) {
+                                            break 'tok_loop;
+                                        }
+                                    }
+                                }
+                                CmakeExpanded::Single(s) => {
+                                    if !push_src(&s) {
+                                        break 'tok_loop;
+                                    }
+                                }
+                                CmakeExpanded::Borrowed(s) => {
+                                    if !push_src(s) {
+                                        break 'tok_loop;
+                                    }
+                                }
+                                CmakeExpanded::Empty => {}
+                            }
+                        }
+                        if !sources.is_empty() {
+                            out.push(TargetSpec { name: name.clone(), sources });
+                        }
+                    }
                 }
                 i = end + 1;
                 continue;
@@ -891,61 +1136,18 @@ pub fn parse_cmake_executables(src: &str, dir: &str) -> Vec<TargetSpec> {
             i += 1;
         }
     }
-
-    let mut out = Vec::new();
-    for (cmd, toks) in calls {
-        if cmd == "set" {
-            if let Some((var, rest)) = toks.split_first()
-                && !var.contains('$')
-            {
-                // Stop before CACHE / PARENT_SCOPE keywords.
-                let vals: Vec<String> = rest
-                    .iter()
-                    .take_while(|t| !matches!(t.as_str(), "CACHE" | "PARENT_SCOPE" | "FORCE"))
-                    .cloned()
-                    .collect();
-                vars.insert(var.clone(), vals);
-            }
-        } else if cmd == "add_executable" && !toks.is_empty() {
-            let name = &toks[0];
-            if name.contains('$') {
-                continue;
-            }
-            let rest = &toks[1..];
-            if rest.iter().any(|t| matches!(t.as_str(), "ALIAS" | "IMPORTED" | "INTERFACE")) {
-                continue;
-            }
-            let mut sources = Vec::new();
-            for tok in rest {
-                if matches!(tok.as_str(), "WIN32" | "MACOSX_BUNDLE" | "EXCLUDE_FROM_ALL") {
-                    continue;
-                }
-                for expanded in expand_cmake_one_level(tok, &vars) {
-                    if expanded.contains('$') || expanded.is_empty() {
-                        continue;
-                    }
-                    let rel = join_rel(dir, expanded.strip_prefix("./").unwrap_or(&expanded));
-                    if !sources.contains(&rel) {
-                        sources.push(rel);
-                    }
-                }
-            }
-            if !sources.is_empty() {
-                out.push(TargetSpec { name: name.clone(), sources });
-            }
-        }
-    }
     out
 }
 
-fn find_cmake_closing_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
+fn find_cmake_closing_paren(bytes: &[u8], open_idx: usize, max_bytes: usize) -> (Option<usize>, usize) {
+    let limit = open_idx.saturating_add(max_bytes).min(bytes.len());
     let mut depth = 0usize;
     let mut in_quote = false;
     let mut i = open_idx;
-    while i < bytes.len() {
+    while i < limit {
         let b = bytes[i];
         if in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
+            if b == b'\\' && i + 1 < limit {
                 i += 2;
                 continue;
             }
@@ -959,7 +1161,7 @@ fn find_cmake_closing_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(i);
+                        return (Some(i), i - open_idx + 1);
                     }
                 }
                 _ => {}
@@ -967,7 +1169,7 @@ fn find_cmake_closing_paren(bytes: &[u8], open_idx: usize) -> Option<usize> {
         }
         i += 1;
     }
-    None
+    (None, i - open_idx)
 }
 
 fn tokenize_cmake_args(body: &str) -> Vec<String> {
@@ -1007,29 +1209,63 @@ fn tokenize_cmake_args(body: &str) -> Vec<String> {
     out
 }
 
-fn expand_cmake_one_level(tok: &str, vars: &HashMap<String, Vec<String>>) -> Vec<String> {
+fn expand_cmake_one_level<'a>(tok: &'a str, vars: &'a HashMap<String, Vec<String>>) -> CmakeExpanded<'a> {
     if let Some(inner) = tok.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+        && !inner.is_empty()
         && !inner.contains('$')
+        && !inner.contains('{')
+        && !inner.contains('}')
     {
-        if let Some(vals) = vars.get(inner) {
-            return vals.clone();
-        }
-        return Vec::new();
+        return match vars.get(inner) {
+            Some(vals) => CmakeExpanded::Slice(vals.as_slice()),
+            None => CmakeExpanded::Empty,
+        };
     }
-    if tok.contains("${") {
-        // Inline `${VAR}` inside a path like `${SRC_DIR}/main.c`: only expand single-value vars.
-        let mut s = tok.to_string();
-        for (k, vals) in vars {
-            if vals.len() == 1 {
-                let pat = format!("${{{k}}}");
-                if s.contains(&pat) {
-                    s = s.replace(&pat, &vals[0]);
+    if !tok.contains("${") {
+        return CmakeExpanded::Borrowed(tok);
+    }
+    // Single left-to-right pass over inline `${VAR}` references (strictly one-level,
+    // never re-scanning substituted output, and capped at `CMAKE_MAX_EXPAND_BYTES`).
+    let bytes = tok.as_bytes();
+    let mut out = String::with_capacity(tok.len().min(CMAKE_MAX_EXPAND_BYTES));
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            let name_start = i + 2;
+            let mut j = name_start;
+            while j < bytes.len() && bytes[j] != b'}' && bytes[j] != b'$' && bytes[j] != b'{' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'}' && j > name_start {
+                let var_name = &tok[name_start..j];
+                if let Some(vals) = vars.get(var_name)
+                    && vals.len() == 1
+                {
+                    let val = &vals[0];
+                    if out.len().saturating_add(val.len()) > CMAKE_MAX_EXPAND_BYTES {
+                        return CmakeExpanded::Empty;
+                    }
+                    out.push_str(val);
+                    i = j + 1;
+                    continue;
                 }
+                let lit = &tok[i..=j];
+                if out.len().saturating_add(lit.len()) > CMAKE_MAX_EXPAND_BYTES {
+                    return CmakeExpanded::Empty;
+                }
+                out.push_str(lit);
+                i = j + 1;
+                continue;
             }
         }
-        return vec![s];
+        let ch = tok[i..].chars().next().unwrap_or('\0');
+        if out.len().saturating_add(ch.len_utf8()) > CMAKE_MAX_EXPAND_BYTES {
+            return CmakeExpanded::Empty;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    vec![tok.to_string()]
+    CmakeExpanded::Single(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1039,8 +1275,26 @@ pub struct CargoTarget {
     pub is_example: bool,
 }
 
+fn files_with_prefix<'a>(sorted_files: &'a [&'a str], prefix: &str) -> &'a [&'a str] {
+    let start = sorted_files.partition_point(|&f| f < prefix);
+    let rest = &sorted_files[start..];
+    let len = rest.partition_point(|&f| f.starts_with(prefix));
+    &rest[..len]
+}
+
 /// Parses `Cargo.toml` explicit `[[bin]]` / `[[example]]` targets and default bin/example paths.
 pub fn parse_cargo_toml(src: &str, dir: &str, files_set: &HashSet<&str>) -> Vec<CargoTarget> {
+    let mut sorted_files: Vec<&str> = files_set.iter().copied().collect();
+    sorted_files.sort_unstable();
+    parse_cargo_toml_with_sorted(src, dir, files_set, &sorted_files)
+}
+
+fn parse_cargo_toml_with_sorted(
+    src: &str,
+    dir: &str,
+    files_set: &HashSet<&str>,
+    sorted_files: &[&str],
+) -> Vec<CargoTarget> {
     let Ok(table) = src.parse::<toml::Table>() else { return Vec::new() };
     let pkg = table.get("package").and_then(toml::Value::as_table);
     let pkg_name = pkg.and_then(|p| p.get("name")).and_then(toml::Value::as_str).map(str::to_string);
@@ -1067,7 +1321,7 @@ pub fn parse_cargo_toml(src: &str, dir: &str, files_set: &HashSet<&str>) -> Vec<
                     join_rel(dir, "src/main.rs")
                 }
             };
-            if seen_paths.insert(rel.clone()) {
+            if !rel.is_empty() && seen_paths.insert(rel.clone()) {
                 out.push(CargoTarget { name: name.to_string(), rel_path: rel, is_example: false });
             }
         }
@@ -1080,9 +1334,17 @@ pub fn parse_cargo_toml(src: &str, dir: &str, files_set: &HashSet<&str>) -> Vec<
             let rel = if let Some(path) = et.get("path").and_then(toml::Value::as_str) {
                 join_rel(dir, path.strip_prefix("./").unwrap_or(path))
             } else {
-                join_rel(dir, &format!("examples/{name}.rs"))
+                let cand1 = join_rel(dir, &format!("examples/{name}.rs"));
+                let cand2 = join_rel(dir, &format!("examples/{name}/main.rs"));
+                if files_set.contains(cand1.as_str()) {
+                    cand1
+                } else if files_set.contains(cand2.as_str()) {
+                    cand2
+                } else {
+                    cand1
+                }
             };
-            if seen_paths.insert(rel.clone()) {
+            if !rel.is_empty() && seen_paths.insert(rel.clone()) {
                 out.push(CargoTarget { name: name.to_string(), rel_path: rel, is_example: true });
             }
         }
@@ -1095,9 +1357,7 @@ pub fn parse_cargo_toml(src: &str, dir: &str, files_set: &HashSet<&str>) -> Vec<
             out.push(CargoTarget { name, rel_path: default_main, is_example: false });
         }
         let bin_prefix = format!("{}/", join_rel(dir, "src/bin"));
-        let mut bin_files: Vec<&str> = files_set.iter().copied().filter(|f| f.starts_with(&bin_prefix)).collect();
-        bin_files.sort_unstable();
-        for f in bin_files {
+        for &f in files_with_prefix(sorted_files, &bin_prefix) {
             let rest = &f[bin_prefix.len()..];
             let target_name = if let Some(stem) = rest.strip_suffix(".rs")
                 && !stem.contains('/')
@@ -1120,9 +1380,7 @@ pub fn parse_cargo_toml(src: &str, dir: &str, files_set: &HashSet<&str>) -> Vec<
 
     if autoexamples {
         let ex_prefix = format!("{}/", join_rel(dir, "examples"));
-        let mut ex_files: Vec<&str> = files_set.iter().copied().filter(|f| f.starts_with(&ex_prefix)).collect();
-        ex_files.sort_unstable();
-        for f in ex_files {
+        for &f in files_with_prefix(sorted_files, &ex_prefix) {
             let rest = &f[ex_prefix.len()..];
             let target_name = if let Some(stem) = rest.strip_suffix(".rs")
                 && !stem.contains('/')
@@ -1165,9 +1423,14 @@ static QUOTED_STR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"["']([^"'
 /// Parses literal Bazel `*_binary(...)` blocks (ignoring `glob(...)`, max 16 KiB per block).
 pub fn parse_bazel_build(src: &str, dir: &str) -> Vec<BazelTarget> {
     let mut out = Vec::new();
+    let mut scan_budget = BAZEL_MAX_FILE_WORK_BYTES;
+    let mut total_sources = 0usize;
     let bytes = src.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() >= BAZEL_MAX_TARGETS || total_sources >= BAZEL_MAX_TOTAL_SOURCES || scan_budget == 0 {
+            break;
+        }
         if bytes[i] == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
@@ -1185,31 +1448,46 @@ pub fn parse_bazel_build(src: &str, dir: &str) -> Vec<BazelTarget> {
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j < bytes.len()
-                    && bytes[j] == b'('
-                    && let Some(end) = find_starlark_closing_paren(bytes, j, BAZEL_MAX_BLOCK_BYTES)
-                {
+                if j < bytes.len() && bytes[j] == b'(' {
+                    let max_scan = BAZEL_MAX_BLOCK_BYTES.min(scan_budget);
+                    let (found, scanned) = find_starlark_closing_paren(bytes, j, max_scan);
+                    scan_budget = scan_budget.saturating_sub(scanned);
+                    let Some(end) = found else {
+                        i = j + 1;
+                        continue;
+                    };
                     let block = strip_starlark_comments(&src[j + 1..end]);
                     if let Some(name) = BAZEL_NAME_RE.captures(&block).and_then(|c| c.get(1)).map(|m| m.as_str()) {
                         let mut sources = Vec::new();
+                        let mut seen_sources = HashSet::new();
                         if let Some(main_f) = BAZEL_MAIN_RE.captures(&block).and_then(|c| c.get(1)).map(|m| m.as_str())
                             && !main_f.starts_with("//")
                             && !main_f.starts_with('@')
                         {
-                            sources.push(join_rel(dir, main_f.trim_start_matches(':')));
+                            let rel = join_rel(dir, main_f.trim_start_matches(':'));
+                            if !rel.is_empty() && seen_sources.insert(rel.clone()) {
+                                sources.push(rel);
+                                total_sources += 1;
+                            }
                         }
                         if let Some(srcs_inner) =
                             BAZEL_SRCS_RE.captures(&block).and_then(|c| c.get(1)).map(|m| m.as_str())
                             && !srcs_inner.contains("glob(")
                         {
                             for cap in QUOTED_STR_RE.captures_iter(srcs_inner) {
+                                if sources.len() >= BAZEL_MAX_SOURCES_PER_TARGET
+                                    || total_sources >= BAZEL_MAX_TOTAL_SOURCES
+                                {
+                                    break;
+                                }
                                 let s = cap[1].trim();
                                 if s.starts_with("//") || s.starts_with('@') || s.contains('*') {
                                     continue;
                                 }
                                 let rel = join_rel(dir, s.trim_start_matches(':'));
-                                if !sources.contains(&rel) {
+                                if !rel.is_empty() && seen_sources.insert(rel.clone()) {
                                     sources.push(rel);
+                                    total_sources += 1;
                                 }
                             }
                         }
@@ -1230,8 +1508,8 @@ pub fn parse_bazel_build(src: &str, dir: &str) -> Vec<BazelTarget> {
     out
 }
 
-fn find_starlark_closing_paren(bytes: &[u8], open_idx: usize, max_bytes: usize) -> Option<usize> {
-    let limit = (open_idx + max_bytes).min(bytes.len());
+fn find_starlark_closing_paren(bytes: &[u8], open_idx: usize, max_bytes: usize) -> (Option<usize>, usize) {
+    let limit = open_idx.saturating_add(max_bytes).min(bytes.len());
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
     let mut i = open_idx;
@@ -1258,7 +1536,7 @@ fn find_starlark_closing_paren(bytes: &[u8], open_idx: usize, max_bytes: usize) 
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Some(i);
+                        return (Some(i), i - open_idx + 1);
                     }
                 }
                 _ => {}
@@ -1266,7 +1544,7 @@ fn find_starlark_closing_paren(bytes: &[u8], open_idx: usize, max_bytes: usize) 
         }
         i += 1;
     }
-    None
+    (None, i - open_idx)
 }
 
 fn strip_starlark_comments(src: &str) -> String {
@@ -1672,17 +1950,38 @@ impl<'a> SymLookup<'a> {
     /// Resolves a manual pin strictly within its own file.
     fn resolve_pin(&mut self, pin: &PinnedEntry) -> Result<FileDefMatch, String> {
         let defs = self.defs_in_file(&pin.rel_path)?;
-        Ok(match_pin_in_defs(pin, &defs))
+        let res = match_pin_in_defs(pin, &defs);
+        if self.is_partial() && res == FileDefMatch::Missing && !pin.qualified_name.is_empty() {
+            // Partial arena snapshots only retain the immediate `owner_type` (dropping enclosing
+            // namespaces/modules), so allow a suffix match (`ns::A::f` -> `A::f`, `mod::f` -> `f`)
+            // without ever crossing unrelated qualifiers.
+            let suffix_defs: Vec<(DefKey, Option<i64>)> = defs
+                .into_iter()
+                .filter(|(d, _)| {
+                    d.name == pin.name
+                        && !d.qualified_name.is_empty()
+                        && pin
+                            .qualified_name
+                            .strip_suffix(&d.qualified_name)
+                            .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('.'))
+                })
+                .collect();
+            if !suffix_defs.is_empty() {
+                let relaxed = PinnedEntry { qualified_name: String::new(), ..pin.clone() };
+                return Ok(match_pin_in_defs(&relaxed, &suffix_defs));
+            }
+        }
+        Ok(res)
     }
 
-    /// Global unscoped lookup by name (applies `!is_declaration` and `is_entry_symbol_kind`
-    /// before the SQL limit).
-    fn defs_by_name(&mut self, name: &str, lang: Option<LanguageId>) -> Result<Vec<(DefKey, Option<i64>)>, String> {
+    /// Global unscoped lookup by name (applies `!is_declaration`, `is_entry_symbol_kind`,
+    /// and exact `langs` filter before the SQL limit).
+    fn defs_by_name(&mut self, name: &str, langs: Option<&[LanguageId]>) -> Result<Vec<(DefKey, Option<i64>)>, String> {
         if let Some(by_name) = &self.arena_by_name {
             let mut out = Vec::new();
             if let Some(defs) = by_name.get(name) {
                 for d in defs {
-                    if lang.is_none_or(|l| l.compatible_family().contains(&d.lang)) {
+                    if langs.is_none_or(|ls| ls.contains(&d.lang)) {
                         out.push((d.clone(), None));
                     }
                 }
@@ -1691,7 +1990,7 @@ impl<'a> SymLookup<'a> {
         }
         let (rows, trunc) = self
             .reader
-            .entry_symbols_by_name(name, lang, UNSCOPED_NAME_LIMIT)
+            .entry_symbols_by_name(name, langs, UNSCOPED_NAME_LIMIT)
             .map_err(|e| format!("index read failed: {e}"))?;
         if trunc {
             self.truncated_unscoped = true;
@@ -1710,46 +2009,68 @@ impl<'a> SymLookup<'a> {
     }
 }
 
+fn qualifiers_compatible(pin: &PinnedEntry, def: &DefKey) -> bool {
+    pin.qualified_name.is_empty() || def.qualified_name.is_empty() || def.qualified_name == pin.qualified_name
+}
+
+fn pick_by_col(cands: &[&(DefKey, Option<i64>)], want_col: u32) -> FileDefMatch {
+    let by_col: Vec<_> = cands.iter().copied().filter(|(d, _)| d.col == want_col).collect();
+    if by_col.len() == 1 { FileDefMatch::Found(by_col[0].0.clone(), by_col[0].1) } else { FileDefMatch::Ambiguous }
+}
+
 /// Resolves `pin` against entry-eligible definitions already constrained to `pin.rel_path`.
 pub fn match_pin_in_defs(pin: &PinnedEntry, defs: &[(DefKey, Option<i64>)]) -> FileDefMatch {
     let want_line = u32::try_from(pin.line).unwrap_or(u32::MAX);
-    // 1. Exact qualified name + line.
+    let want_col = u32::try_from(pin.col).unwrap_or(u32::MAX);
+    // 1. Exact qualified name + line (breaking same-line overload ties by `pin.col`).
     if !pin.qualified_name.is_empty() {
         let exact: Vec<_> =
             defs.iter().filter(|(d, _)| d.qualified_name == pin.qualified_name && d.line == want_line).collect();
         if exact.len() == 1 {
             return FileDefMatch::Found(exact[0].0.clone(), exact[0].1);
         }
+        if exact.len() > 1 {
+            return pick_by_col(&exact, want_col);
+        }
     }
-    // 2. Exact name + line.
-    let exact_name: Vec<_> = defs.iter().filter(|(d, _)| d.name == pin.name && d.line == want_line).collect();
+    // 2. Exact name + line (respecting non-empty qualifiers and breaking ties by `pin.col`).
+    let exact_name: Vec<_> = defs
+        .iter()
+        .filter(|(d, _)| d.name == pin.name && d.line == want_line && qualifiers_compatible(pin, d))
+        .collect();
     if exact_name.len() == 1 {
         return FileDefMatch::Found(exact_name[0].0.clone(), exact_name[0].1);
     }
     if exact_name.len() > 1 {
-        return FileDefMatch::Ambiguous;
+        return pick_by_col(&exact_name, want_col);
     }
     // 3. Unique nearest line matching qualified name.
     if !pin.qualified_name.is_empty() {
         let q_cands: Vec<_> = defs.iter().filter(|(d, _)| d.qualified_name == pin.qualified_name).collect();
         if !q_cands.is_empty() {
-            return pick_unique_nearest(&q_cands, want_line);
+            return pick_unique_nearest(&q_cands, want_line, want_col);
         }
     }
-    // 4. Unique nearest line matching unqualified name.
-    let n_cands: Vec<_> = defs.iter().filter(|(d, _)| d.name == pin.name).collect();
+    // 4. Unique nearest line matching unqualified name (never crossing distinct non-empty qualifiers).
+    let n_cands: Vec<_> = defs.iter().filter(|(d, _)| d.name == pin.name && qualifiers_compatible(pin, d)).collect();
     if !n_cands.is_empty() {
-        return pick_unique_nearest(&n_cands, want_line);
+        return pick_unique_nearest(&n_cands, want_line, want_col);
     }
     FileDefMatch::Missing
 }
 
-fn pick_unique_nearest(cands: &[&(DefKey, Option<i64>)], want_line: u32) -> FileDefMatch {
+fn pick_unique_nearest(cands: &[&(DefKey, Option<i64>)], want_line: u32, want_col: u32) -> FileDefMatch {
     let Some(min_dist) = cands.iter().map(|(d, _)| d.line.abs_diff(want_line)).min() else {
         return FileDefMatch::Missing;
     };
-    let best: Vec<_> = cands.iter().filter(|(d, _)| d.line.abs_diff(want_line) == min_dist).collect();
-    if best.len() == 1 { FileDefMatch::Found(best[0].0.clone(), best[0].1) } else { FileDefMatch::Ambiguous }
+    let best: Vec<_> = cands.iter().copied().filter(|(d, _)| d.line.abs_diff(want_line) == min_dist).collect();
+    if best.len() == 1 {
+        return FileDefMatch::Found(best[0].0.clone(), best[0].1);
+    }
+    if best.len() > 1 && best.iter().all(|(d, _)| d.line == best[0].0.line) {
+        return pick_by_col(&best, want_col);
+    }
+    FileDefMatch::Ambiguous
 }
 
 /// Pure file-scoped definition matcher shared by [`resolve_def_in_file`] and consistent
@@ -1814,6 +2135,125 @@ enum ParsedManifest {
     Java { mains: Vec<JavaMain> },
 }
 
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+fn strip_workspace_prefix<'a>(norm: &'a Path, canon_root: &Path, lex_input_root: Option<&Path>) -> Option<&'a Path> {
+    if let Ok(rel) = norm.strip_prefix(canon_root) {
+        return Some(rel);
+    }
+    if let Some(root) = lex_input_root
+        && let Ok(rel) = norm.strip_prefix(root)
+    {
+        return Some(rel);
+    }
+    None
+}
+
+fn resolve_compile_commands_paths(
+    pairs: Vec<(String, String)>,
+    canon_root: &Path,
+    input_root: &Path,
+    files_set: &HashSet<&str>,
+    cancel: &AtomicBool,
+) -> Result<(HashSet<String>, usize), String> {
+    let lex_input_root = input_root.is_absolute().then(|| lexical_normalize_path(input_root));
+    let lex_input_ref = lex_input_root.as_deref().filter(|p| *p != canon_root);
+    let mut in_build: HashSet<String> = HashSet::new();
+    let mut dir_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut seen_fallback_files: HashSet<PathBuf> = HashSet::new();
+    let mut canon_calls = 0usize;
+
+    for (dir, file) in pairs {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let file_p = Path::new(&file);
+        let joined = if file_p.is_absolute() {
+            file_p.to_path_buf()
+        } else {
+            let dir_p = Path::new(&dir);
+            if dir_p.is_absolute() { dir_p.join(file_p) } else { canon_root.join(dir_p).join(file_p) }
+        };
+        let norm = lexical_normalize_path(&joined);
+
+        // Skip external absolute paths that cannot resolve under the workspace root.
+        let Some(rel_path) = strip_workspace_prefix(&norm, canon_root, lex_input_ref) else {
+            continue;
+        };
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() || in_build.contains(&rel_str) {
+            continue;
+        }
+        // Fast path: matched directly against the walked workspace file set (zero syscalls).
+        if files_set.contains(rel_str.as_str()) {
+            in_build.insert(rel_str);
+            continue;
+        }
+
+        // Bounded fallback for symlinked paths inside the workspace.
+        let rebased = canon_root.join(rel_path);
+        let Some(file_name) = rebased.file_name() else {
+            continue;
+        };
+        let parent = rebased.parent().unwrap_or(canon_root);
+        let canon_parent = if parent == canon_root {
+            Some(canon_root.to_path_buf())
+        } else if let Some(cached) = dir_cache.get(parent) {
+            cached.clone()
+        } else if canon_calls < MAX_COMPILE_DB_CANON_CALLS {
+            canon_calls += 1;
+            let resolved = parent.canonicalize().ok().filter(|p| p.starts_with(canon_root));
+            if dir_cache.len() < MAX_COMPILE_DB_DIR_CACHE {
+                dir_cache.insert(parent.to_path_buf(), resolved.clone());
+            }
+            resolved
+        } else {
+            None
+        };
+        let Some(canon_parent) = canon_parent else {
+            continue;
+        };
+        let cand = canon_parent.join(file_name);
+        if let Ok(cand_rel) = cand.strip_prefix(canon_root) {
+            let cand_str = cand_rel.to_string_lossy().replace('\\', "/");
+            if in_build.contains(&cand_str) {
+                continue;
+            }
+            if files_set.contains(cand_str.as_str()) {
+                in_build.insert(cand_str);
+                continue;
+            }
+        }
+        if canon_calls < MAX_COMPILE_DB_CANON_CALLS && seen_fallback_files.insert(cand.clone()) {
+            canon_calls += 1;
+            if let Ok(canon) = cand.canonicalize()
+                && let Ok(rel) = canon.strip_prefix(canon_root)
+                && canon.is_file()
+            {
+                in_build.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    Ok((in_build, canon_calls))
+}
+
 /// Runs static, read-only entry-point discovery off the UI thread.
 pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Discovery, String> {
     if cancel.load(Ordering::Relaxed) {
@@ -1838,24 +2278,9 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
                 if trunc {
                     notes.push(format!("{cand} exceeded {MAX_COMPILE_DB_RECORDS} records (truncated)"));
                 }
-                for (dir, file) in pairs {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err("cancelled".into());
-                    }
-                    let file_p = Path::new(&file);
-                    let joined = if file_p.is_absolute() {
-                        file_p.to_path_buf()
-                    } else {
-                        let dir_p = Path::new(&dir);
-                        if dir_p.is_absolute() { dir_p.join(file_p) } else { canon_root.join(dir_p).join(file_p) }
-                    };
-                    if let Ok(canon) = joined.canonicalize()
-                        && let Ok(rel) = canon.strip_prefix(&canon_root)
-                        && canon.is_file()
-                    {
-                        in_build.insert(rel.to_string_lossy().replace('\\', "/"));
-                    }
-                }
+                let (resolved, _) =
+                    resolve_compile_commands_paths(pairs, &canon_root, &input.root, &files_set, cancel)?;
+                in_build = resolved;
                 break;
             }
             Err(_) => {
@@ -1873,6 +2298,7 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
         manifest_paths.truncate(MAX_MANIFESTS);
     }
 
+    let mut sorted_files: Option<Vec<&str>> = None;
     let mut parsed_manifests: Vec<ParsedManifest> = Vec::new();
     for (rel, kind) in manifest_paths {
         if cancel.load(Ordering::Relaxed) {
@@ -1904,7 +2330,12 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
                 }
             }
             ManifestKind::Cargo => {
-                let targets = parse_cargo_toml(&text, dir, &files_set);
+                let sorted = sorted_files.get_or_insert_with(|| {
+                    let mut v: Vec<&str> = files_set.iter().copied().collect();
+                    v.sort_unstable();
+                    v
+                });
+                let targets = parse_cargo_toml_with_sorted(&text, dir, &files_set, sorted);
                 if !targets.is_empty() {
                     parsed_manifests.push(ParsedManifest::Cargo { targets });
                 }
@@ -1972,19 +2403,25 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
                 }
                 for t in targets {
                     for s in &t.sources {
-                        needed_files.insert(s.clone());
+                        if files_set.contains(s.as_str()) {
+                            needed_files.insert(s.clone());
+                        }
                     }
                 }
             }
             ParsedManifest::Cargo { targets } => {
                 for t in targets {
-                    needed_files.insert(t.rel_path.clone());
+                    if files_set.contains(t.rel_path.as_str()) {
+                        needed_files.insert(t.rel_path.clone());
+                    }
                 }
             }
             ParsedManifest::Bazel { targets } => {
                 for t in targets {
                     for s in &t.sources {
-                        needed_files.insert(s.clone());
+                        if files_set.contains(s.as_str()) {
+                            needed_files.insert(s.clone());
+                        }
                     }
                     if t.main_class.is_some() {
                         needed_names.insert("main".into());
@@ -2183,6 +2620,9 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
                 }
                 for target in targets {
                     for rel in &target.sources {
+                        if !files_set.contains(rel.as_str()) {
+                            continue;
+                        }
                         for (def, sym_id) in lookup.defs_in_file(rel)? {
                             if well_known_allowed(&def.name, def.lang) {
                                 add_resolved(
@@ -2200,6 +2640,9 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
             }
             ParsedManifest::Cargo { targets } => {
                 for t in targets {
+                    if !files_set.contains(t.rel_path.as_str()) {
+                        continue;
+                    }
                     for (def, sym_id) in lookup.defs_in_file(&t.rel_path)? {
                         if def.name == "main" {
                             add_resolved(
@@ -2218,6 +2661,9 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
                 for t in targets {
                     let mut matched_any = false;
                     for rel in &t.sources {
+                        if !files_set.contains(rel.as_str()) {
+                            continue;
+                        }
                         for (def, sym_id) in lookup.defs_in_file(rel)? {
                             if well_known_allowed(&def.name, def.lang) {
                                 matched_any = true;
@@ -2320,10 +2766,12 @@ pub fn discover(input: &DiscoverInput, cancel: &Arc<AtomicBool>) -> Result<Disco
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        let lang_filter = if ASM_ONLY_NAMES.contains(&name) {
-            Some(LanguageId::Assembly)
+        let lang_filter: Option<&[LanguageId]> = if ASM_ONLY_NAMES.contains(&name) {
+            Some(ASM_ONLY_LANGS)
         } else if C_CPP_NAMES.contains(&name) {
-            Some(LanguageId::C)
+            Some(C_CPP_LANGS)
+        } else if NATIVE_RUST_NAMES.contains(&name) {
+            Some(NATIVE_RUST_LANGS)
         } else {
             None
         };
@@ -2430,7 +2878,7 @@ fn resolve_java_main_entry(
     source: EntrySource,
     in_build: &HashSet<String>,
 ) -> Result<(), String> {
-    let all_mains = lookup.defs_by_name("main", Some(LanguageId::Java))?;
+    let all_mains = lookup.defs_by_name("main", Some(&[LanguageId::Java]))?;
     let owner_matches: Vec<(DefKey, Option<i64>)> = all_mains
         .into_iter()
         .filter(|(d, _)| {
@@ -2698,5 +3146,349 @@ java_binary(\n\
         assert_eq!(names, vec!["run_harness", "Reset_Handler", "main", "test_a"]);
         assert!(list[0].is_eligible_for_auto(), "pinned test must be eligible for auto");
         assert!(!list[3].is_eligible_for_auto(), "unpinned test must stay excluded from auto");
+    }
+
+    #[test]
+    fn makefile_suffix_subst_bounds_memory_on_adversarial_expansion() {
+        let words = "a ".repeat(32_768);
+        let suffix = "x".repeat(180 * 1024);
+        let src = format!("A := {words}\nB := $(A:={suffix})\nbin_PROGRAMS = app\napp_SOURCES = $(B)\n");
+        let files: HashSet<&str> = ["main.c"].into_iter().collect();
+        let progs = parse_makefile_programs(&src, "", &files);
+        assert!(progs.is_empty());
+
+        let mut vars = HashMap::new();
+        vars.insert("A".into(), words);
+        let mut budget = MakeBudget::new();
+        let out = expand_make_value(&format!("$(A:={suffix})"), &vars, 0, &mut budget);
+        assert!(out.len() <= MAKE_MAX_EXPAND_BYTES);
+    }
+
+    #[test]
+    fn makefile_adversarial_plus_eq_unclosed_parens_and_many_targets_stay_bounded() {
+        // 1. 32k `+=` appends must mutate in place and cap at MAKE_MAX_EXPAND_BYTES.
+        let mut plus_eq = String::new();
+        for _ in 0..32_768 {
+            plus_eq.push_str("X += a\n");
+        }
+        let files: HashSet<&str> = ["main.c"].into_iter().collect();
+        assert!(parse_makefile_programs(&plus_eq, "", &files).is_empty());
+
+        // 2. Unclosed `$(` chains must stay linear.
+        let unclosed = format!("X := {}\n", "$(".repeat(64_000));
+        assert!(parse_makefile_programs(&unclosed, "", &files).is_empty());
+
+        // 3. Large target x source cross-product must stay bounded.
+        let mut src_names = Vec::with_capacity(600);
+        for i in 0..600 {
+            src_names.push(format!("f{i}.c"));
+        }
+        let files_many: HashSet<&str> = src_names.iter().map(String::as_str).collect();
+        let mut rule = format!("S := {}\n", src_names.join(" "));
+        for i in 0..2_000 {
+            rule.push_str(&format!("t{i} "));
+        }
+        rule.push_str(": $(S)\n");
+        let progs = parse_makefile_programs(&rule, "", &files_many);
+        let total_srcs: usize = progs.iter().map(|p| p.sources.len()).sum();
+        assert!(progs.len() <= MAKE_MAX_TARGETS);
+        assert!(total_srcs <= MAKE_MAX_TOTAL_SOURCES);
+    }
+
+    #[test]
+    fn cmake_adversarial_oom_chained_expansion_unclosed_parens_and_inline_vars() {
+        // Valid inline single-value var expansion still works.
+        let valid = "set(SRC_DIR src)\nset(FILES main.c)\nadd_executable(app ${SRC_DIR}/${FILES})\n";
+        let got = parse_cmake_executables(valid, "");
+        assert_eq!(got, vec![TargetSpec { name: "app".into(), sources: vec!["src/main.c".into()] }]);
+
+        // 1. Oversized inline repetition (both within and above CMAKE_MAX_CALL_BYTES) cannot OOM.
+        let big = "a".repeat(2_048);
+        let reps_in_call = "${A}".repeat(2_000);
+        let oom_in_call = format!("set(A \"{big}\")\nadd_executable(app \"{reps_in_call}\")\n");
+        assert!(parse_cmake_executables(&oom_in_call, "").is_empty());
+        let reps_huge = "${A}".repeat(10_000);
+        let oom_huge = format!("set(A \"{big}\")\nadd_executable(app \"{reps_huge}\")\n");
+        assert!(parse_cmake_executables(&oom_huge, "").is_empty());
+
+        // 2. Chained `2^k` variable expansion is strictly one-level and discarded.
+        let mut chained = String::from("set(V0 aaaa)\n");
+        for i in 1..=30 {
+            chained.push_str(&format!("set(V{i} \"${{V{}}}x${{V{}}}\")\n", i - 1, i - 1));
+        }
+        chained.push_str("add_executable(app \"${V30}/main.c\")\n");
+        assert!(parse_cmake_executables(&chained, "").is_empty());
+
+        // 3. Unclosed non-target and target parens stay bounded.
+        let unclosed_other = "a(".repeat(64_000);
+        assert!(parse_cmake_executables(&unclosed_other, "").is_empty());
+        let unclosed_set = "set(".repeat(32_000);
+        assert!(parse_cmake_executables(&unclosed_set, "").is_empty());
+
+        // 4. Repeated multi-value var expansion deduplicates and respects caps.
+        let mut list = String::from("set(S");
+        for i in 0..400 {
+            list.push_str(&format!(" s{i}.c"));
+        }
+        list.push_str(")\nadd_executable(app");
+        for _ in 0..200 {
+            list.push_str(" ${S}");
+        }
+        list.push_str(")\n");
+        let parsed = parse_cmake_executables(&list, "");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].sources.len(), 400);
+    }
+
+    #[test]
+    fn cargo_toml_explicit_example_resolves_subdir_main_and_binary_search() {
+        let toml = "\
+[package]\n\
+name = \"demo\"\n\
+autoexamples = false\n\
+[[example]]\n\
+name = \"sub_ex\"\n\
+[[example]]\n\
+name = \"flat_ex\"\n\
+";
+        let files: HashSet<&str> =
+            ["examples/sub_ex/main.rs", "examples/flat_ex.rs", "src/main.rs"].into_iter().collect();
+        let got = parse_cargo_toml(toml, "", &files);
+        assert!(got.contains(&CargoTarget {
+            name: "sub_ex".into(),
+            rel_path: "examples/sub_ex/main.rs".into(),
+            is_example: true,
+        }));
+        assert!(got.contains(&CargoTarget {
+            name: "flat_ex".into(),
+            rel_path: "examples/flat_ex.rs".into(),
+            is_example: true,
+        }));
+
+        // Prefix binary search isolates a nested crate's bins/examples from sibling crates.
+        let auto_toml = "[package]\nname = \"crate_a\"\n";
+        let mono_files: HashSet<&str> = [
+            "crates/a/src/bin/tool.rs",
+            "crates/a/examples/demo/main.rs",
+            "crates/b/src/bin/other.rs",
+            "crates/b/examples/other_ex.rs",
+        ]
+        .into_iter()
+        .collect();
+        let mono_got = parse_cargo_toml(auto_toml, "crates/a", &mono_files);
+        assert_eq!(
+            mono_got,
+            vec![
+                CargoTarget { name: "tool".into(), rel_path: "crates/a/src/bin/tool.rs".into(), is_example: false },
+                CargoTarget {
+                    name: "demo".into(),
+                    rel_path: "crates/a/examples/demo/main.rs".into(),
+                    is_example: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn match_pin_in_defs_disambiguates_same_line_col_and_rejects_cross_qualifier() {
+        let mk_def = |qname: &str, name: &str, line: u32, col: u32| DefKey {
+            rel_path: "src/app.cpp".into(),
+            lang: LanguageId::Cpp,
+            qualified_name: qname.into(),
+            name: name.into(),
+            kind: SymbolKind::Method,
+            line,
+            col,
+        };
+
+        // Same-line overloads disambiguated by `pin.col` (both exact line and shifted together).
+        let overloads = vec![(mk_def("A::f", "f", 10, 5), Some(1)), (mk_def("A::f", "f", 10, 22), Some(2))];
+        let pin_second = PinnedEntry {
+            rel_path: "src/app.cpp".into(),
+            line: 10,
+            col: 22,
+            name: "f".into(),
+            qualified_name: "A::f".into(),
+        };
+        assert_eq!(match_pin_in_defs(&pin_second, &overloads), FileDefMatch::Found(overloads[1].0.clone(), Some(2)));
+
+        let pin_shifted = PinnedEntry { line: 7, ..pin_second.clone() };
+        assert_eq!(match_pin_in_defs(&pin_shifted, &overloads), FileDefMatch::Found(overloads[1].0.clone(), Some(2)));
+
+        let pin_unknown_col = PinnedEntry { col: 0, ..pin_second.clone() };
+        assert_eq!(match_pin_in_defs(&pin_unknown_col, &overloads), FileDefMatch::Ambiguous);
+
+        // Deleted `A::init` must NOT silently rebind to `B::init` or free function `init`.
+        let other_owner = vec![(mk_def("B::init", "init", 12, 4), Some(3)), (mk_def("init", "init", 20, 4), Some(4))];
+        let pin_a = PinnedEntry {
+            rel_path: "src/app.cpp".into(),
+            line: 12,
+            col: 4,
+            name: "init".into(),
+            qualified_name: "A::init".into(),
+        };
+        assert_eq!(match_pin_in_defs(&pin_a, &other_owner), FileDefMatch::Missing);
+
+        // Strict `DefKey` helper (`match_def_in_file_rows`) also refuses cross-owner fallback.
+        let b_stored = StoredSymbol {
+            id: 3,
+            file_id: 1,
+            rel_path: "src/app.cpp".into(),
+            lang: LanguageId::Cpp,
+            name: "init".into(),
+            qualified_name: "B::init".into(),
+            owner_type: Some("B".into()),
+            kind: SymbolKind::Method,
+            visibility: crate::model::Visibility::Public,
+            is_declaration: false,
+            line: 12,
+            col: 4,
+            start_line: 12,
+            end_line: 14,
+            signature: "void B::init()".into(),
+            parent_symbol_id: None,
+        };
+        assert_eq!(match_def_in_file_rows(&mk_def("A::init", "init", 12, 4), &[b_stored]), FileDefMatch::Missing);
+
+        // Legacy pin without `qualified_name` still resolves by unqualified name.
+        let legacy_pin = PinnedEntry { qualified_name: String::new(), ..pin_a };
+        assert_eq!(
+            match_pin_in_defs(&legacy_pin, &other_owner[..1]),
+            FileDefMatch::Found(other_owner[0].0.clone(), Some(3))
+        );
+    }
+
+    #[test]
+    fn compile_commands_fast_path_skips_external_paths_and_caches_dir_canon() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.c"), "int main(void) { return 0; }\n").unwrap();
+        std::fs::write(root.join("src/util.c"), "void util(void) {}\n").unwrap();
+
+        let files_set: HashSet<&str> = ["src/main.c", "src/util.c"].into_iter().collect();
+        let cancel = AtomicBool::new(false);
+
+        // 1. 20,000 external paths + normalized workspace paths must do ZERO canonicalize syscalls.
+        let mut pairs = Vec::with_capacity(20_002);
+        for i in 0..20_000 {
+            pairs.push((format!("/nonexistent-external-mount-{i}/dir"), format!("f{i}.c")));
+        }
+        pairs.push((root.join("build").to_string_lossy().into_owned(), "../src/main.c".into()));
+        pairs.push((".".into(), "src/util.c".into()));
+
+        let (in_build, canon_calls) = resolve_compile_commands_paths(pairs, &root, &root, &files_set, &cancel).unwrap();
+        assert_eq!(canon_calls, 0, "fast path and external skipping must not issue canonicalize calls");
+        assert!(in_build.contains("src/main.c"));
+        assert!(in_build.contains("src/util.c"));
+
+        // 2. Internal symlinked directory caches canonicalization across repeated files;
+        //    escaping symlink is rejected.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("secret.c"), "int main(void) { return 0; }\n").unwrap();
+            std::os::unix::fs::symlink(root.join("src"), root.join("src_link")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("escape_link")).unwrap();
+
+            let mut link_pairs = Vec::new();
+            for _ in 0..20 {
+                link_pairs.push((root.to_string_lossy().into_owned(), "src_link/main.c".into()));
+                link_pairs.push((root.to_string_lossy().into_owned(), "src_link/util.c".into()));
+                link_pairs.push((root.to_string_lossy().into_owned(), "escape_link/secret.c".into()));
+            }
+            let (in_build, canon_calls) =
+                resolve_compile_commands_paths(link_pairs, &root, &root, &files_set, &cancel).unwrap();
+            assert_eq!(canon_calls, 2, "each symlinked directory should canonicalize at most once");
+            assert!(in_build.contains("src/main.c"));
+            assert!(in_build.contains("src/util.c"));
+            assert_eq!(in_build.len(), 2);
+        }
+
+        // 3. Thousands of nonexistent in-workspace directories hit the canonicalize cap.
+        let missing_pairs: Vec<(String, String)> =
+            (0..3_000).map(|i| (root.to_string_lossy().into_owned(), format!("missing_{i}/a.c"))).collect();
+        let (in_build, canon_calls) =
+            resolve_compile_commands_paths(missing_pairs, &root, &root, &files_set, &cancel).unwrap();
+        assert!(in_build.is_empty());
+        assert_eq!(canon_calls, MAX_COMPILE_DB_CANON_CALLS);
+    }
+
+    #[test]
+    fn discover_asm_only_names_not_starved_by_c_symbols() {
+        use crate::index::store::{IndexedFile, Store};
+        use crate::model::{ExtractedSymbol, FileExtract, Visibility};
+        use crate::nav::buffer::DiskStamp;
+
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let store = Store::open_in(cache.path(), 2).unwrap();
+        let mut w = store.writer().unwrap();
+
+        let mk_sym = |name: &str, kind: SymbolKind| ExtractedSymbol {
+            name: name.into(),
+            qualified_name: name.into(),
+            kind,
+            visibility: Visibility::Public,
+            is_declaration: false,
+            owner_type: None,
+            line: 0,
+            col: 0,
+            start_line: 0,
+            end_line: 1,
+            signature: name.into(),
+            parent: None,
+        };
+
+        // Insert more than UNSCOPED_NAME_LIMIT C functions named `start` sorting ahead of `z_boot.S`.
+        let mut batch = Vec::with_capacity(UNSCOPED_NAME_LIMIT + 17);
+        let mut files: Vec<Arc<str>> = Vec::with_capacity(UNSCOPED_NAME_LIMIT + 17);
+        for i in 0..(UNSCOPED_NAME_LIMIT + 16) {
+            let rel = format!("a_{i:04}.c");
+            files.push(Arc::from(rel.as_str()));
+            batch.push(IndexedFile {
+                rel_path: rel,
+                lang: LanguageId::C,
+                stamp: DiskStamp { mtime_ns: 1, size: 10 },
+                line_count: 2,
+                extract: FileExtract { symbols: vec![mk_sym("start", SymbolKind::Function)], ..Default::default() },
+            });
+        }
+        files.push(Arc::from("z_boot.S"));
+        batch.push(IndexedFile {
+            rel_path: "z_boot.S".into(),
+            lang: LanguageId::Assembly,
+            stamp: DiskStamp { mtime_ns: 1, size: 10 },
+            line_count: 2,
+            extract: FileExtract { symbols: vec![mk_sym("start", SymbolKind::Label)], ..Default::default() },
+        });
+        w.write_batch(&batch).unwrap();
+        w.finish().unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let disc = discover(
+            &DiscoverInput {
+                root,
+                files: Arc::new(files),
+                reader: store.reader(),
+                arena_snapshot: None,
+                pins: Vec::new(),
+                config_symbols: Vec::new(),
+            },
+            &cancel,
+        )
+        .unwrap();
+
+        assert!(
+            disc.entries.iter().any(|e| e.rel_path() == "z_boot.S" && e.name() == "start"),
+            "Assembly `start` label must not be starved by >256 C `start` functions: {:?}",
+            disc.entries
+        );
+        assert!(
+            !disc.notes.iter().any(|n| n.contains("match limit")),
+            "C functions named `start` must not trigger false unscoped truncation note: {:?}",
+            disc.notes
+        );
     }
 }

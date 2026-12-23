@@ -9,16 +9,19 @@ use super::{App, AppEvent, Focus, Level, Overlay, PickItem, Picker, PickerKind, 
 use crate::entry::{self, DefKey, DiscoverInput, Discovery, EntryKind, EntryPoint};
 use crate::index::walker::Phase;
 use crate::model::LanguageId;
+use crate::nav::buffer::SourceBuffer;
 use crate::session::{MAX_PINNED_ENTRIES, PinnedEntry};
 use crate::text;
 use crate::tui::render::clip;
 use crate::tui::view::Cursor;
 
-/// Pending `:entry-flow` waiting for discovery to finish before launching the Startup Flow.
+/// Pending `:entry-flow` waiting for index completion and/or full discovery before launching
+/// the Startup Flow.
 #[derive(Clone, Debug)]
 pub(super) struct PendingEntryFlow {
     pub owner_token: u64,
     pub index_gen: u64,
+    pub waiting_for_index: bool,
 }
 
 /// Pending `g p` / `:entry-path` (or Entry Path `:graph-refresh`) waiting for index
@@ -32,7 +35,6 @@ pub(super) struct PendingEntryPath {
     pub line: u32,
     pub lang: LanguageId,
     pub is_refresh: bool,
-    pub keep_pin: bool,
     pub preserve_route_keys: Option<Vec<DefKey>>,
     pub preserve_node_key: Option<DefKey>,
     pub waiting_for_index: bool,
@@ -63,10 +65,10 @@ pub struct EntriesState {
 }
 
 impl App {
-    /// True when the current index has finished its initial load/walk and has lookup indexes.
+    /// True when the current index has finished its initial load/walk and the UI has processed
+    /// its `Done` / `ReadOnlyReady` event (avoiding races against the walker's progress atomic).
     pub(super) fn index_ready_for_full_discovery(&self) -> bool {
         self.index_initial_done
-            || self.index_progress().is_some_and(|(p, ..)| matches!(p, Phase::Done | Phase::ReadOnly))
     }
 
     /// Cancels any in-flight discovery job without dropping the currently displayed snapshot.
@@ -133,19 +135,35 @@ impl App {
         self.index_initial_done = true;
         self.entries.error = None;
         self.mark_call_graph_stale();
-        let waiting_path = self.entries.pending_path.take().filter(|pp| {
-            pp.waiting_for_index
-                && pp.index_gen == self.index_gen
+        let pending_path = self.entries.pending_path.take().filter(|pp| {
+            pp.index_gen == self.index_gen
                 && pp.owner_token == self.drawer.call_graph.owner_token
                 && (pp.is_refresh || !self.drawer.call_graph.pinned)
         });
+        let pending_flow = self
+            .entries
+            .pending_flow
+            .take()
+            .filter(|pf| pf.index_gen == self.index_gen && pf.owner_token == self.drawer.call_graph.owner_token);
         self.invalidate_entries(true);
-        if let Some(mut pp) = waiting_path {
+        if let Some(mut pp) = pending_path
+            && self.index.is_some()
+        {
             pp.waiting_for_index = false;
             self.entries.pending_path = Some(pp);
             self.drawer.call_graph.busy = true;
             self.drawer.call_graph.busy_label = Some("Finding routes…");
-            if !self.entries.busy && self.index.is_some() {
+            if !self.entries.busy {
+                self.start_entries_discovery();
+            }
+        } else if let Some(mut pf) = pending_flow
+            && self.index.is_some()
+        {
+            pf.waiting_for_index = false;
+            self.entries.pending_flow = Some(pf);
+            self.drawer.call_graph.busy = true;
+            self.drawer.call_graph.busy_label = None;
+            if !self.entries.busy {
                 self.start_entries_discovery();
             }
         }
@@ -184,6 +202,9 @@ impl App {
         {
             self.drawer.call_graph.busy = false;
             self.drawer.call_graph.busy_label = None;
+            if self.drawer.call_graph.graph.is_none() {
+                self.drawer.call_graph.error = Some(format!("index failed: {msg}"));
+            }
         }
         if let Some(pp) = self.entries.pending_path.take()
             && self.drawer.call_graph.owner_token == pp.owner_token
@@ -321,15 +342,35 @@ impl App {
         if content_rev != self.index_content_rev {
             let picker_open = matches!(&self.overlay, Some(Overlay::Picker(p)) if p.kind == PickerKind::EntryPoints);
             let has_pending_path = self.entries.pending_path.as_ref().is_some_and(|pp| !pp.waiting_for_index);
+            let has_pending_flow = self.entries.pending_flow.as_ref().is_some_and(|pf| !pf.waiting_for_index);
             self.entries.refresh_queued = false;
-            if (picker_open || has_pending_path) && self.index.is_some() {
+            if (picker_open || has_pending_path || has_pending_flow) && self.index.is_some() {
                 if let Some(Overlay::Picker(p)) = &mut self.overlay
                     && p.kind == PickerKind::EntryPoints
                 {
                     p.busy = true;
                 }
                 self.start_entries_discovery();
+            } else if self.index.is_none() {
+                if let Some(pf) = self.entries.pending_flow.take()
+                    && self.drawer.call_graph.owner_token == pf.owner_token
+                {
+                    self.drawer.call_graph.busy = false;
+                    self.drawer.call_graph.busy_label = None;
+                }
+                if let Some(pp) = self.entries.pending_path.take()
+                    && self.drawer.call_graph.owner_token == pp.owner_token
+                {
+                    self.drawer.call_graph.busy = false;
+                    self.drawer.call_graph.busy_label = None;
+                }
+                if let Some(Overlay::Picker(p)) = &mut self.overlay
+                    && p.kind == PickerKind::EntryPoints
+                {
+                    p.busy = false;
+                }
             }
+            self.dirty = true;
             return;
         }
 
@@ -374,7 +415,9 @@ impl App {
                         p.sel = pos;
                     }
                 }
-                if let Some(pf) = self.entries.pending_flow.take() {
+                if !arc.partial
+                    && let Some(pf) = self.entries.pending_flow.take()
+                {
                     if pf.index_gen == self.index_gen
                         && pf.owner_token == self.drawer.call_graph.owner_token
                         && self.layout.drawer
@@ -412,7 +455,6 @@ impl App {
                             pp.lang,
                             keys,
                             pp.is_refresh,
-                            pp.keep_pin,
                             pp.preserve_route_keys,
                             pp.preserve_node_key,
                             Some(pp.owner_token),
@@ -554,6 +596,9 @@ impl App {
         if self.index.is_none() {
             return self.toast(Level::Warn, "index is not available for graphs".into());
         }
+        if self.index_progress().is_some_and(|(p, ..)| p == Phase::Failed) {
+            return self.toast(Level::Warn, "index failed — startup flow unavailable".into());
+        }
         if let Some(def) = self.code_here_def() {
             self.launch_entry_flow_for_def(def, false, None);
             return;
@@ -567,7 +612,8 @@ impl App {
             return self.toast(Level::Info, "parsing file — try again in a moment".into());
         }
         // No enclosing function: pick the top-ranked auto-eligible entry.
-        if let Some(cached) = self.entries.cache.clone()
+        if self.index_ready_for_full_discovery()
+            && let Some(cached) = self.entries.cache.clone()
             && !cached.partial
             && self.entries.cache_rev == self.index_content_rev
         {
@@ -580,15 +626,23 @@ impl App {
             }
             return;
         }
-        // Cache missing or stale: reserve Call Graph owner token and queue behind discovery.
+        // Cache missing or stale: reserve Call Graph owner token and queue behind index/discovery.
         let owner_token = self.reserve_call_graph_owner();
-        self.entries.pending_flow = Some(PendingEntryFlow { owner_token, index_gen: self.index_gen });
+        let waiting_for_index = !self.index_ready_for_full_discovery();
+        self.entries.pending_flow =
+            Some(PendingEntryFlow { owner_token, index_gen: self.index_gen, waiting_for_index });
         self.drawer.tab = Some(Tab::CallGraph);
         self.drawer.last_graph_tab = Some(Tab::CallGraph);
         self.drawer.call_graph.busy = true;
+        self.drawer.call_graph.busy_label = waiting_for_index.then_some("Waiting for index…");
+        if self.drawer.call_graph.graph.is_none() {
+            self.drawer.call_graph.error = None;
+        }
         self.layout.drawer = true;
         self.focus = Focus::Drawer;
-        self.start_entries_discovery();
+        if !waiting_for_index {
+            self.start_entries_discovery();
+        }
         self.dirty = true;
     }
 
@@ -649,7 +703,7 @@ impl App {
             && self.entries.cache_rev == self.index_content_rev
         {
             let keys = entry::entry_keys_for_path(&cached);
-            self.start_entry_path_job(strict_target, rel_path, line, lang, keys, false, false, None, None, None, true);
+            self.start_entry_path_job(strict_target, rel_path, line, lang, keys, false, None, None, None, true);
             return;
         }
 
@@ -664,7 +718,6 @@ impl App {
             line,
             lang,
             is_refresh: false,
-            keep_pin: false,
             preserve_route_keys: None,
             preserve_node_key: None,
             waiting_for_index,
@@ -696,12 +749,14 @@ impl App {
         rel_path: String,
         line: u32,
         lang: LanguageId,
-        keep_pin: bool,
         preserve_route_keys: Option<Vec<DefKey>>,
         preserve_node_key: Option<DefKey>,
     ) {
         if self.index.is_none() {
             return self.toast(Level::Warn, "index is not available for entry paths".into());
+        }
+        if self.index_progress().is_some_and(|(p, ..)| p == Phase::Failed) {
+            return self.toast(Level::Warn, "index failed — entry paths unavailable".into());
         }
         if self.index_ready_for_full_discovery()
             && let Some(cached) = self.entries.cache.clone()
@@ -716,7 +771,6 @@ impl App {
                 lang,
                 keys,
                 true,
-                keep_pin,
                 preserve_route_keys,
                 preserve_node_key,
                 None,
@@ -734,7 +788,6 @@ impl App {
             line,
             lang,
             is_refresh: true,
-            keep_pin,
             preserve_route_keys,
             preserve_node_key,
             waiting_for_index,
@@ -746,6 +799,25 @@ impl App {
             self.start_entries_discovery();
         }
         self.dirty = true;
+    }
+
+    fn on_pins_changed(&mut self) {
+        self.save_session();
+        self.invalidate_entries(true);
+        if self.drawer.call_graph.is_entry_path() {
+            self.mark_call_graph_stale();
+        }
+    }
+
+    fn buffer_entry_defs(&self, buf: &SourceBuffer) -> Vec<(DefKey, Option<i64>)> {
+        let Some(syn) = self.syntax_for(buf) else { return Vec::new() };
+        let rel = self.rel(&buf.path);
+        syn.extract
+            .symbols
+            .iter()
+            .filter(|s| !s.is_declaration && entry::is_entry_symbol_kind(s.kind))
+            .map(|s| (def_key_for_sym(rel.clone(), buf.lang, s), None))
+            .collect()
     }
 
     /// Removes the highlighted pinned entry (including an unresolved pin) directly from the picker.
@@ -763,14 +835,42 @@ impl App {
         if !ep.is_pinned() {
             return self.toast(Level::Info, "selected entry is not pinned".into());
         }
-        if self.remove_pin_matching(
-            ep.rel_path(),
-            ep.name(),
-            ep.def_key().map(|d| d.qualified_name.as_str()),
-            ep.line() as usize,
-        ) {
-            self.save_session();
-            self.invalidate_entries(true);
+        let mut removed = false;
+        match &ep.kind {
+            EntryKind::Resolved { def, .. } => {
+                if let Some(canon) = entry::confined_workspace_file(&self.root, &def.rel_path)
+                    && let Some(buf) = self.buffers.peek(&canon)
+                {
+                    let defs = self.buffer_entry_defs(&buf);
+                    if !defs.is_empty() {
+                        let before = self.entries.pins.len();
+                        self.entries.pins.retain(|p| !pin_matches_def(p, def, &defs));
+                        removed = self.entries.pins.len() != before;
+                    }
+                }
+                if !removed {
+                    removed = self.remove_pin_matching(
+                        &def.rel_path,
+                        &def.name,
+                        Some(&def.qualified_name),
+                        def.line as usize,
+                    );
+                }
+            }
+            EntryKind::Unresolved { rel_path, line, col, name, .. } => {
+                if let Some(idx) = self.entries.pins.iter().position(|p| {
+                    p.rel_path == *rel_path && p.name == *name && p.line == *line as usize && p.col == *col as usize
+                }) {
+                    self.entries.pins.remove(idx);
+                    removed = true;
+                } else {
+                    removed = self.remove_pin_matching(rel_path, name, None, *line as usize);
+                }
+            }
+            EntryKind::FileOnly { .. } => {}
+        }
+        if removed {
+            self.on_pins_changed();
             self.toast(Level::Info, format!("unpinned '{}'", text::sanitize_inline(ep.name())));
         }
     }
@@ -783,6 +883,10 @@ impl App {
         let Some(buf) = self.code.buf.clone() else {
             return self.toast(Level::Info, "no file open".into());
         };
+        let rel = self.rel(&buf.path);
+        if entry::confined_workspace_file(&self.root, &rel).is_none() {
+            return self.toast(Level::Warn, "cannot pin entry outside the active workspace".into());
+        }
         let Some(sym) = self.enclosing_entry_symbol(&buf, self.code.cur.line) else {
             let msg = if buf.lang.is_indexed()
                 && buf.parseable()
@@ -795,7 +899,8 @@ impl App {
             };
             return self.toast(Level::Info, msg.into());
         };
-        let rel = self.rel(&buf.path);
+        let sym_def = def_key_for_sym(rel.clone(), buf.lang, &sym);
+        let defs = self.buffer_entry_defs(&buf);
         let pin = PinnedEntry {
             rel_path: rel,
             line: sym.line as usize,
@@ -803,15 +908,34 @@ impl App {
             name: sym.name.clone(),
             qualified_name: sym.qualified_name.clone(),
         };
-        if self.entries.pins.iter().any(|p| pins_same_def(p, &pin)) {
+        let matching_indices: Vec<usize> = self
+            .entries
+            .pins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| pin_matches_def(p, &sym_def, &defs).then_some(i))
+            .collect();
+        if let Some(&first) = matching_indices.first() {
+            let mut updated = false;
+            if self.entries.pins[first] != pin {
+                self.entries.pins[first] = pin;
+                updated = true;
+            }
+            for &dup in matching_indices[1..].iter().rev() {
+                self.entries.pins.remove(dup);
+                updated = true;
+            }
+            if updated {
+                self.save_session();
+                self.invalidate_entries(true);
+            }
             return self.toast(Level::Info, format!("'{}' is already pinned as an entry point", sym.name));
         }
         if self.entries.pins.len() >= MAX_PINNED_ENTRIES {
             return self.toast(Level::Warn, format!("entry pin limit reached ({MAX_PINNED_ENTRIES}); unpin one first"));
         }
         self.entries.pins.push(pin);
-        self.save_session();
-        self.invalidate_entries(true);
+        self.on_pins_changed();
         self.toast(Level::Info, format!("pinned '{}' as entry point", sym.name));
     }
 
@@ -825,9 +949,12 @@ impl App {
         };
         let rel = self.rel(&buf.path);
         if let Some(sym) = self.enclosing_entry_symbol(&buf, self.code.cur.line) {
-            if self.remove_pin_matching(&rel, &sym.name, Some(&sym.qualified_name), sym.line as usize) {
-                self.save_session();
-                self.invalidate_entries(true);
+            let sym_def = def_key_for_sym(rel.clone(), buf.lang, &sym);
+            let defs = self.buffer_entry_defs(&buf);
+            let before = self.entries.pins.len();
+            self.entries.pins.retain(|p| !pin_matches_def(p, &sym_def, &defs));
+            if self.entries.pins.len() != before {
+                self.on_pins_changed();
                 return self.toast(Level::Info, format!("unpinned '{}'", sym.name));
             }
             return self.toast(Level::Info, format!("'{}' is not pinned as an entry point", sym.name));
@@ -836,8 +963,7 @@ impl App {
         let cur_line = self.code.cur.line;
         if let Some(idx) = self.entries.pins.iter().position(|p| p.rel_path == rel && p.line == cur_line) {
             let removed = self.entries.pins.remove(idx);
-            self.save_session();
-            self.invalidate_entries(true);
+            self.on_pins_changed();
             return self.toast(Level::Info, format!("unpinned '{}'", removed.name));
         }
         self.toast(Level::Info, "no pinned entry point under the cursor".into());
@@ -848,20 +974,15 @@ impl App {
         let Some(buf) = &self.code.buf else { return false };
         let rel = self.rel(&buf.path);
         if let Some(sym) = self.enclosing_entry_symbol(buf, self.code.cur.line) {
-            let probe = PinnedEntry {
-                rel_path: rel,
-                line: sym.line as usize,
-                col: sym.col as usize,
-                name: sym.name,
-                qualified_name: sym.qualified_name,
-            };
-            return self.entries.pins.iter().any(|p| pins_same_def(p, &probe));
+            let sym_def = def_key_for_sym(rel, buf.lang, &sym);
+            let defs = self.buffer_entry_defs(buf);
+            return self.entries.pins.iter().any(|p| pin_matches_def(p, &sym_def, &defs));
         }
         self.entries.pins.iter().any(|p| p.rel_path == rel && p.line == self.code.cur.line)
     }
 
     fn remove_pin_matching(&mut self, rel_path: &str, name: &str, qname: Option<&str>, line: usize) -> bool {
-        // Exact match first, then unique/nearest by qualified name or name in the same file.
+        // Exact match first, then unique/nearest by qualified name or compatible name in the same file.
         if let Some(idx) = self.entries.pins.iter().position(|p| {
             p.rel_path == rel_path
                 && p.name == name
@@ -872,6 +993,7 @@ impl App {
             return true;
         }
         if let Some(qn) = qname
+            && !qn.is_empty()
             && let Some((idx, _)) = self
                 .entries
                 .pins
@@ -888,7 +1010,11 @@ impl App {
             .pins
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.rel_path == rel_path && p.name == name)
+            .filter(|(_, p)| {
+                p.rel_path == rel_path
+                    && p.name == name
+                    && (qname.is_none() || p.qualified_name.is_empty() || Some(p.qualified_name.as_str()) == qname)
+            })
             .min_by_key(|(_, p)| p.line.abs_diff(line))
         {
             self.entries.pins.remove(idx);
@@ -898,15 +1024,29 @@ impl App {
     }
 }
 
-fn pins_same_def(a: &PinnedEntry, b: &PinnedEntry) -> bool {
-    if a.rel_path != b.rel_path || a.name != b.name {
+fn def_key_for_sym(rel_path: String, lang: LanguageId, sym: &crate::model::ExtractedSymbol) -> DefKey {
+    DefKey {
+        rel_path,
+        lang,
+        qualified_name: sym.qualified_name.clone(),
+        name: sym.name.clone(),
+        kind: sym.kind,
+        line: sym.line,
+        col: sym.col,
+    }
+}
+
+fn pin_matches_def(pin: &PinnedEntry, def: &DefKey, defs: &[(DefKey, Option<i64>)]) -> bool {
+    if pin.rel_path != def.rel_path || pin.name != def.name {
         return false;
     }
-    if !a.qualified_name.is_empty() && !b.qualified_name.is_empty() {
-        a.qualified_name == b.qualified_name && a.line == b.line
-    } else {
-        a.line == b.line
+    if !pin.qualified_name.is_empty() && !def.qualified_name.is_empty() && pin.qualified_name != def.qualified_name {
+        return false;
     }
+    if pin.line == def.line as usize && pin.col == def.col as usize {
+        return true;
+    }
+    matches!(entry::match_pin_in_defs(pin, defs), entry::FileDefMatch::Found(matched, _) if matched == *def)
 }
 
 fn entry_picker_title(disc: &Discovery) -> String {

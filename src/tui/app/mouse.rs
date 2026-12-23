@@ -189,15 +189,31 @@ impl App {
         self.toast(Level::Info, msg.into());
     }
 
+    /// True when the terminal should report pointer hover motion (DEC mode 1003), currently
+    /// enabled only while a right-click context menu is open so normal browsing stays quiet.
+    pub fn wants_mouse_hover(&self) -> bool {
+        self.mouse && matches!(self.overlay, Some(Overlay::ContextMenu(_)))
+    }
+
     pub fn handle_mouse(&mut self, ev: MouseEvent) {
         if !self.mouse {
             return;
         }
         let (x, y) = (ev.column, ev.row);
+        let in_context_menu = matches!(self.overlay, Some(Overlay::ContextMenu(_)));
         match ev.kind {
-            // Plain motion is not requested; ignore it without redrawing if it arrives.
+            // Pointer hover updates context-menu selection without dirtying unless the row changes.
+            MouseEventKind::Moved if in_context_menu => {
+                let hit = self.hit(x, y);
+                return self.context_menu_mouse(ev, hit);
+            }
+            // Plain motion is not requested outside context menus; ignore without redrawing.
             MouseEventKind::Moved => return,
             MouseEventKind::Up(_) => return self.end_drag(),
+            MouseEventKind::Drag(MouseButton::Left | MouseButton::Right) if in_context_menu => {
+                let hit = self.hit(x, y);
+                return self.context_menu_mouse(ev, hit);
+            }
             MouseEventKind::Drag(MouseButton::Left) => return self.drag_to(x, y),
             MouseEventKind::Drag(_) => return,
             _ => {}
@@ -331,15 +347,22 @@ impl App {
             HitTarget::DrawerFrame
             | HitTarget::DrawerTab(_)
             | HitTarget::DrawerList { .. }
-            | HitTarget::CommitText { .. } => match self.drawer.active() {
+            | HitTarget::CommitText { .. }
+            | HitTarget::GraphHopSites { .. }
+            | HitTarget::GraphRoutePrev { .. }
+            | HitTarget::GraphRouteNext { .. } => match self.drawer.active() {
                 Tab::References | Tab::Grep => {
                     let list = self.drawer.list_mut(self.drawer.active());
                     list.sel = step(list.sel, delta, list.view.len());
                 }
                 t @ (Tab::CallGraph | Tab::Uml) => {
-                    let pane = self.drawer.graph_mut(t);
-                    pane.sel = step(pane.sel, delta, pane.rows.len());
-                    pane.sync_active_route_from_tree_sel();
+                    if self.graph_is_canvas_active(t, false) {
+                        self.drawer.graph_mut(t).pan_by(0, delta);
+                    } else {
+                        let pane = self.drawer.graph_mut(t);
+                        pane.sel = step(pane.sel, delta, pane.rows.len());
+                        pane.sync_active_route_from_tree_sel();
+                    }
                 }
                 Tab::Commit => self.scroll_commit_lines(delta, None),
             },
@@ -858,15 +881,10 @@ impl App {
 
     pub(super) fn open_context_menu_at(&mut self, x: u16, y: u16, prior_canvas: Option<GraphCanvasState>) {
         self.drag = None;
-        // Skip any stale context-menu regions so right-clicking while open targets what is beneath.
-        let hit = self
-            .hits
-            .iter()
-            .rev()
-            .find(|r| {
-                r.contains(x, y) && !matches!(r.target, HitTarget::ContextMenuFrame | HitTarget::ContextMenuList { .. })
-            })
-            .copied();
+        // Clear any stale context-menu hit regions immediately so subsequent events in the same
+        // input burst cannot match a previously rendered menu's rect before the next draw.
+        self.clear_context_menu_hits();
+        let hit = self.hits.iter().rev().find(|r| r.contains(x, y)).copied();
         let Some(r) = hit else {
             if let Some(c) = prior_canvas {
                 self.overlay = Some(Overlay::GraphCanvas(c));

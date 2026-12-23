@@ -481,7 +481,15 @@ fn run(
         match load_arena_cancellable(&store, &cancel, &interrupts) {
             Ok(Some(arena)) => notify(IndexEvent::Loaded(Box::new(arena))),
             Ok(None) => return,
-            Err(e) => notify(IndexEvent::Error(format!("index read failed: {e:#}"))),
+            Err(e) => {
+                progress.set(Phase::Failed);
+                notify(IndexEvent::Error(format!("index read failed: {e:#}")));
+                list_files(&settings, &notify, &cancel);
+                if !cancel.load(Ordering::Relaxed) {
+                    wait_for_shutdown(rx);
+                }
+                return;
+            }
         }
         list_files(&settings, &notify, &cancel);
         if cancel.load(Ordering::Relaxed) {
@@ -1612,5 +1620,65 @@ mod tests {
         assert_eq!(ignore::ParallelVisitor::visit(&mut visitor, Ok(entry)), WalkState::Quit);
         assert_eq!(progress.indexed.load(Ordering::Relaxed), 1, "the file was admitted before its send failed");
         assert_eq!(*gate.used.lock().unwrap(), 1, "a failed send must return exactly its own weight");
+    }
+
+    #[test]
+    fn read_only_load_error_sets_failed_and_never_emits_read_only_ready() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.c"), "int main(void) { return 0; }\n").unwrap();
+        let cache = tempfile::tempdir().unwrap();
+
+        // Primary store holds `index.lock`; overwrite the DB file with invalid bytes so a
+        // secondary read-only reader fails `load_arena_cancellable`.
+        let primary = Store::open_in(cache.path(), 1).unwrap();
+        assert!(!primary.read_only);
+        std::fs::write(&primary.db_path, b"corrupt sqlite header").unwrap();
+
+        let secondary = Store::open_in(cache.path(), 1).unwrap();
+        assert!(secondary.read_only);
+
+        #[derive(Default)]
+        struct RoState {
+            errors: Vec<String>,
+            files: Vec<Arc<str>>,
+            files_seen: bool,
+            read_only_ready: bool,
+            loaded: bool,
+        }
+        let state = Arc::new(StdMutex::new(RoState::default()));
+        let s = state.clone();
+        let notify: Notify = Arc::new(move |ev| {
+            let mut st = s.lock().unwrap();
+            match ev {
+                IndexEvent::Loaded(_) => st.loaded = true,
+                IndexEvent::Files(f) => {
+                    st.files.extend(f);
+                    st.files_seen = true;
+                }
+                IndexEvent::ReadOnlyReady => st.read_only_ready = true,
+                IndexEvent::Error(e) => st.errors.push(e),
+                _ => {}
+            }
+        });
+
+        let mut svc = IndexService::start(settings(&root, 1), secondary, notify);
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                let st = state.lock().unwrap();
+                st.files_seen && !st.errors.is_empty()
+            }),
+            "read-only error path did not emit Error and Files"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(svc.progress.phase(), Phase::Failed);
+        {
+            let st = state.lock().unwrap();
+            assert!(!st.read_only_ready, "ReadOnlyReady must not be emitted after load failure");
+            assert!(!st.loaded, "Loaded must not be emitted after load failure");
+            assert!(st.files.iter().any(|f| f.as_ref() == "a.c"), "degraded file listing must still run");
+        }
+        svc.shutdown_and_join();
+        drop(primary);
     }
 }
