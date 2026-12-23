@@ -59,6 +59,10 @@ pub struct UiConfig {
     /// Render Markdown files (`.md`, `.markdown`, `.mdown`, `.mkd`) as formatted preview by
     /// default in the main code pane. Toggle at runtime: `Space M` or `:markdown`.
     pub markdown_preview: bool,
+    /// Show the 1-row top application menu bar (`:menubar`).
+    pub menu_bar: bool,
+    /// Show minimal auto-hiding vertical scrollbars on overflowing panels and modals (`:scrollbars`).
+    pub scrollbars: bool,
     /// Per-token/slot color overrides (e.g. `keyword = "#ff79c6 bold"`, `bg = "#101018"`).
     pub theme_overrides: HashMap<String, String>,
 }
@@ -73,6 +77,8 @@ impl Default for UiConfig {
             sticky_headers: true,
             mouse: true,
             markdown_preview: true,
+            menu_bar: true,
+            scrollbars: true,
             theme_overrides: HashMap::new(),
         }
     }
@@ -1042,5 +1048,148 @@ mod tests {
         assert!(cfg_bad.index.entry_symbols.is_empty());
         assert_eq!(warnings_bad.len(), 1);
         assert!(warnings_bad[0].contains("entry_symbols"), "{warnings_bad:?}");
+    }
+
+    #[test]
+    fn ai_config_clamps_hints_and_key_precedence() {
+        let mut ai = AiConfig::default();
+        assert_eq!(ai.key_source_with_env(None), ApiKeySource::Missing);
+        assert_eq!(ai.saved_key_hint(), None);
+        assert!(ai.resolve_api_key_with_env(None).unwrap().is_none());
+
+        ai.api_key = Some(SecretString::from("abcd".to_string()));
+        assert_eq!(ai.saved_key_hint().as_deref(), Some("••••"));
+        assert_eq!(ai.key_source_with_env(None), ApiKeySource::Config);
+        let (k, src) = ai.resolve_api_key_with_env(None).unwrap().unwrap();
+        assert_eq!((k.expose_secret(), src), ("abcd", ApiKeySource::Config));
+
+        ai.api_key = Some(SecretString::from("AIzaSySecret9876".to_string()));
+        assert_eq!(ai.saved_key_hint().as_deref(), Some("••••9876"));
+
+        #[cfg(unix)]
+        {
+            ai.api_key_cmd = Some("/bin/echo cmd-key-123".into());
+            assert_eq!(ai.key_source_with_env(None), ApiKeySource::Command);
+            let (k, src) = ai.resolve_api_key_with_env(None).unwrap().unwrap();
+            assert_eq!((k.expose_secret(), src), ("cmd-key-123", ApiKeySource::Command));
+        }
+
+        // Env always wins over api_key_cmd and config.toml.
+        assert_eq!(ai.key_source_with_env(Some("env-key-999")), ApiKeySource::Env);
+        let (k, src) = ai.resolve_api_key_with_env(Some("  env-key-999 \n")).unwrap().unwrap();
+        assert_eq!((k.expose_secret(), src), ("env-key-999", ApiKeySource::Env));
+
+        // Temperature NaN/Inf/bounds and context budget clamping.
+        ai.temperature = f32::NAN;
+        assert_eq!(ai.clamped_temperature(), DEFAULT_AI_TEMPERATURE);
+        ai.temperature = f32::INFINITY;
+        assert_eq!(ai.clamped_temperature(), DEFAULT_AI_TEMPERATURE);
+        ai.temperature = -5.0;
+        assert_eq!(ai.clamped_temperature(), 0.0);
+        ai.temperature = 9.0;
+        assert_eq!(ai.clamped_temperature(), 2.0);
+        ai.context_budget_chars = 1;
+        assert_eq!(ai.clamped_context_budget(), MIN_CONTEXT_BUDGET_CHARS);
+        ai.context_budget_chars = usize::MAX;
+        assert_eq!(ai.clamped_context_budget(), MAX_CONTEXT_BUDGET_CHARS);
+
+        // PerformanceConfig 64-thread cap.
+        let perf = PerformanceConfig {
+            index_threads: 500,
+            interactive_threads: 500,
+            grep_threads: 500,
+            sqlite_reader_conns: 500,
+        };
+        assert_eq!(perf.index_threads(), 64);
+        assert_eq!(perf.interactive_threads(), 64);
+        assert_eq!(perf.grep_threads(), 64);
+        assert_eq!(perf.sqlite_reader_conns(), 64);
+
+        // Debug redacts saved API key.
+        let dbg = format!("{ai:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("AIzaSySecret9876"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_key_cmd_enforces_no_shell_size_cap_exit_status_utf8_and_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Shell metacharacters are passed verbatim (no shell expansion or command chaining).
+        let key = run_api_key_cmd("/bin/echo 'key; echo pwned'").unwrap();
+        assert_eq!(key.expose_secret(), "key; echo pwned");
+        let literal = run_api_key_cmd("/bin/echo $(id)").unwrap();
+        assert_eq!(literal.expose_secret(), "$(id)");
+
+        // 2. Output exceeding 4 KiB is rejected and process group is terminated promptly.
+        let big = dir.path().join("big-key.sh");
+        std::fs::write(&big, "#!/bin/sh\nhead -c 8192 /dev/zero | tr '\\0' 'A'\n").unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = run_api_key_cmd(big.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("4 KiB"), "{err}");
+
+        // 3. Non-zero exit status is rejected even when stdout contains text.
+        let fail = dir.path().join("fail-key.sh");
+        std::fs::write(&fail, "#!/bin/sh\necho leaked-key\nexit 7\n").unwrap();
+        std::fs::set_permissions(&fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = run_api_key_cmd(fail.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("exited with status 7"), "{err}");
+        assert!(!err.contains("leaked-key"), "{err}");
+
+        // 4. Non-UTF-8 stdout is rejected.
+        let bad_utf8 = dir.path().join("bad-utf8.sh");
+        std::fs::write(&bad_utf8, "#!/bin/sh\nprintf '\\377\\376'\n").unwrap();
+        std::fs::set_permissions(&bad_utf8, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = run_api_key_cmd(bad_utf8.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        // 5. Empty output, unmatched quotes, empty cmd, missing binary, and pre-cancellation.
+        let empty = dir.path().join("empty.sh");
+        std::fs::write(&empty, "#!/bin/sh\nprintf '   \\n'\n").unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(run_api_key_cmd(empty.to_str().unwrap()).unwrap_err().contains("empty key"));
+        assert!(run_api_key_cmd("/bin/echo 'unterminated").unwrap_err().contains("unmatched quotes"));
+        assert!(run_api_key_cmd("   ").unwrap_err().contains("empty"));
+        assert!(run_api_key_cmd("/nonexistent/srcscope-key-helper").unwrap_err().contains("failed to start"));
+        let cancelled = AtomicBool::new(true);
+        assert!(run_api_key_cmd_cancellable("/bin/echo ok", Some(&cancelled)).unwrap_err().contains("cancelled"));
+    }
+
+    #[test]
+    fn patch_toml_file_and_parse_tolerant_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Non-table section causes error without clobbering the file.
+        std::fs::write(&path, "ai = 42\n").unwrap();
+        let err = patch_toml_file(&path, &[("ai", "model", Some(toml::Value::String("gemini-2.5-flash".into())))])
+            .unwrap_err();
+        assert!(err.to_string().contains("not a table"), "{err}");
+
+        // Syntax error message must never echo verbatim secret lines.
+        std::fs::write(&path, "[ai]\napi_key = \"AIzaSUPERSECRET12345\"\nbroken = [\n").unwrap();
+        let err = patch_toml_file(&path, &[("ui", "theme", Some(toml::Value::String("ansi".into())))]).unwrap_err();
+        assert!(!err.to_string().contains("AIzaSUPERSECRET12345"), "{err}");
+
+        // Setting then removing the last key removes the empty section table cleanly.
+        let fresh = dir.path().join("fresh.toml");
+        patch_toml_file(&fresh, &[("ai", "model", Some(toml::Value::String("gemini-2.5-flash".into())))]).unwrap();
+        patch_toml_file(&fresh, &[("ai", "model", None)]).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap().trim(), "");
+
+        // Tolerant parser warnings for theme_overrides, lsp.servers non-table, api_key non-string,
+        // invalid model ID, and fail-closed invalid base_url retention.
+        let (cfg, warnings) = parse_tolerant(
+            "[ui.theme_overrides]\nkeyword = \"#ff0000\"\nbad = 123\n\
+             [lsp.servers]\nclangd = \"not-a-table\"\n\
+             [ai]\napi_key = 999\nmodel = \"bad/model/..\"\nbase_url = \"http://evil.example.com\"\n",
+        );
+        assert_eq!(cfg.ui.theme_overrides.get("keyword").map(String::as_str), Some("#ff0000"));
+        assert!(cfg.ai.api_key.is_none());
+        assert!(cfg.ai.model.is_none());
+        assert!(cfg.ai.effective_base_url().is_err(), "invalid base_url must remain fail-closed");
+        assert_eq!(warnings.len(), 5, "{warnings:?}");
     }
 }

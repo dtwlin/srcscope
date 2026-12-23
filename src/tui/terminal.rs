@@ -118,10 +118,10 @@ pub fn leave_tui() {
 }
 
 /// Turns mouse reporting on or off while the viewer runs (`:mouse`).
-/// Always clears mode 1003 (`DisableMouseHover`) when enabling normal mouse reporting so
-/// all-motion hover tracking can never stay stuck on.
+/// Normal `:mouse on` emits [`EnableMouse`] (1000/1002/1006 without 1003); when pointer-hover
+/// tracking (mode 1003) was active, `sync_mouse_modes` clears it via [`set_mouse_hover`].
 pub fn set_mouse(on: bool) -> std::io::Result<()> {
-    if on { execute!(stdout(), DisableMouseHover) } else { execute!(stdout(), DisableMouseCapture) }
+    if on { execute!(stdout(), EnableMouse) } else { execute!(stdout(), DisableMouseCapture) }
 }
 
 /// Toggles pointer-hover tracking (mode 1003) dynamically for open context menus without
@@ -629,5 +629,91 @@ mod tests {
             assert!(Instant::now() < deadline, "closing the master did not hang up the slave");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn panic_hook_records_sanitized_truncated_background_panic_and_app_tick_drains_it() {
+        // Restore the previous panic hook safely (never calling `set_hook` while unwinding).
+        type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+        struct HookGuard(Option<PanicHook>);
+        impl HookGuard {
+            fn restore(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    std::panic::set_hook(prev);
+                }
+            }
+        }
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                if !std::thread::panicking() {
+                    self.restore();
+                }
+            }
+        }
+        let mut restore = HookGuard(Some(std::panic::take_hook()));
+        BACKGROUND_PANIC.lock().unwrap_or_else(|e| e.into_inner()).take();
+        install_panic_hook();
+
+        // 1. Background thread panic with ANSI escapes and >2000 bytes is sanitized, truncated, and stored.
+        let long_msg = format!("\x1b[31msecret\x1b[0m {}", "x".repeat(2500));
+        let res =
+            std::thread::Builder::new().name("bg-worker".into()).spawn(move || panic!("{long_msg}")).unwrap().join();
+
+        // 2. A second background panic does not overwrite the first recorded message.
+        let _ = std::thread::Builder::new().name("bg-second".into()).spawn(|| panic!("second panic")).unwrap().join();
+
+        // Restore the default panic hook immediately before running assertions.
+        restore.restore();
+        assert!(res.is_err());
+
+        let stored = BACKGROUND_PANIC.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("panic recorded");
+        assert!(stored.starts_with("bg-worker: "), "got: {stored}");
+        assert!(!stored.contains('\x1b'), "ESC must be sanitized: {stored}");
+        assert!(stored.contains("^["), "expected caret-sanitized ESC marker: {stored}");
+        assert!(stored.ends_with('…'), "long panic must be truncated with ellipsis");
+        assert!(stored.len() <= 2020, "unexpected length {}", stored.len());
+
+        // 3. `App::tick()` drains `BACKGROUND_PANIC` into an Error toast.
+        let ws = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("a.c"), "int a = 1;\n").unwrap();
+        let target = crate::workspace::resolve_target(Some(root.join("a.c").to_str().unwrap()), &root).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut app = crate::tui::app::App::new(
+            crate::tui::app::AppOptions {
+                target,
+                cfg: crate::config::Config::default(),
+                config_path: None,
+                config_error: None,
+                editor: Some("true".into()),
+                theme: Some("ansi".into()),
+                ai_model: None,
+                reindex: false,
+                width: 80,
+                data_dir: Some(data.path().to_path_buf()),
+                no_lsp: true,
+                trust_lsp: false,
+            },
+            tx,
+        );
+        app.tick();
+        assert!(BACKGROUND_PANIC.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "tick must drain panic slot");
+        let toast = app.toast.as_ref().expect("tick must surface background panic as toast");
+        assert_eq!(toast.level, crate::tui::app::Level::Error);
+        assert!(toast.text.contains("internal error (please report): bg-worker:"), "toast: {}", toast.text);
+        app.shutdown();
+
+        // 4. SignalGuard install/drop and InputThread lifecycle do not hang.
+        {
+            let _sg = SignalGuard::install();
+            assert!(!terminated());
+            assert_eq!(termination_exit_code(), None);
+        }
+        let mut inp = InputThread::spawn(|_| true);
+        let _ = inp.pause();
+        inp.resume();
+        inp.stop();
     }
 }

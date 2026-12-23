@@ -81,6 +81,7 @@ pub struct GraphPaneState {
     pub graph: Option<Graph>,
     pub rows: Vec<GraphRow>,
     pub sel: usize,
+    pub tree_top: Option<usize>,
     pub view_mode: GraphViewMode,
     pub canvas: Option<CanvasLayout>,
     pub canvas_focus: Option<usize>,
@@ -242,6 +243,7 @@ impl GraphPaneState {
                 }
         }) {
             self.sel = pos;
+            self.tree_top = None;
         }
     }
 
@@ -251,6 +253,7 @@ impl GraphPaneState {
             None => Vec::new(),
         };
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+        self.tree_top = None;
     }
 
     pub fn selected(&self) -> Option<&GraphRow> {
@@ -1433,6 +1436,7 @@ impl App {
             all: items.clone(),
             items,
             sel: active_site,
+            view_top: None,
             req: 0,
             busy: false,
             preview_scroll: 0,
@@ -1594,9 +1598,21 @@ impl App {
         if self.drawer.call_graph.is_entry_path() {
             return self.toast(Level::Info, "direction toggle does not apply to Entry Path".into());
         }
+        if let Some(GraphRequest::CallGraph { dir, .. }) = self.drawer.call_graph.request {
+            self.graph_set_dir(dir.next());
+        }
+    }
+
+    pub(super) fn graph_set_dir(&mut self, next_dir: CallDir) {
+        if self.drawer.call_graph.is_entry_path() {
+            return self.toast(Level::Info, "direction toggle does not apply to Entry Path".into());
+        }
         if let Some(GraphRequest::CallGraph { name, rel_path, line, col, lang, symbol_id, dir, depth, opts, .. }) =
             self.drawer.call_graph.request.clone()
         {
+            if dir == next_dir {
+                return;
+            }
             let next_expanded = if opts.root_expanded { HashSet::from([0usize]) } else { HashSet::new() };
             let preserve_branch =
                 self.drawer.call_graph.selected().map(|r| r.branch_path.clone()).filter(|p| !p.is_empty());
@@ -1609,7 +1625,7 @@ impl App {
                     col,
                     lang,
                     symbol_id,
-                    dir: dir.next(),
+                    dir: next_dir,
                     depth,
                     expanded: next_expanded.clone(),
                     opts,
@@ -1623,11 +1639,23 @@ impl App {
     }
 
     pub(super) fn graph_cycle_uml_detail(&mut self) {
+        let next = match self.drawer.uml.graph.as_ref().map(|g| g.kind) {
+            Some(GraphKind::Uml { detail, .. }) => Some(detail.next()),
+            _ => None,
+        };
+        if let Some(d) = next {
+            self.graph_set_uml_detail(d);
+        }
+    }
+
+    pub(super) fn graph_set_uml_detail(&mut self, next: UmlDetail) {
         let pane = self.drawer.graph_mut(Tab::Uml);
         if let Some(g) = &mut pane.graph
             && let GraphKind::Uml { detail, file_scope } = g.kind
         {
-            let next = detail.next();
+            if detail == next {
+                return;
+            }
             g.kind = GraphKind::Uml { detail: next, file_scope };
             if let Some(GraphRequest::UmlSymbol { detail: rd, .. } | GraphRequest::UmlFile { detail: rd, .. }) =
                 &mut pane.request
@@ -1857,6 +1885,7 @@ impl App {
             navigable.iter().rev().copied().find(|&i| i < pane.sel).unwrap_or(*navigable.last().unwrap())
         };
         pane.sel = next_idx;
+        pane.tree_top = None;
         if is_entry {
             let step_idx = match pane.rows[next_idx].hop_idx {
                 Some(h) => h + 1,
@@ -1908,6 +1937,7 @@ impl App {
                 && let Some(row_idx) = pane.rows.iter().position(|r| route_matches(r) && r.focus_node == here_nid)
             {
                 pane.sel = row_idx;
+                pane.tree_top = None;
                 if is_entry {
                     let step_idx = match pane.rows[row_idx].hop_idx {
                         Some(h) => h + 1,
@@ -2081,22 +2111,26 @@ impl App {
                 let n = self.drawer.graph(tab).rows.len();
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
+                p.tree_top = None;
                 p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('k') | KeyCode::Up, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(1);
+                p.tree_top = None;
                 p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('g'), false) if !in_canvas => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = 0;
+                p.tree_top = None;
                 p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('G'), false) if !in_canvas => {
                 let n = self.drawer.graph(tab).rows.len();
                 let p = self.drawer.graph_mut(tab);
                 p.sel = n.saturating_sub(1);
+                p.tree_top = None;
                 p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char(','), false) if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() => {
@@ -2189,17 +2223,20 @@ impl App {
             (KeyCode::Char('j') | KeyCode::Down, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = (p.sel + 1).min(n.saturating_sub(1));
+                p.tree_top = None;
                 p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('k') | KeyCode::Up, false) => {
                 let p = self.drawer.graph_mut(tab);
                 p.sel = p.sel.saturating_sub(1);
+                p.tree_top = None;
                 p.sync_active_route_from_tree_sel();
             }
             (KeyCode::Char('d'), true) => {
                 if !in_canvas {
                     let p = self.drawer.graph_mut(tab);
                     p.sel = (p.sel + page.max(1) / 2).min(n.saturating_sub(1));
+                    p.tree_top = None;
                     p.sync_active_route_from_tree_sel();
                 }
             }
@@ -2207,6 +2244,7 @@ impl App {
                 if !in_canvas {
                     let p = self.drawer.graph_mut(tab);
                     p.sel = p.sel.saturating_sub(page.max(1) / 2);
+                    p.tree_top = None;
                     p.sync_active_route_from_tree_sel();
                 }
             }
@@ -2214,6 +2252,7 @@ impl App {
                 if !in_canvas {
                     let p = self.drawer.graph_mut(tab);
                     p.sel = 0;
+                    p.tree_top = None;
                     p.sync_active_route_from_tree_sel();
                 }
             }
@@ -2221,6 +2260,7 @@ impl App {
                 if !in_canvas {
                     let p = self.drawer.graph_mut(tab);
                     p.sel = n.saturating_sub(1);
+                    p.tree_top = None;
                     p.sync_active_route_from_tree_sel();
                 }
             }
@@ -2261,7 +2301,7 @@ impl App {
         true
     }
 
-    fn adjust_graph_depth(&mut self, tab: Tab, delta: isize) {
+    pub(super) fn adjust_graph_depth(&mut self, tab: Tab, delta: isize) {
         if tab == Tab::CallGraph && self.drawer.call_graph.is_entry_path() {
             return self.toast(Level::Info, "depth adjustment does not apply to Entry Path".into());
         }
@@ -2401,24 +2441,30 @@ impl App {
         }
     }
 
+    pub(super) fn confirm_export_accept(&mut self) {
+        let Some(Overlay::ConfirmExport(p)) = self.overlay.take() else { return };
+        self.overlay = p.prior_canvas.map(Overlay::GraphCanvas);
+        match export::write_export_file(&p.dest, &p.content, p.force) {
+            Ok(()) => self.toast(Level::Info, format!("wrote {} diagram to {}", p.format_label, p.dest.display())),
+            Err(e) => self.toast(Level::Error, format!("export-graph: {e}")),
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn confirm_export_cancel(&mut self) {
+        let Some(Overlay::ConfirmExport(p)) = self.overlay.take() else { return };
+        self.overlay = p.prior_canvas.map(Overlay::GraphCanvas);
+        self.toast(Level::Info, "export cancelled".into());
+        self.dirty = true;
+    }
+
     pub(super) fn confirm_export_key(&mut self, key: KeyEvent) {
-        let Some(Overlay::ConfirmExport(pending)) = &self.overlay else { return };
+        if !matches!(self.overlay, Some(Overlay::ConfirmExport(_))) {
+            return;
+        }
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let p = pending.clone();
-                self.overlay = p.prior_canvas.map(Overlay::GraphCanvas);
-                match export::write_export_file(&p.dest, &p.content, p.force) {
-                    Ok(()) => {
-                        self.toast(Level::Info, format!("wrote {} diagram to {}", p.format_label, p.dest.display()))
-                    }
-                    Err(e) => self.toast(Level::Error, format!("export-graph: {e}")),
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
-                let prior = pending.prior_canvas;
-                self.overlay = prior.map(Overlay::GraphCanvas);
-                self.toast(Level::Info, "export cancelled".into());
-            }
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.confirm_export_accept(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => self.confirm_export_cancel(),
             _ => {}
         }
     }

@@ -631,15 +631,19 @@ fn pinned_startup_flow_noise_drill_peek_stepping_tracking_and_pin_protection() {
     h.key(KeyCode::Enter);
     assert_eq!(h.app.focus, Focus::Code);
 
-    // `]q` and `[q` from code step through navigable rows of the pinned Call Graph without leaving Code.
+    // `]q` and `[q` from code step through navigable rows of the pinned Call Graph without leaving Code
+    // and clear any decoupled `tree_top` scrollbar offset so the stepped row scrolls into view.
     let sel_before = h.app.drawer.call_graph.sel;
+    h.app.drawer.call_graph.tree_top = Some(8);
     h.keys("]q");
     assert_eq!(h.app.focus, Focus::Code);
     assert_ne!(h.app.drawer.call_graph.sel, sel_before, "]q must step to next node");
+    assert_eq!(h.app.drawer.call_graph.tree_top, None, "]q must clear decoupled tree_top");
     h.keys("[q");
     assert_eq!(h.app.drawer.call_graph.sel, sel_before, "[q must step back");
 
-    // Live `◀ here` tracking follows moving code cursor into `login` (line 2).
+    // Live `◀ here` tracking follows moving code cursor into `login` (line 2) and clears `tree_top`.
+    h.app.drawer.call_graph.tree_top = Some(8);
     h.app.open_path(&root.join("src/main.c"), Some(srcscope::tui::view::Cursor::new(2, 5)), false);
     assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
     let tracked_screen = h.render();
@@ -648,6 +652,7 @@ fn pinned_startup_flow_noise_drill_peek_stepping_tracking_and_pin_protection() {
         h.app.drawer.call_graph.selected().is_some_and(|r| r.text.contains("login")),
         "pinned graph selection must track cursor entering login"
     );
+    assert_eq!(h.app.drawer.call_graph.tree_top, None, "live ◀ here tracking must clear decoupled tree_top");
 
     // `gc` is blocked while pinned.
     h.keys("gc");
@@ -879,11 +884,14 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
     assert!(screen.contains("Route 1/5"), "route selector must render at 60 cols:\n{screen}");
     assert!(screen.contains("[3 sites (o)]"), "multi-site hop badge must render at 60 cols:\n{screen}");
 
-    // Switching routes with `.` and `,` (and clickable arrows) never jumps code!
+    // Switching routes with `.` and `,` (and clickable arrows) never jumps code and clears
+    // any decoupled scrollbar offset (`tree_top`) so the active route stays visible.
     let code_line_before = h.app.code.cur.line;
     let code_path_before = h.app.code.buf.as_ref().unwrap().path.clone();
+    h.app.drawer.call_graph.tree_top = Some(10);
     h.key(KeyCode::Char('.'));
     assert_eq!(h.app.drawer.call_graph.active_route, 1);
+    assert_eq!(h.app.drawer.call_graph.tree_top, None, "switching routes must clear decoupled tree_top");
     assert_eq!(h.app.code.cur.line, code_line_before, "switching routes must never jump code");
     assert_eq!(h.app.code.buf.as_ref().unwrap().path, code_path_before);
 
@@ -1017,13 +1025,17 @@ fn entry_path_navigation_route_switching_site_chooser_canvas_and_export() {
                 .entries
                 .iter()
                 .filter_map(|e| match e {
-                    srcscope::tui::app::MenuEntry::Item { label, .. } => Some(*label),
-                    _ => None,
+                    srcscope::tui::app::MenuEntry::Item { label, .. }
+                    | srcscope::tui::app::MenuEntry::Submenu { label, .. } => Some(label.as_ref()),
+                    srcscope::tui::app::MenuEntry::Separator => None,
                 })
                 .collect();
             assert_eq!(labels.last().copied(), Some("Close drawer"), "Close drawer must be last: {labels:?}");
+            assert!(!labels.contains(&"Expand"), "Entry Path must omit Expand: {labels:?}");
             assert!(!labels.contains(&"Expand node"), "Entry Path must omit Expand node: {labels:?}");
+            assert!(!labels.contains(&"Direction"), "Entry Path must omit Direction: {labels:?}");
             assert!(!labels.contains(&"Cycle direction"), "Entry Path must omit Cycle direction: {labels:?}");
+            assert!(!labels.contains(&"More depth"), "Entry Path must omit More depth: {labels:?}");
             assert!(
                 !labels.iter().any(|l| l.contains("utility noise")),
                 "Entry Path must omit utility noise: {labels:?}"

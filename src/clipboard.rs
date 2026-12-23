@@ -39,15 +39,28 @@ fn remote_session() -> bool {
 }
 
 fn local_tool() -> Option<(&'static str, &'static [&'static str])> {
-    let has =
-        |bin: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()));
-    if cfg!(target_os = "macos") && has("pbcopy") {
+    local_tool_with(
+        cfg!(target_os = "macos"),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("DISPLAY").is_some(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+fn local_tool_with(
+    is_macos: bool,
+    wayland: bool,
+    x11: bool,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<(&'static str, &'static [&'static str])> {
+    let has = |bin: &str| path_env.is_some_and(|p| std::env::split_paths(p).any(|d| d.join(bin).is_file()));
+    if is_macos && has("pbcopy") {
         return Some(("pbcopy", &[]));
     }
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() && has("wl-copy") {
+    if wayland && has("wl-copy") {
         return Some(("wl-copy", &[]));
     }
-    if std::env::var_os("DISPLAY").is_some() && has("xclip") {
+    if x11 && has("xclip") {
         return Some(("xclip", &["-selection", "clipboard"]));
     }
     None
@@ -121,17 +134,33 @@ fn run_tool(bin: &str, args: &[&str], text: &str, abort: &dyn Fn() -> bool) -> b
 /// is tried first, then OSC 52. `out` receives escape sequences (the terminal). `abort`
 /// is polled while waiting for a clipboard tool (e.g. a termination signal arrived).
 pub fn copy(text: &str, out: &mut impl Write, abort: &dyn Fn() -> bool) -> std::io::Result<Method> {
-    if !remote_session()
-        && let Some((bin, args)) = local_tool()
+    copy_with(
+        text,
+        out,
+        abort,
+        remote_session(),
+        local_tool(),
+        std::env::var_os("TMUX").is_some(),
+        std::env::var("TERM").is_ok_and(|t| t.starts_with("screen")),
+    )
+}
+
+fn copy_with(
+    text: &str,
+    out: &mut impl Write,
+    abort: &dyn Fn() -> bool,
+    remote: bool,
+    tool: Option<(&'static str, &[&str])>,
+    tmux: bool,
+    screen: bool,
+) -> std::io::Result<Method> {
+    if !remote
+        && let Some((bin, args)) = tool
         && run_tool(bin, args, text, abort)
     {
         return Ok(Method::Tool(bin));
     }
-    let (seq, truncated) = osc52_sequence(
-        text,
-        std::env::var_os("TMUX").is_some(),
-        std::env::var("TERM").is_ok_and(|t| t.starts_with("screen")),
-    );
+    let (seq, truncated) = osc52_sequence(text, tmux, screen);
     out.write_all(seq.as_bytes())?;
     out.flush()?;
     Ok(Method::Osc52 { truncated })
@@ -153,6 +182,61 @@ mod tests {
         let big = "é".repeat(OSC52_LIMIT);
         let (_, truncated) = osc52_sequence(&big, false, false);
         assert!(truncated);
+    }
+
+    #[test]
+    fn local_tool_detection_and_copy_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["pbcopy", "wl-copy", "xclip"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let path_val = dir.path().as_os_str();
+        assert_eq!(local_tool_with(true, true, true, Some(path_val)), Some(("pbcopy", &[][..])));
+        assert_eq!(local_tool_with(false, true, true, Some(path_val)), Some(("wl-copy", &[][..])));
+        assert_eq!(
+            local_tool_with(false, false, true, Some(path_val)),
+            Some(("xclip", &["-selection", "clipboard"][..]))
+        );
+        assert_eq!(local_tool_with(false, false, false, Some(path_val)), None);
+        assert_eq!(local_tool_with(true, true, true, None), None);
+
+        // Remote sessions always skip local tools and emit OSC 52.
+        let mut out = Vec::new();
+        let m = copy_with("hello", &mut out, &|| false, true, Some(("/bin/cat", &[])), false, false).unwrap();
+        assert_eq!(m, Method::Osc52 { truncated: false });
+        assert_eq!(out, b"\x1b]52;c;aGVsbG8=\x07");
+
+        // Failing/missing local tool falls back cleanly to OSC 52 (including truncation).
+        let mut out = Vec::new();
+        let big = "x".repeat(OSC52_LIMIT + 10);
+        let m = copy_with(&big, &mut out, &|| false, false, Some(("/nonexistent/srcscope-clip", &[])), false, false)
+            .unwrap();
+        assert_eq!(m, Method::Osc52 { truncated: true });
+        assert!(out.starts_with(b"\x1b]52;c;"));
+
+        // Direct `copy()` entry point succeeds cleanly without panicking.
+        let mut out = Vec::new();
+        let _ = copy("direct", &mut out, &|| false).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_tool_success_failure_and_missing_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let dump = dir.path().join("captured.txt");
+
+        assert!(run_tool("/bin/sh", &["-c", "cat > \"$1\"", "_", dump.to_str().unwrap()], "copied text\n", &|| false));
+        assert_eq!(std::fs::read_to_string(&dump).unwrap(), "copied text\n");
+
+        assert!(!run_tool("/bin/sh", &["-c", "cat >/dev/null; exit 1"], "ignored", &|| false));
+
+        assert!(!run_tool("/nonexistent/srcscope-missing-clip", &[], "ignored", &|| false));
+
+        // Local working tool via `copy_with` returns `Method::Tool` and writes nothing to `out`.
+        let mut out = Vec::new();
+        let m = copy_with("via-tool", &mut out, &|| false, false, Some(("/bin/cat", &[])), false, false).unwrap();
+        assert_eq!(m, Method::Tool("/bin/cat"));
+        assert!(out.is_empty());
     }
 
     #[cfg(unix)]

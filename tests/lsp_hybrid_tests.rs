@@ -185,6 +185,9 @@ while True:
             # Deliberately stall so the client sends $/cancelRequest.
             continue
         uri = params.get("textDocument", {}).get("uri", "")
+        if uri.endswith("/err_fallback.c"):
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "boom"}})
+            continue
         line_text = ""
         if uri.startswith("file://"):
             p = urllib.parse.unquote(uri[len("file://"):])
@@ -214,6 +217,15 @@ while True:
                     "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 10}},
                 },
             })
+    elif method == "textDocument/declaration":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "uri": path_uri("include/boot.h"),
+                "range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 17}},
+            },
+        })
     elif method == "textDocument/typeDefinition":
         send({
             "jsonrpc": "2.0",
@@ -249,6 +261,10 @@ while True:
             ],
         })
     elif method == "textDocument/hover":
+        uri = params.get("textDocument", {}).get("uri", "")
+        if uri.endswith("/err_fallback.c"):
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "hover boom"}})
+            continue
         send_maybe_delayed({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -479,7 +495,11 @@ fn untrusted_blocks_lsp_spawn_progress_falls_back_in_0ms_and_ready_enables_exact
     assert_eq!(h.current_file(), "src/main.c");
     std::fs::write(&h.gate, "go").unwrap();
     assert!(
-        h.pump(|a| a.lsp.ready_client(srcscope::model::LanguageId::C).is_some(), 10),
+        h.pump(
+            |a| a.lsp.ready_client(srcscope::model::LanguageId::C).is_some()
+                && a.lsp.status_badge(Some(srcscope::model::LanguageId::C)).text.contains("LSP: clangd"),
+            10
+        ),
         "clangd did not become Ready after $/progress end"
     );
     let ready_screen = h.render();
@@ -1383,4 +1403,56 @@ fn lsp_lookahead_sends_identifier_column_and_blame_fetches_after_cursor_scroll()
         );
         app.shutdown();
     }
+}
+
+#[test]
+fn lsp_gd_declaration_commands_trust_subcommands_and_error_fallbacks() {
+    let mut h = Harness::new(false, None, true);
+    assert!(h.pump(|a| a.lsp.ready_client(srcscope::model::LanguageId::C).is_some(), 10));
+
+    // 1. `gD` routes through `textDocument/declaration` and jumps to `include/boot.h` with Exact label.
+    h.keys("4G0w"); // on `helper`
+    h.keys("gD");
+    assert!(
+        h.pump(|a| a.code.buf.as_ref().is_some_and(|b| b.path.ends_with("include/boot.h")), 5),
+        "gD should jump to include/boot.h via mock LSP declarationProvider"
+    );
+    assert!(h.app.toast.as_ref().is_some_and(|t| t.text.contains("Exact")));
+
+    // 2. LSP nav error fallback to local heuristic (`gd` & `K` on server error -32603).
+    write(&h.root, "src/err_fallback.c", "#include \"boot.h\"\nint err_call(void) { return helper(1); }\n");
+    h.app.open_path(&h.root.join("src/err_fallback.c"), None, false);
+    assert!(h.pump(|a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 5));
+    h.app.code.cur.line = 1;
+    h.app.code.cur.col = 29; // on `helper`
+    h.keys("K");
+    assert!(
+        h.pump(|a| matches!(&a.overlay, Some(Overlay::Hover(hv)) if hv.title.contains("helper")), 5),
+        "LSP K ServerError must fall back to local heuristic hover"
+    );
+    h.key(KeyCode::Esc);
+    h.keys("gd");
+    assert!(
+        h.pump(|a| a.code.buf.as_ref().is_some_and(|b| b.path.ends_with("src/helper.c")), 5),
+        "LSP gd ServerError must fall back to local heuristic definition"
+    );
+
+    // 3. `:lsp stop`, `:lsp start`, `:lsp restart`, `:trust clangd`, and `:trust off`.
+    let run_cmd = |h: &mut Harness, cmd: &str| {
+        h.key(KeyCode::Char(':'));
+        h.keys(cmd);
+        h.key(KeyCode::Enter);
+    };
+    run_cmd(&mut h, "lsp stop");
+    assert!(h.app.lsp.running_client(LspServerId::Clangd).is_none());
+    run_cmd(&mut h, "lsp start");
+    assert!(h.pump(|a| a.lsp.ready_client(srcscope::model::LanguageId::C).is_some(), 10));
+    let gen_before = h.app.lsp.running_client(LspServerId::Clangd).unwrap().generation();
+    run_cmd(&mut h, "lsp restart");
+    assert!(h.pump(|a| a.lsp.running_client(LspServerId::Clangd).is_some_and(|c| c.generation() > gen_before), 10));
+    run_cmd(&mut h, "trust off");
+    assert!(!h.app.lsp.is_trusted());
+    run_cmd(&mut h, "trust clangd");
+    assert!(h.app.lsp.is_trusted());
+    h.app.shutdown();
 }

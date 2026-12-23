@@ -1234,4 +1234,239 @@ mod tests {
             resolve_locations_to_candidates(&root, &locs, PositionEncoding::Utf16, "sym", &HashMap::new(), &cancelled);
         assert!(empty.is_empty());
     }
+
+    #[test]
+    fn manager_set_enabled_retire_restart_reopen_and_status_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let bin = dir.path().join("hold_lsp.sh");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut cfg = LspConfig::default();
+        cfg.servers.insert(
+            "clangd".into(),
+            LspServerOverride {
+                command: Some(bin.display().to_string()),
+                disabled: false,
+                initialization_options: None,
+            },
+        );
+        let mut mgr =
+            LspManager::new(root.clone(), cfg, Some(dir.path().to_path_buf()), false, true, Arc::new(|_, _, _, _| {}));
+        assert!(mgr.is_trusted());
+        let c1 = mgr.ensure_started(LspServerId::Clangd, false).unwrap();
+        assert!(mgr.any_starting_or_indexing());
+        assert!(!mgr.status_badge(Some(LanguageId::C)).text.is_empty());
+        assert!(!mgr.status_lines(Some(LanguageId::C)).is_empty());
+
+        // `reopen` with a binary buffer calls `did_close` without panicking.
+        let bin_buf = SourceBuffer::from_bytes(
+            &root.join("a.c"),
+            LanguageId::C,
+            b"abc\0def",
+            crate::nav::buffer::DiskStamp { mtime_ns: 1, size: 7 },
+        );
+        mgr.reopen(&bin_buf);
+
+        // `restart` replaces running server with a new generation.
+        let c_buf = SourceBuffer::from_bytes(
+            &root.join("a.c"),
+            LanguageId::C,
+            b"int main(void) { return 0; }\n",
+            crate::nav::buffer::DiskStamp { mtime_ns: 2, size: 29 },
+        );
+        let _ = mgr.restart(Some(&c_buf));
+        let c2 = mgr.running_client(LspServerId::Clangd).unwrap();
+        assert!(c2.generation() > c1.generation());
+
+        // `retire_failed_sync` stops synchronously and caches Failed slot.
+        mgr.retire_failed_sync(LspServerId::Clangd, "timed out".into());
+        assert!(mgr.running_client(LspServerId::Clangd).is_none());
+        assert!(mgr.ensure_started(LspServerId::Clangd, false).is_err());
+
+        // `set_enabled(false)` disables LSP and tears down active servers; `set_enabled(true)` restores trust.
+        let _ = mgr.ensure_started(LspServerId::Clangd, true).unwrap();
+        mgr.set_enabled(false);
+        assert!(mgr.is_disabled());
+        assert!(mgr.running_client(LspServerId::Clangd).is_none());
+        mgr.set_enabled(true);
+        assert!(mgr.is_trusted());
+        mgr.shutdown_all();
+    }
+
+    #[test]
+    fn build_lsp_call_graph_handles_outgoing_incoming_cycles_caps_and_partial_errors() {
+        use serde_json::Value;
+        use std::io::BufReader;
+        use std::net::{TcpListener, TcpStream};
+
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        let f_a = root.join("a.rs");
+        std::fs::write(&f_a, "fn root_fn() { child_fn(); }\nfn child_fn() { root_fn(); }\n").unwrap();
+        let uri_a = path_to_uri(&f_a);
+
+        let mk_item = |name: &str, line: u32| {
+            json!({
+                "name": name,
+                "kind": 12,
+                "uri": uri_a,
+                "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}},
+                "selectionRange": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}}
+            })
+        };
+        let root_item = mk_item("root_fn", 0);
+        let child_item = mk_item("child_fn", 1);
+        let fanout_items: Vec<Value> = (0..20).map(|i| json!({"to": mk_item(&format!("leaf_{i}"), i + 2)})).collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut w = stream;
+            while let Ok(Some(msg)) = crate::lsp::proto::read_message(&mut r) {
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        crate::lsp::proto::write_message(
+                            &mut w,
+                            &json!({"jsonrpc": "2.0", "id": id, "result": {"capabilities": {"callHierarchyProvider": true}}}),
+                        )
+                        .unwrap();
+                    }
+                    "textDocument/prepareCallHierarchy" => {
+                        crate::lsp::proto::write_message(
+                            &mut w,
+                            &json!({"jsonrpc": "2.0", "id": id, "result": [root_item]}),
+                        )
+                        .unwrap();
+                    }
+                    "callHierarchy/outgoingCalls" => {
+                        let name = msg["params"]["item"]["name"].as_str().unwrap_or("");
+                        let res = if name == "root_fn" {
+                            let mut all = vec![json!({"to": child_item})];
+                            all.extend(fanout_items.iter().cloned());
+                            json!(all)
+                        } else if name == "child_fn" {
+                            // Cycle back to root_fn.
+                            json!([{"to": root_item}])
+                        } else {
+                            // Server error on deep leaf -> produces partial graph note without failing whole graph.
+                            crate::lsp::proto::write_message(
+                                &mut w,
+                                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32603, "message": "boom"}}),
+                            )
+                            .unwrap();
+                            continue;
+                        };
+                        crate::lsp::proto::write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": res}))
+                            .unwrap();
+                    }
+                    "callHierarchy/incomingCalls" => {
+                        crate::lsp::proto::write_message(
+                            &mut w,
+                            &json!({"jsonrpc": "2.0", "id": id, "result": [{"from": child_item}]}),
+                        )
+                        .unwrap();
+                    }
+                    "shutdown" => {
+                        crate::lsp::proto::write_message(&mut w, &json!({"jsonrpc": "2.0", "id": id, "result": null}))
+                            .unwrap();
+                    }
+                    "exit" => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        let client = LspClient::start_with_io(
+            LspServerId::RustAnalyzer,
+            1,
+            Box::new(stream.try_clone().unwrap()),
+            Box::new(stream),
+            None,
+            None,
+            &root,
+            None,
+            Arc::new(|_, _, _, _| {}),
+        );
+        assert_eq!(client.wait_until_ready(Duration::from_secs(3)), ServerState::Ready);
+
+        let never = AtomicBool::new(false);
+        // Depth 1: clean exact graph (leaves at depth 2 are not queried, so no server error).
+        let g1 = build_lsp_call_graph(
+            &client,
+            &root,
+            &f_a,
+            0,
+            3,
+            "fn root_fn() { child_fn(); }",
+            LanguageId::Rust,
+            CallDir::Both,
+            1,
+            &HashSet::new(),
+            Duration::from_secs(3),
+            &never,
+        )
+        .unwrap()
+        .expect("depth-1 call graph built");
+        assert_eq!(g1.exact_server, Some("rust-analyzer"));
+        assert!(g1.notes.iter().any(|n| n.contains("Exact (LSP: rust-analyzer)")), "{:?}", g1.notes);
+        assert!(g1.nodes.iter().any(|n| n.name == "root_fn"));
+        assert!(g1.nodes.iter().any(|n| n.name == "child_fn"));
+        assert!(g1.capped.get(&0).copied().unwrap_or(0) > 0, "default fanout cap should record capped callees");
+
+        // Depth 2: traverses child_fn cycle back to root_fn AND hits leaf -32603 error -> Partial graph.
+        let g2 = build_lsp_call_graph(
+            &client,
+            &root,
+            &f_a,
+            0,
+            3,
+            "fn root_fn() { child_fn(); }",
+            LanguageId::Rust,
+            CallDir::Both,
+            2,
+            &HashSet::new(),
+            Duration::from_secs(3),
+            &never,
+        )
+        .unwrap()
+        .expect("depth-2 partial call graph built");
+        assert_eq!(g2.exact_server, None, "partial graph with leaf server error must not claim exact_server");
+        assert!(g2.notes.iter().any(|n| n.contains("Partial (LSP: rust-analyzer returned error)")), "{:?}", g2.notes);
+        assert!(g2.edges.iter().any(|e| e.from == 1 && e.to == 0), "cycle edge child_fn -> root_fn expected");
+
+        // Pre-cancelled returns Ok(None).
+        let cancelled = AtomicBool::new(true);
+        assert!(
+            build_lsp_call_graph(
+                &client,
+                &root,
+                &f_a,
+                0,
+                3,
+                "fn root_fn()",
+                LanguageId::Rust,
+                CallDir::Callees,
+                2,
+                &HashSet::new(),
+                Duration::from_secs(3),
+                &cancelled,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        client.shutdown();
+        server.join().unwrap();
+    }
 }

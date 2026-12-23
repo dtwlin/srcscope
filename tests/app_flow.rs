@@ -103,8 +103,8 @@ fn sticky_headers_show_enclosing_scopes() {
     f.keys("40G");
     let screen = f.render(100, 30);
     let content: Vec<&str> = screen.lines().collect();
-    assert!(content[1].contains("fn long_function"), "{screen}");
-    assert!(content[2].contains("for x in v"), "{screen}");
+    assert!(content[2].contains("fn long_function"), "{screen}");
+    assert!(content[3].contains("for x in v"), "{screen}");
 }
 
 #[test]
@@ -747,4 +747,57 @@ fn reindex_runs_off_the_ui_thread_and_queues_repeats() {
     assert!(summary.contains(" 0 unchanged"), "the queued restart must wipe the index: {summary}");
     assert_eq!(f.app.arena.lookup("helper").len(), 2, "prototype and definition after the wipe");
     assert!(!f.app.index_read_only);
+}
+
+#[test]
+fn cli_binary_eval_subcommand_and_error_exits() {
+    let bin = env!("CARGO_BIN_EXE_srcscope");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("readme.txt"), "plain text only\n").unwrap();
+    let cfg = dir.path().join("warn.toml");
+    std::fs::write(&cfg, "[ui]\nunknown_key = 1\n").unwrap();
+
+    // Missing target exits non-zero with diagnostic on stderr.
+    let bad = std::process::Command::new(bin).arg(root.join("no-such-file.rs")).output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("cannot open"));
+
+    // Unknown `--lang` fails cleanly before indexing.
+    let bad_lang = std::process::Command::new(bin).args(["eval", "--lang", "cobol"]).arg(&root).output().unwrap();
+    assert!(!bad_lang.status.success());
+    assert!(String::from_utf8_lossy(&bad_lang.stderr).contains("unknown language 'cobol'"));
+
+    // Untrusted workspace fails eval without `--trust-lsp`.
+    let untrusted = std::process::Command::new(bin)
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .args(["eval", "--config"])
+        .arg(&cfg)
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!untrusted.status.success());
+    assert!(String::from_utf8_lossy(&untrusted.stderr).contains("untrusted"));
+
+    // Trusted empty-of-LSP-files workspace succeeds in both JSON and text table formats with `--lsp-timeout` clamped.
+    let json_out = std::process::Command::new(bin)
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .args(["eval", "--trust-lsp", "--json", "--lsp-timeout", "10", "--config"])
+        .arg(&cfg)
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(json_out.status.success(), "stderr={}", String::from_utf8_lossy(&json_out.stderr));
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON eval report");
+    assert_eq!(parsed["languages"].as_array().map(Vec::len), Some(0));
+    assert!(String::from_utf8_lossy(&json_out.stderr).contains("warning:"));
+
+    let text_out = std::process::Command::new(bin)
+        .env("XDG_STATE_HOME", dir.path().join("state"))
+        .args(["eval", "--trust-lsp", "--lang", "rust"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(text_out.status.success(), "stderr={}", String::from_utf8_lossy(&text_out.stderr));
+    assert!(String::from_utf8_lossy(&text_out.stdout).contains("No indexable LSP-backed files"));
 }

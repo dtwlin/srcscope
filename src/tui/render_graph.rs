@@ -9,10 +9,13 @@ use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthChar;
 
 use super::render::{clip, draw_drawer_graph_tree, entry_route_selector_spans, pane_block, spinner};
+use super::scrollbar::{ScrollbarId, ScrollbarMetrics, draw_scrollbar};
 use crate::graph::layout::{CanvasLayout, CellStyle, WIDE_CONT};
 use crate::graph::model::GraphKind;
 use crate::text;
-use crate::tui::app::context_menu::{ContextMenuState, MenuEntry, compute_menu_rect};
+use crate::tui::app::context_menu::{
+    ContextMenuState, MenuEntry, compute_menu_rect, compute_submenu_rect, has_toggle_column,
+};
 use crate::tui::app::{App, GraphViewMode, HitTarget, Region, Tab};
 use crate::tui::theme::Theme;
 
@@ -136,6 +139,7 @@ pub(super) fn draw_graph_canvas_inner(
     hits.push(Region::new(body_rect, HitTarget::GraphCanvas { tab, full_screen, pan_x, pan_y }));
 
     let Some(lay) = &pane.canvas else { return };
+    let lay_h = lay.height;
     let buf = f.buffer_mut();
     let vw = body_rect.width as usize;
     let vh = body_rect.height as usize;
@@ -195,6 +199,10 @@ pub(super) fn draw_graph_canvas_inner(
                 dst.set_char('◀').set_style(t.base.patch(t.matched));
             }
         }
+    }
+    if let Some(m) = ScrollbarMetrics::compute(app.cfg.ui.scrollbars, body_rect, lay_h, vh, pan_y) {
+        let id = ScrollbarId::GraphCanvas(tab);
+        draw_scrollbar(f, t, t.base, id, m, app.is_dragging_scrollbar(id), hits);
     }
 }
 
@@ -295,15 +303,73 @@ fn map_cell_style(t: &Theme, style: CellStyle) -> Style {
     }
 }
 
-/// Draws `Overlay::ContextMenu` clamped inside `area` (above the bottom status line).
+/// Draws `Overlay::ContextMenu` (root popup plus optional 1-level submenu) clamped between
+/// `top_reserved` (the top menu bar) and the bottom status line.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_context_menu(
     f: &mut Frame,
     theme: &Theme,
     menu: &mut ContextMenuState,
     area: Rect,
+    top_reserved: u16,
+    scrollbars: bool,
+    dragging_depth: Option<usize>,
     hits: &mut Vec<Region>,
 ) {
-    let rect = compute_menu_rect(area, menu.anchor_x, menu.anchor_y, &menu.entries);
+    let root_rect = compute_menu_rect(area, menu.anchor_x, menu.anchor_y, &menu.entries, top_reserved, scrollbars);
+    menu.last_rect = root_rect;
+    draw_menu_popup(
+        f,
+        theme,
+        menu.title,
+        root_rect,
+        &menu.entries,
+        menu.sel,
+        &mut menu.scroll,
+        menu.manual_scroll,
+        0,
+        scrollbars,
+        dragging_depth == Some(0),
+        hits,
+    );
+    if let Some(sub) = &mut menu.sub {
+        sub.parent_rect = root_rect;
+        let row_y = root_rect.y.saturating_add(1).saturating_add(sub.parent_idx.saturating_sub(menu.scroll) as u16);
+        sub.parent_row_y = row_y;
+        let sub_rect = compute_submenu_rect(area, root_rect, row_y, &sub.entries, top_reserved, scrollbars);
+        sub.last_rect = sub_rect;
+        draw_menu_popup(
+            f,
+            theme,
+            &sub.title,
+            sub_rect,
+            &sub.entries,
+            sub.sel,
+            &mut sub.scroll,
+            sub.manual_scroll,
+            1,
+            scrollbars,
+            dragging_depth == Some(1),
+            hits,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_menu_popup(
+    f: &mut Frame,
+    theme: &Theme,
+    title: &str,
+    rect: Rect,
+    entries: &[MenuEntry],
+    sel: usize,
+    scroll: &mut usize,
+    manual_scroll: bool,
+    depth: usize,
+    scrollbars: bool,
+    sb_active: bool,
+    hits: &mut Vec<Region>,
+) {
     if rect.width < 4 || rect.height < 3 {
         return;
     }
@@ -311,7 +377,7 @@ pub(super) fn draw_context_menu(
     hits.push(Region::new(rect, HitTarget::ContextMenuFrame));
     let block = pane_block(
         theme,
-        vec![Span::styled(format!(" {} ", text::sanitize_inline(menu.title)), theme.title_focus)],
+        vec![Span::styled(format!(" {} ", text::sanitize_inline(title)), theme.title_focus)],
         None,
         true,
     )
@@ -319,35 +385,51 @@ pub(super) fn draw_context_menu(
     let inner = block.inner(rect);
     f.render_widget(block, rect);
     let vh = inner.height as usize;
-    let iw = inner.width as usize;
-    if vh == 0 || iw == 0 {
+    if vh == 0 || inner.width == 0 {
         return;
     }
-    if menu.sel < menu.scroll {
-        menu.scroll = menu.sel;
-    } else if menu.sel >= menu.scroll + vh {
-        menu.scroll = menu.sel + 1 - vh;
+    if !manual_scroll {
+        if sel < *scroll {
+            *scroll = sel;
+        } else if sel >= *scroll + vh {
+            *scroll = sel + 1 - vh;
+        }
     }
-    menu.scroll = menu.scroll.min(menu.entries.len().saturating_sub(vh));
-    hits.push(Region::new(inner, HitTarget::ContextMenuList { first: menu.scroll }));
+    *scroll = (*scroll).min(entries.len().saturating_sub(vh));
+    hits.push(Region::new(inner, HitTarget::ContextMenuList { depth, first: *scroll }));
 
+    let sb = ScrollbarMetrics::compute(scrollbars, inner, entries.len(), vh, *scroll);
+    let iw = (inner.width as usize).saturating_sub(usize::from(sb.is_some()));
+    if iw == 0 {
+        return;
+    }
+
+    let show_checks = has_toggle_column(entries);
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(vh);
-    for (idx, entry) in menu.entries.iter().enumerate().skip(menu.scroll).take(vh) {
+    for (idx, entry) in entries.iter().enumerate().skip(*scroll).take(vh) {
         match entry {
             MenuEntry::Separator => {
                 lines.push(Line::from(Span::styled("─".repeat(iw), theme.dim)));
             }
-            MenuEntry::Item { label, shortcut, .. } => {
-                let selected = idx == menu.sel;
-                let st = if selected { theme.popup.patch(theme.list_selected) } else { theme.popup };
+            MenuEntry::Item { label, shortcut, enabled, checked, .. } => {
+                let selected = idx == sel && *enabled;
+                let st = if selected {
+                    theme.popup.patch(theme.list_selected)
+                } else if !*enabled {
+                    theme.popup.patch(theme.dim)
+                } else {
+                    theme.popup
+                };
                 let sc_style = if selected { st } else { theme.popup.patch(theme.dim) };
+                let prefix = if show_checks { if *checked == Some(true) { "✓ " } else { "  " } } else { "" };
+                let pw = text::line_width(prefix, 4);
                 let sc_w = if shortcut.is_empty() { 0 } else { text::line_width(shortcut, 4) + 2 };
-                let avail_label = iw.saturating_sub(sc_w + 2);
+                let avail_label = iw.saturating_sub(pw + sc_w + 2);
                 let clipped = clip(label, avail_label);
-                let lw = text::line_width(&clipped, 4);
+                let lw = pw + text::line_width(&clipped, 4);
                 let gap =
                     iw.saturating_sub(1 + lw + if shortcut.is_empty() { 0 } else { text::line_width(shortcut, 4) } + 1);
-                let mut spans = vec![Span::styled(format!(" {clipped}"), st)];
+                let mut spans = vec![Span::styled(format!(" {prefix}{clipped}"), st)];
                 if gap > 0 {
                     spans.push(Span::styled(" ".repeat(gap), st));
                 }
@@ -358,7 +440,36 @@ pub(super) fn draw_context_menu(
                 }
                 lines.push(Line::from(spans));
             }
+            MenuEntry::Submenu { label, enabled, .. } => {
+                let selected = idx == sel && *enabled;
+                let st = if selected {
+                    theme.popup.patch(theme.list_selected)
+                } else if !*enabled {
+                    theme.popup.patch(theme.dim)
+                } else {
+                    theme.popup
+                };
+                let arrow_style = if selected { st } else { theme.popup.patch(theme.dim) };
+                let prefix = if show_checks { "  " } else { "" };
+                let pw = text::line_width(prefix, 4);
+                let avail_label = iw.saturating_sub(pw + 5);
+                let clipped = clip(label, avail_label);
+                let lw = pw + text::line_width(&clipped, 4);
+                let gap = iw.saturating_sub(1 + lw + 2);
+                let mut spans = vec![Span::styled(format!(" {prefix}{clipped}"), st)];
+                if gap > 0 {
+                    spans.push(Span::styled(" ".repeat(gap), st));
+                }
+                if iw > lw + 2 {
+                    spans.push(Span::styled("▸ ", arrow_style));
+                }
+                lines.push(Line::from(spans));
+            }
         }
     }
-    f.render_widget(Paragraph::new(lines), inner);
+    let text_area = Rect::new(inner.x, inner.y, iw as u16, inner.height);
+    f.render_widget(Paragraph::new(lines), text_area);
+    if let Some(m) = sb {
+        draw_scrollbar(f, theme, theme.popup, ScrollbarId::ContextMenu { depth }, m, sb_active, hits);
+    }
 }

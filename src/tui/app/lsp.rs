@@ -963,6 +963,7 @@ impl App {
             all: items.clone(),
             items,
             sel: 0,
+            view_top: None,
             req: 0,
             busy: false,
             preview_scroll: 0,

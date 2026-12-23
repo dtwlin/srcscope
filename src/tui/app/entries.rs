@@ -253,6 +253,7 @@ impl App {
                 items: items.clone(),
                 all: items,
                 sel: 0,
+                view_top: None,
                 req: 0,
                 busy: false,
                 preview_scroll: 0,
@@ -277,6 +278,7 @@ impl App {
                 items: Vec::new(),
                 all: Vec::new(),
                 sel: 0,
+                view_top: None,
                 req: 0,
                 busy: true,
                 preview_scroll: 0,
@@ -413,6 +415,7 @@ impl App {
                         })
                     {
                         p.sel = pos;
+                        p.view_top = None;
                     }
                 }
                 if !arc.partial

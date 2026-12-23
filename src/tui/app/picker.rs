@@ -57,6 +57,7 @@ pub struct Picker {
     pub all: Vec<PickItem>,
     pub items: Vec<PickItem>,
     pub sel: usize,
+    pub view_top: Option<usize>,
     pub req: u64,
     pub busy: bool,
     pub preview_scroll: isize,
@@ -236,6 +237,7 @@ impl App {
             items: all.clone(),
             all,
             sel: 0,
+            view_top: None,
             req: 0,
             busy: false,
             preview_scroll: 0,
@@ -281,6 +283,7 @@ impl App {
         let recent = self.recent_files();
         let Some(Overlay::Picker(p)) = &mut self.overlay else { return };
         p.sel = 0;
+        p.view_top = None;
         p.preview_scroll = 0;
         let query = p.input.clone();
         match p.kind {
@@ -451,6 +454,7 @@ impl App {
             _ => return,
         }
         if !matches!(key.code, KeyCode::Char('j' | 'k') if alt) {
+            p.view_top = None;
             p.preview_scroll = 0;
         }
         self.picker_preview_theme();

@@ -4892,4 +4892,155 @@ mod tests {
                 .unwrap();
         assert_eq!(verdict, SiteVerdict::Reject, "truncated defs must not fall through to header declaration");
     }
+
+    #[test]
+    fn call_graph_resolves_c_asm_aliases_qualifiers_private_same_file_fanout_and_cancel() {
+        let mut many_body = String::from("fn hub() {\n");
+        let mut many_defs = String::new();
+        for i in 0..16 {
+            many_body.push_str(&format!("    c_{i}();\n"));
+            many_defs.push_str(&format!("fn c_{i}() {{}}\n"));
+        }
+        many_body.push_str("}\n");
+
+        let (_dir, store) = index_files(&[
+            (
+                "a.rs",
+                "struct S;\nimpl S { fn run(&self) { helper(); } }\nfn helper() {}\nfn caller(s: S) { s.run(); }\n",
+            ),
+            ("other.rs", "struct Other;\nimpl Other { fn run(&self) {} }\nfn helper() {}\n"),
+            ("fanout.rs", &format!("{many_body}{many_defs}")),
+            ("entry.c", "extern void asm_entry(void);\nvoid boot(void) { asm_entry(); }\n"),
+        ]);
+        // Also index an assembly file defining `_asm_entry` (Mach-O leading underscore alias).
+        {
+            let mut w = store.writer().unwrap();
+            let asm_src = ".globl _asm_entry\n_asm_entry:\n    ret\n";
+            let fx = crate::index::walker::extract_text(
+                LanguageId::Assembly,
+                asm_src,
+                &[],
+                &mut crate::index::walker::Parsers::default(),
+            )
+            .1;
+            w.write_batch(&[IndexedFile {
+                rel_path: "entry.S".into(),
+                lang: LanguageId::Assembly,
+                stamp: DiskStamp { mtime_ns: 1, size: asm_src.len() as u64 },
+                line_count: 3,
+                extract: fx,
+            }])
+            .unwrap();
+            w.finish().unwrap();
+        }
+
+        let reader = store.reader();
+        let never = Arc::new(AtomicBool::new(false));
+
+        // 1. C -> Assembly `_asm_entry` native alias resolution.
+        let c_req = GraphRequest::CallGraph {
+            name: "boot".into(),
+            rel_path: "entry.c".into(),
+            line: 1,
+            col: 5,
+            lang: LanguageId::C,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 2,
+            expanded: HashSet::new(),
+            opts: CallOpts::default(),
+        };
+        let cg = build(&reader, &c_req, &never).unwrap();
+        assert!(
+            cg.nodes.iter().any(|n| n.name == "_asm_entry" && !n.external),
+            "C call to asm_entry must resolve _asm_entry via native_aliases: {:?}",
+            cg.nodes.iter().map(|n| (&n.name, n.external)).collect::<Vec<_>>()
+        );
+
+        // 2. Private same-file `helper()` disambiguates to `a.rs` instead of marking ambiguous with `other.rs`.
+        let priv_req = GraphRequest::CallGraph {
+            name: "run".into(),
+            rel_path: "a.rs".into(),
+            line: 1,
+            col: 12,
+            lang: LanguageId::Rust,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 2,
+            expanded: HashSet::new(),
+            opts: CallOpts::default(),
+        };
+        let pg = build(&reader, &priv_req, &never).unwrap();
+        assert!(
+            pg.nodes.iter().any(|n| n.name == "helper" && n.target.as_ref().is_some_and(|t| t.rel_path == "a.rs")),
+            "same-file helper should win disambiguation: {:?}",
+            pg.nodes
+        );
+
+        // 3. >12 fanout caps with RowKind::More, and passing `expanded: {0}` expands all 16 callees.
+        let fan_req = GraphRequest::CallGraph {
+            name: "hub".into(),
+            rel_path: "fanout.rs".into(),
+            line: 0,
+            col: 3,
+            lang: LanguageId::Rust,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 2,
+            expanded: HashSet::new(),
+            opts: CallOpts::default(),
+        };
+        let fg = build(&reader, &fan_req, &never).unwrap();
+        assert!(fg.capped.get(&0).copied().unwrap_or(0) >= 4);
+        assert!(fg.to_tree_rows(&HashSet::new()).iter().any(|r| r.kind == RowKind::More));
+        let fan_req_exp = GraphRequest::CallGraph {
+            name: "hub".into(),
+            rel_path: "fanout.rs".into(),
+            line: 0,
+            col: 3,
+            lang: LanguageId::Rust,
+            symbol_id: None,
+            dir: CallDir::Callees,
+            depth: 2,
+            expanded: HashSet::from([0]),
+            opts: CallOpts::default(),
+        };
+        let fg_exp = build(&reader, &fan_req_exp, &never).unwrap();
+        assert!(fg_exp.capped.get(&0).copied().unwrap_or(0) == 0);
+        assert_eq!(fg_exp.edges.len(), 16);
+
+        // 4. Pre-cancelled BFS returns Err("cancelled").
+        let cancelled = Arc::new(AtomicBool::new(true));
+        assert!(build(&reader, &fan_req_exp, &cancelled).is_err());
+
+        // 5. UML incoming edges: focusing on base trait `Runner` shows incoming `Implements` edge from `App`.
+        let (_d2, s2) = index_files(&[(
+            "t.rs",
+            "pub trait Base { fn go(&self); }\npub struct Impl;\nimpl Base for Impl { fn go(&self) {} }\n",
+        )]);
+        let r2 = s2.reader();
+        let uml_base = build(
+            &r2,
+            &GraphRequest::UmlSymbol {
+                name: "Base".into(),
+                rel_path: "t.rs".into(),
+                line: 0,
+                col: 10,
+                lang: LanguageId::Rust,
+                symbol_id: None,
+                detail: UmlDetail::All,
+                depth: 2,
+                expanded: HashSet::new(),
+            },
+            &never,
+        )
+        .unwrap();
+        assert!(
+            uml_base.edges.iter().any(|e| e.kind == GraphEdgeKind::Implements && uml_base.nodes[e.from].name == "Impl"),
+            "incoming Implements edge missing: {:?}",
+            uml_base.edges
+        );
+        let rows = uml_base.to_tree_rows(&HashSet::new());
+        assert!(rows.iter().any(|r| r.text.contains("Impl")), "incoming implementor missing from tree rows: {rows:?}");
+    }
 }

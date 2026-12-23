@@ -1566,4 +1566,131 @@ mod tests {
         let total_closes = msgs.iter().filter(|m| m["method"] == json!("textDocument/didClose")).count();
         assert!(total_closes >= 45, "LRU eviction + resync must emit didClose, got {total_closes}");
     }
+
+    #[test]
+    fn timeout_loop_expires_requests_sends_cancel_and_handles_server_requests_progress_and_corrupt_framing() {
+        // 1. WriterQueue backpressure: 64 MiB & 8192-frame data caps return WouldBlock while Control bypasses.
+        let wq = WriterQueue::new();
+        assert!(wq.push(WriterCmd::Send(json!({})), FrameClass::Data(WRITER_MAX_DATA_BYTES)).is_ok());
+        let err = wq.push(WriterCmd::Send(json!({})), FrameClass::Data(1)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(wq.push(WriterCmd::Send(json!({})), FrameClass::Control).is_ok(), "Control must bypass byte cap");
+        wq.abort();
+
+        let wq2 = WriterQueue::new();
+        for _ in 0..WRITER_MAX_DATA_FRAMES {
+            wq2.push(WriterCmd::Send(json!({})), FrameClass::Data(1)).unwrap();
+        }
+        assert_eq!(
+            wq2.push(WriterCmd::Send(json!({})), FrameClass::Data(1)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(wq2.push(WriterCmd::Send(json!({})), FrameClass::Control).is_ok(), "Control must bypass frame cap");
+        wq2.abort();
+
+        // 2. Real timeout_loop expiry (50ms) + `$/cancelRequest`, read-only `workspace/executeCommand` (-32601),
+        //    `workspace/configuration` >256 cap, multi-token `$/progress`, stderr invalid UTF-8 + >512B line,
+        //    and `reader_loop` corrupt framing failure.
+        let (c2s_r, c2s_w) = os_pipe();
+        let (s2c_r, mut s2c_w) = os_pipe();
+        let (err_r, mut err_w) = os_pipe();
+        let (seen_tx, seen_rx) = mpsc::channel::<Value>();
+        let (corrupt_tx, corrupt_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            // Write invalid UTF-8 + oversized line to stderr to exercise `drain_stderr`.
+            let _ = err_w.write_all(&[b'x'; 700]);
+            let _ = err_w.write_all(b"\n\xff\xfe bad utf8 stderr\n");
+            drop(err_w);
+
+            let mut r = BufReader::new(c2s_r);
+            while let Ok(Some(msg)) = read_message(&mut r) {
+                let _ = seen_tx.send(msg.clone());
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        write_message(
+                            &mut s2c_w,
+                            &json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"definitionProvider": true}}}),
+                        )
+                        .unwrap();
+                    }
+                    "initialized" => {
+                        // Overlapping progress tokens + orphan report.
+                        write_message(&mut s2c_w, &json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":"orphan","value":{"kind":"report","message":"ignored"}}})).unwrap();
+                        write_message(&mut s2c_w, &json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":"t1","value":{"kind":"begin","title":"Scan","percentage":10}}})).unwrap();
+                        write_message(&mut s2c_w, &json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":"t2","value":{"kind":"begin","title":"Index"}}})).unwrap();
+                        write_message(&mut s2c_w, &json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":"t1","value":{"kind":"end"}}})).unwrap();
+                        write_message(&mut s2c_w, &json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":"t2","value":{"kind":"end"}}})).unwrap();
+                        // Server-to-client read-only executeCommand & oversized configuration request.
+                        write_message(&mut s2c_w, &json!({"jsonrpc":"2.0","id":701,"method":"workspace/executeCommand","params":{"command":"rm"}})).unwrap();
+                        let big_items: Vec<Value> = (0..300).map(|_| json!({"section": "x"})).collect();
+                        write_message(&mut s2c_w, &json!({"jsonrpc":"2.0","id":702,"method":"workspace/configuration","params":{"items": big_items}})).unwrap();
+                    }
+                    // Intentionally ignore `textDocument/definition` so `timeout_loop` expires it!
+                    "$/cancelRequest" => {
+                        if corrupt_rx.try_recv().is_ok() {
+                            // Inject corrupt framing to trigger `reader_loop` Err branch.
+                            let _ = s2c_w.write_all(b"Content-Length: not-a-number\r\n\r\n");
+                            let _ = s2c_w.flush();
+                            break;
+                        }
+                    }
+                    "exit" => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let client = LspClient::start_with_io(
+            LspServerId::Clangd,
+            1,
+            Box::new(s2c_r),
+            Box::new(c2s_w),
+            Some(Box::new(err_r)),
+            None,
+            Path::new("/tmp"),
+            None,
+            Arc::new(|_, _, _, _| {}),
+        );
+        // Queue >MAX_PENDING_OPENS before initialize + oversized >MAX_PARSE_BYTES skip.
+        let small: Arc<str> = Arc::from("int a;\n");
+        for i in 0..(MAX_PENDING_OPENS + 5) {
+            client.did_open(&PathBuf::from(format!("/tmp/pre_{i}.c")), LanguageId::C, &small);
+        }
+        let oversized: Arc<str> = Arc::from("x".repeat(MAX_PARSE_BYTES + 16));
+        client.did_open(Path::new("/tmp/huge_skip.c"), LanguageId::C, &oversized);
+
+        assert_eq!(client.wait_until_ready(Duration::from_secs(3)), ServerState::Ready);
+
+        // Request with 50ms timeout -> expires in `timeout_loop` and emits `$/cancelRequest`!
+        let err = client.request_blocking("textDocument/definition", json!({}), Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err, LspError::Timeout);
+
+        // Trigger corrupt framing on next cancel so `reader_loop` hits Err -> `ServerState::Failed`.
+        corrupt_tx.send(()).unwrap();
+        let err2 =
+            client.request_blocking("textDocument/definition", json!({}), Duration::from_millis(50)).unwrap_err();
+        assert!(matches!(err2, LspError::Timeout | LspError::Transport(_)), "{err2:?}");
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl && !matches!(client.state(), ServerState::Failed(_)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(client.state(), ServerState::Failed(ref m) if m.contains("read error")),
+            "{:?}",
+            client.state()
+        );
+
+        client.shutdown();
+        server.join().unwrap();
+
+        let msgs: Vec<Value> = seen_rx.try_iter().collect();
+        assert!(msgs.iter().any(|m| m["method"] == json!("$/cancelRequest")), "timeout_loop must send $/cancelRequest");
+        let exec_reply = msgs.iter().find(|m| m.get("id") == Some(&json!(701))).expect("reply to executeCommand");
+        assert_eq!(exec_reply["error"]["code"], json!(-32601));
+        let cfg_reply = msgs.iter().find(|m| m.get("id") == Some(&json!(702))).expect("reply to configuration");
+        assert_eq!(cfg_reply["result"].as_array().map(Vec::len), Some(256), "configuration must cap at 256 items");
+    }
 }

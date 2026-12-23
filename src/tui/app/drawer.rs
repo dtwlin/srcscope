@@ -52,6 +52,7 @@ pub struct ResultList {
     pub view: Vec<usize>,
     pub hidden: usize,
     pub sel: usize,
+    pub view_top: Option<usize>,
     pub filter: String,
     pub ref_filter: RefFilter,
     pub busy: bool,
@@ -92,6 +93,7 @@ impl ResultList {
             self.view.push(i);
         }
         self.sel = self.sel.min(self.view.len().saturating_sub(1));
+        self.view_top = None;
     }
 
     pub fn selected(&self) -> Option<&Hit> {
@@ -252,6 +254,9 @@ impl App {
             let _ = self.reserve_call_graph_owner();
             self.layout.drawer = false;
             self.cancel_lsp_refs();
+            if self.layout.zoom && self.focus == Focus::Drawer {
+                self.layout.zoom = false;
+            }
             if self.focus == Focus::Drawer {
                 self.focus = Focus::Code;
             }
@@ -274,6 +279,9 @@ impl App {
             let _ = self.reserve_call_graph_owner();
             self.layout.drawer = false;
             self.cancel_lsp_refs();
+            if self.layout.zoom && self.focus == Focus::Drawer {
+                self.layout.zoom = false;
+            }
             if self.focus == Focus::Drawer {
                 self.focus = Focus::Code;
             }
@@ -302,6 +310,7 @@ impl App {
         }
         let len = list.view.len() as isize;
         list.sel = ((list.sel as isize + delta).rem_euclid(len)) as usize;
+        list.view_top = None;
         self.layout.drawer = true;
         self.open_selected_hit(false);
     }
@@ -350,12 +359,30 @@ impl App {
         let list = self.drawer.list_mut(tab);
         let n = list.view.len();
         match (key.code, ctrl) {
-            (KeyCode::Char('j') | KeyCode::Down, false) => list.sel = (list.sel + 1).min(n.saturating_sub(1)),
-            (KeyCode::Char('k') | KeyCode::Up, false) => list.sel = list.sel.saturating_sub(1),
-            (KeyCode::Char('d'), true) => list.sel = (list.sel + page / 2).min(n.saturating_sub(1)),
-            (KeyCode::Char('u'), true) => list.sel = list.sel.saturating_sub(page / 2),
-            (KeyCode::Char('g'), false) => list.sel = 0,
-            (KeyCode::Char('G'), false) => list.sel = n.saturating_sub(1),
+            (KeyCode::Char('j') | KeyCode::Down, false) => {
+                list.sel = (list.sel + 1).min(n.saturating_sub(1));
+                list.view_top = None;
+            }
+            (KeyCode::Char('k') | KeyCode::Up, false) => {
+                list.sel = list.sel.saturating_sub(1);
+                list.view_top = None;
+            }
+            (KeyCode::Char('d'), true) => {
+                list.sel = (list.sel + page / 2).min(n.saturating_sub(1));
+                list.view_top = None;
+            }
+            (KeyCode::Char('u'), true) => {
+                list.sel = list.sel.saturating_sub(page / 2);
+                list.view_top = None;
+            }
+            (KeyCode::Char('g'), false) => {
+                list.sel = 0;
+                list.view_top = None;
+            }
+            (KeyCode::Char('G'), false) => {
+                list.sel = n.saturating_sub(1);
+                list.view_top = None;
+            }
             (KeyCode::Enter, false) => self.open_selected_hit(true),
             (KeyCode::Char('/'), false) => {
                 let text = list.filter.clone();

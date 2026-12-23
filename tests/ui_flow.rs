@@ -101,9 +101,14 @@ fn row<'a>(screen: &'a str, needle: &str) -> &'a str {
     screen.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{screen}"))
 }
 
-/// Column of the code pane's left border on the top screen row (thick when focused).
+/// The top pane-border row (row 1 when the top menu bar is shown, row 0 when hidden).
+fn pane_top_row(screen: &str) -> &str {
+    screen.lines().find(|l| l.starts_with('┌') || l.starts_with('┏')).unwrap_or_default()
+}
+
+/// Column of the code pane's left border on the top pane row (thick when focused).
 fn code_pane_x(screen: &str) -> usize {
-    let top = screen.lines().next().unwrap_or_default();
+    let top = pane_top_row(screen);
     top.chars()
         .enumerate()
         .filter(|&(_, c)| c == '┌' || c == '┏')
@@ -218,15 +223,15 @@ fn option_commands_toggle_sticky_headers_line_numbers_and_highlights() {
     f.wait_parsed();
     f.keys("40G");
     let screen = f.render(100, 30);
-    assert!(screen.lines().nth(1).unwrap().contains("fn long_function"), "sticky headers are on:\n{screen}");
+    assert!(screen.lines().nth(2).unwrap().contains("fn long_function"), "sticky headers are on:\n{screen}");
     command(&mut f, "sticky");
     assert!(!f.app.cfg.ui.sticky_headers);
     assert_eq!(toast(&f), "sticky scope headers off");
     let screen = f.render(100, 30);
-    assert!(!screen.lines().nth(1).unwrap().contains("fn long_function"), "{screen}");
+    assert!(!screen.lines().nth(2).unwrap().contains("fn long_function"), "{screen}");
     command(&mut f, "sticky");
     assert_eq!(toast(&f), "sticky scope headers on");
-    assert!(f.render(100, 30).lines().nth(1).unwrap().contains("fn long_function"));
+    assert!(f.render(100, 30).lines().nth(2).unwrap().contains("fn long_function"));
 
     // Relative line numbers count from the cursor line, which keeps its own number.
     let mut f = fixture("src/main.c");
@@ -495,8 +500,8 @@ fn bracket_paragraph_and_definition_motions() {
 #[test]
 fn page_motions_scroll_by_half_and_full_screens() {
     let mut f = fixture("lib/long.rs");
-    // 16 rows leave 13 code rows: too few for sticky headers, so the window is fixed.
-    f.render(100, 16);
+    // 17 rows (1 menu bar + 2 borders + 1 status) leave 13 code rows: too few for sticky headers.
+    f.render(100, 17);
     assert_eq!(f.app.code.rows, 13);
     let view = |f: &Fixture| (f.app.code.top, f.app.code.cur.line);
     f.ctrl('d');
@@ -525,7 +530,7 @@ fn page_motions_scroll_by_half_and_full_screens() {
 #[test]
 fn z_commands_align_the_cursor_line_and_the_view_follows_the_cursor() {
     let mut f = fixture("lib/long.rs");
-    f.render(100, 16); // 13 code rows
+    f.render(100, 17); // 13 code rows
     f.keys("30G");
     f.keys("zt");
     assert_eq!(f.app.code.top, 29);
@@ -533,12 +538,12 @@ fn z_commands_align_the_cursor_line_and_the_view_follows_the_cursor() {
     assert_eq!(f.app.code.top, 17);
     f.keys("zz");
     assert_eq!(f.app.code.top, 23);
-    let screen = f.render(100, 16);
-    assert!(screen.lines().nth(1).unwrap().contains("acc += x * 20;"), "line 24 on top:\n{screen}");
+    let screen = f.render(100, 17);
+    assert!(screen.lines().nth(2).unwrap().contains("acc += x * 20;"), "line 24 on top:\n{screen}");
     // Moving above the window scrolls it up on the next frame.
     f.keys("zt");
     f.keys("k");
-    f.render(100, 16);
+    f.render(100, 17);
     assert_eq!(f.app.code.top, 28);
 
     // Horizontal scrolling follows the cursor along a long line and back.
@@ -546,11 +551,11 @@ fn z_commands_align_the_cursor_line_and_the_view_follows_the_cursor() {
     write(&f.root, "gen/wide.c", &wide);
     open(&mut f, "gen/wide.c");
     f.keys("$");
-    let screen = f.render(100, 16);
+    let screen = f.render(100, 17);
     assert!(f.app.code.left > 0);
     assert!(!screen.contains("int wide"), "{screen}");
     f.keys("0");
-    let screen = f.render(100, 16);
+    let screen = f.render(100, 17);
     assert_eq!(f.app.code.left, 0);
     assert!(screen.contains("int wide"), "{screen}");
 }
@@ -668,8 +673,8 @@ fn pane_focus_moves_between_tree_code_and_drawer() {
     assert_eq!(f.app.focus, Focus::Sidebar);
     // The focused pane has the thick border.
     let screen = f.render(W, H);
-    assert!(screen.starts_with("┏ Files "), "{screen}");
-    assert_eq!(screen.lines().next().unwrap().chars().nth(code_pane_x(&screen)), Some('┌'));
+    assert!(pane_top_row(&screen).starts_with("┏ Files "), "{screen}");
+    assert_eq!(pane_top_row(&screen).chars().nth(code_pane_x(&screen)), Some('┌'));
     f.keys(" 4");
     assert!(f.app.layout.ai && f.app.focus == Focus::Ai);
     f.keys("q");
@@ -686,18 +691,18 @@ fn pane_focus_moves_between_tree_code_and_drawer() {
 fn zoom_and_resize_change_the_pane_layout() {
     let mut f = fixture("src/main.c");
     let screen = f.render(W, H);
-    assert!(screen.lines().next().unwrap().contains(" Files "));
+    assert!(pane_top_row(&screen).contains(" Files "));
     assert_eq!(code_pane_x(&screen), 30);
     f.ctrl('w');
     f.keys("z");
     assert!(f.app.layout.zoom);
     let screen = f.render(W, H);
-    assert!(screen.starts_with("┏ src/main.c "), "the focused code pane fills the screen:\n{screen}");
+    assert!(pane_top_row(&screen).starts_with("┏ src/main.c "), "the focused code pane fills the screen:\n{screen}");
     assert!(!screen.contains(" Files "));
     // Zoom shows whichever pane has focus.
     f.keys(" 1");
     let screen = f.render(W, H);
-    assert!(screen.starts_with("┏ Files "), "{screen}");
+    assert!(pane_top_row(&screen).starts_with("┏ Files "), "{screen}");
     assert!(!screen.contains("int main(void)"));
     f.ctrl('w');
     f.keys("z");
@@ -945,8 +950,10 @@ fn unbound_and_planned_keys_explain_themselves() {
     f.keys("5Gww");
     f.keys("gt");
     assert!(toast(&f).contains(":trust"), "got: {}", toast(&f));
+    f.app.toast = None;
     f.keys("gI");
-    assert!(toast(&f).contains(":trust"), "got: {}", toast(&f));
+    assert!(f.pump(|a| a.toast.is_some(), 10), "local gI worker did not finish");
+    assert!(toast(&f).contains(":trust"), "gI fallback toast after pump: {}", toast(&f));
 }
 
 #[test]
@@ -1697,4 +1704,260 @@ fn picker_preview_scrolls_within_the_file() {
     assert_eq!(picker(&f).sel, at, "scrolling the preview keeps the selection");
     f.key(if at == 0 { KeyCode::Down } else { KeyCode::Up });
     assert_eq!(picker(&f).preview_scroll, 0, "a new selection starts at the top");
+}
+
+#[test]
+fn local_gi_implementations_jumps_single_and_opens_picker_for_multiple() {
+    let mut f = fixture("src/main.c");
+    common::write(
+        &f.root,
+        "lib/traits.rs",
+        "\
+pub trait Solo { fn one(&self); }
+pub struct OnlyImpl;
+impl Solo for OnlyImpl { fn one(&self) {} }
+
+pub trait Multi { fn two(&self); }
+pub struct ImplA;
+pub struct ImplB;
+impl Multi for ImplA { fn two(&self) {} }
+impl Multi for ImplB { fn two(&self) {} }
+",
+    );
+    command(&mut f, "reindex");
+    assert!(f.pump(|a| !a.index_restarting() && index_done(a), 30));
+    let traits_path = f.root.join("lib/traits.rs");
+    f.app.open_path(&traits_path, None, false);
+    f.wait_parsed();
+
+    // 1. Single local implementation (`Solo`) jumps directly and shows Heuristic toast.
+    f.keys("1G0ww"); // on `Solo`
+    f.app.toast = None;
+    f.keys("gI");
+    assert!(f.pump(|a| a.toast.is_some(), 10), "local gI worker did not finish");
+    assert!(
+        f.app.code.cur.line == 1 || f.app.code.cur.line == 2,
+        "single local impl should jump to OnlyImpl (got line {})",
+        f.app.code.cur.line
+    );
+    assert!(toast(&f).contains("Heuristic"), "got: {}", toast(&f));
+
+    // 2. Multiple local implementations (`Multi`) opens the candidates picker.
+    f.keys("5G0ww"); // on `Multi`
+    f.keys("gI");
+    assert!(f.pump(|a| matches!(a.overlay, Some(Overlay::Picker(_))), 10), "multiple impls must open Picker");
+    assert_eq!(picker(&f).items.len(), 2);
+    f.key(KeyCode::Esc);
+}
+
+#[test]
+fn blame_tui_cold_gb_errors_toggle_off_stale_and_commit_keys() {
+    // 1. Outside a git repo: `gb` sets error latch and shows warning; `gb` toggles off cleanly.
+    let ws = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let root = ws.path().canonicalize().unwrap();
+    common::write(&root, "plain.rs", "fn a() {}\nfn b() {}\n");
+    let target = srcscope::workspace::resolve_target(Some(root.join("plain.rs").to_str().unwrap()), &root).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(
+        srcscope::tui::app::AppOptions {
+            target,
+            cfg: srcscope::config::Config::default(),
+            config_path: None,
+            config_error: None,
+            editor: Some("true".into()),
+            theme: Some("ansi".into()),
+            ai_model: None,
+            reindex: false,
+            width: W,
+            data_dir: Some(data.path().to_path_buf()),
+            no_lsp: true,
+            trust_lsp: false,
+        },
+        tx,
+    );
+    let pump_app = |app: &mut App, pred: &dyn Fn(&App) -> bool| {
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < dl {
+            if pred(app) {
+                return true;
+            }
+            if let Ok(ev) = rx.recv_timeout(std::time::Duration::from_millis(15)) {
+                app.handle_event(ev);
+            }
+        }
+        pred(app)
+    };
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert!(pump_app(&mut app, &|a| !a.blame.busy && a.blame.error.is_some()));
+    assert!(app.blame.error.as_deref().unwrap().contains("not a git repository"));
+    // Cold `gB` outside git repo sets commit error.
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE));
+    assert!(pump_app(&mut app, &|a| !a.drawer.commit.busy && a.drawer.commit.error.is_some()));
+    // Toggle `gb` off clears cache and error.
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)); // close Commit tab
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert!(!app.blame.enabled && app.blame.error.is_none());
+    app.shutdown();
+
+    // 2. Inside a real git repo: cold `gB` (without prior `gb`), commit_key navigation, buffer switch invalidation.
+    let ws2 = tempfile::tempdir().unwrap();
+    let data2 = tempfile::tempdir().unwrap();
+    let root2 = ws2.path().canonicalize().unwrap();
+    let body: String = (0..40).map(|i| format!("int f_{i}(void) {{ return {i}; }}\n")).collect();
+    common::write(&root2, "a.c", &body);
+    common::write(&root2, "b.c", "int other(void) { return 0; }\n");
+    for args in [&["init", "-q"][..], &["add", "a.c", "b.c"][..], &["commit", "-q", "-m", "initial commit message"][..]]
+    {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root2)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let target2 = srcscope::workspace::resolve_target(Some(root2.join("a.c").to_str().unwrap()), &root2).unwrap();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let mut app2 = App::new(
+        srcscope::tui::app::AppOptions {
+            target: target2,
+            cfg: srcscope::config::Config::default(),
+            config_path: None,
+            config_error: None,
+            editor: Some("true".into()),
+            theme: Some("ansi".into()),
+            ai_model: None,
+            reindex: false,
+            width: W,
+            data_dir: Some(data2.path().to_path_buf()),
+            no_lsp: true,
+            trust_lsp: false,
+        },
+        tx2,
+    );
+    let pump2 = |app: &mut App, pred: &dyn Fn(&App) -> bool| {
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < dl {
+            if pred(app) {
+                return true;
+            }
+            if let Ok(ev) = rx2.recv_timeout(std::time::Duration::from_millis(15)) {
+                app.handle_event(ev);
+            }
+        }
+        pred(app)
+    };
+    // Cold `gB` (without ever enabling `gb`) fetches commit and opens Commit tab.
+    assert!(!app2.blame.enabled);
+    app2.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    app2.handle_key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE));
+    assert!(pump2(&mut app2, &|a| !a.drawer.commit.busy && !a.drawer.commit.lines.is_empty()));
+    assert!(app2.drawer.commit.title.starts_with("commit "));
+    // Exercise commit_key scrolling (`j`, `k`, `Ctrl-d`, `Ctrl-u`, `G`, `g`, `q`).
+    app2.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app2.drawer.commit.scroll, 1);
+    app2.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+    assert_eq!(app2.drawer.commit.scroll, 0);
+    app2.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+    assert!(app2.drawer.commit.scroll > 0);
+    app2.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app2.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE));
+    let expected_bottom =
+        app2.drawer.commit.max_scroll(Some((app2.layout.drawer_height as usize).saturating_sub(4).max(1)));
+    assert_eq!(app2.drawer.commit.scroll, expected_bottom);
+    assert!(expected_bottom > 0);
+    app2.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app2.drawer.commit.scroll, 0);
+    app2.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(!app2.drawer.commit.open && !app2.layout.drawer);
+
+    // Enable `gb`, load `a.c`, then switch buffer to `b.c` -> invalidates `a.c` cache & fetches `b.c`.
+    app2.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    app2.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert!(pump2(&mut app2, &|a| !a.blame.busy && a.blame.lines.contains_key(&0)));
+    let b_path = root2.join("b.c");
+    app2.open_path(&b_path, None, false);
+    // Stale event for old req/path is ignored.
+    app2.handle_event(srcscope::tui::app::AppEvent::BlameLoaded {
+        req: 0,
+        path: root2.join("a.c"),
+        rev: 0,
+        result: Err("stale".into()),
+    });
+    assert!(app2.blame.error.is_none());
+    app2.shutdown();
+}
+
+#[test]
+fn prompt_midline_editing_goto_line_warning_and_filter_click_retention() {
+    let mut f = fixture("src/main.c");
+    f.wait_parsed();
+    f.render(W, H);
+
+    // 1. Mid-line prompt editing: Left/Right, Home/End, Delete/Backspace, Ctrl-a/Ctrl-e/Ctrl-u.
+    f.key(KeyCode::Char(':'));
+    f.keys("abcd");
+    f.key(KeyCode::Left);
+    f.key(KeyCode::Left);
+    f.keys("X");
+    assert_eq!(f.app.prompt.as_ref().unwrap().text, "abXcd");
+    f.key(KeyCode::Home);
+    f.key(KeyCode::Delete);
+    assert_eq!(f.app.prompt.as_ref().unwrap().text, "bXcd");
+    f.key(KeyCode::End);
+    f.key(KeyCode::Backspace);
+    assert_eq!(f.app.prompt.as_ref().unwrap().text, "bXc");
+    f.ctrl('a');
+    f.keys("1");
+    f.ctrl('e');
+    f.keys("9");
+    assert_eq!(f.app.prompt.as_ref().unwrap().text, "1bXc9");
+    f.ctrl('u');
+    assert_eq!(f.app.prompt.as_ref().unwrap().text, "");
+    f.key(KeyCode::Esc);
+    assert!(f.app.prompt.is_none());
+
+    // 2. GotoLine invalid input warns; valid input jumps.
+    f.render(W, H);
+    let (go_r, _) = f.region(|t| *t == srcscope::tui::app::HitTarget::MenuBar(srcscope::tui::app::MenuBarItem::Go));
+    f.click(go_r.x + 1, go_r.y);
+    f.render(W, H);
+    let line_idx = match &f.app.overlay {
+        Some(Overlay::ContextMenu(m)) => m
+            .entries
+            .iter()
+            .position(
+                |e| matches!(e, srcscope::tui::app::context_menu::MenuEntry::Item { label, .. } if label == "Line…"),
+            )
+            .unwrap(),
+        _ => panic!("expected Go menu"),
+    };
+    let (ml_r, ml_t) = f.region(|t| matches!(t, srcscope::tui::app::HitTarget::ContextMenuList { depth: 0, .. }));
+    let srcscope::tui::app::HitTarget::ContextMenuList { first, .. } = ml_t else { unreachable!() };
+    f.click(ml_r.x + 2, ml_r.y + (line_idx - first) as u16);
+    assert!(f.app.prompt.is_some());
+    f.keys("notanumber");
+    f.key(KeyCode::Enter);
+    assert!(toast(&f).contains("invalid line number: notanumber"), "got: {}", toast(&f));
+
+    // 3. Filter click retention: clicking outside a live Filter prompt keeps the typed filter.
+    f.keys("5Gww");
+    f.keys("gr");
+    assert!(f.pump(|a| !a.drawer.refs.busy && !a.drawer.refs.hits.is_empty(), 10));
+    f.render(W, H);
+    f.keys("/");
+    f.keys("main");
+    assert!(f.app.prompt.is_some());
+    let (cx, cy) = f.code_cell(1, 2);
+    f.click(cx, cy);
+    assert!(f.app.prompt.is_none());
+    assert_eq!(f.app.drawer.refs.filter, "main", "clicking outside a live Filter prompt must keep its filter");
 }

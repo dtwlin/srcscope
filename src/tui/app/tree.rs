@@ -19,6 +19,7 @@ pub struct TreeRow {
 pub struct FileTree {
     pub rows: Vec<TreeRow>,
     pub sel: usize,
+    pub view_top: Option<usize>,
     pub expanded: HashSet<PathBuf>,
 }
 
@@ -31,6 +32,7 @@ impl App {
         list_dir(&self.root, 0, &self.tree.expanded, &mut ignore, &mut rows);
         self.tree.rows = rows;
         self.tree.sel = self.tree.sel.min(self.tree.rows.len().saturating_sub(1));
+        self.tree.view_top = None;
     }
 
     pub(super) fn reveal_in_tree(&mut self, path: &Path) {
@@ -51,6 +53,7 @@ impl App {
         }
         if let Some(i) = self.tree.rows.iter().position(|r| r.path == path) {
             self.tree.sel = i;
+            self.tree.view_top = None;
         }
     }
 
@@ -80,6 +83,7 @@ impl App {
         let o = self.outline();
         if let Some(i) = o.iter().rposition(|(_, s)| s.start_line <= line) {
             self.outline_sel = i;
+            self.outline_top = None;
         }
     }
 
@@ -92,10 +96,22 @@ impl App {
             SideTab::Files => {
                 let n = self.tree.rows.len();
                 match code {
-                    KeyCode::Char('j') | KeyCode::Down => self.tree.sel = (self.tree.sel + 1).min(n.saturating_sub(1)),
-                    KeyCode::Char('k') | KeyCode::Up => self.tree.sel = self.tree.sel.saturating_sub(1),
-                    KeyCode::Char('g') => self.tree.sel = 0,
-                    KeyCode::Char('G') => self.tree.sel = n.saturating_sub(1),
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        self.tree.sel = (self.tree.sel + 1).min(n.saturating_sub(1));
+                        self.tree.view_top = None;
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.tree.sel = self.tree.sel.saturating_sub(1);
+                        self.tree.view_top = None;
+                    }
+                    KeyCode::Char('g') => {
+                        self.tree.sel = 0;
+                        self.tree.view_top = None;
+                    }
+                    KeyCode::Char('G') => {
+                        self.tree.sel = n.saturating_sub(1);
+                        self.tree.view_top = None;
+                    }
                     KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
                         let Some(row) = self.tree.rows.get(self.tree.sel).cloned() else { return true };
                         if row.more > 0 {
@@ -119,6 +135,7 @@ impl App {
                             && let Some(i) = self.tree.rows.iter().position(|r| r.path == parent)
                         {
                             self.tree.sel = i;
+                            self.tree.view_top = None;
                         }
                     }
                     KeyCode::Tab => {
@@ -137,11 +154,21 @@ impl App {
                 let n = self.outline().len();
                 match code {
                     KeyCode::Char('j') | KeyCode::Down => {
-                        self.outline_sel = (self.outline_sel + 1).min(n.saturating_sub(1))
+                        self.outline_sel = (self.outline_sel + 1).min(n.saturating_sub(1));
+                        self.outline_top = None;
                     }
-                    KeyCode::Char('k') | KeyCode::Up => self.outline_sel = self.outline_sel.saturating_sub(1),
-                    KeyCode::Char('g') => self.outline_sel = 0,
-                    KeyCode::Char('G') => self.outline_sel = n.saturating_sub(1),
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        self.outline_sel = self.outline_sel.saturating_sub(1);
+                        self.outline_top = None;
+                    }
+                    KeyCode::Char('g') => {
+                        self.outline_sel = 0;
+                        self.outline_top = None;
+                    }
+                    KeyCode::Char('G') => {
+                        self.outline_sel = n.saturating_sub(1);
+                        self.outline_top = None;
+                    }
                     KeyCode::Enter | KeyCode::Char('l') => {
                         let target =
                             self.outline().get(self.outline_sel).map(|(_, s)| (s.line as usize, s.col as usize));

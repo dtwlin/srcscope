@@ -57,6 +57,7 @@ impl App {
         self.cancel_lsp_preview();
         self.preview.key = None;
         self.preview.error = None;
+        self.outline_top = None;
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         let Some(buf) = self.load_buffer(&path) else { return false };
         if record {
@@ -556,6 +557,7 @@ impl App {
             all: items.clone(),
             items,
             sel: 0,
+            view_top: None,
             req: 0,
             busy: false,
             preview_scroll: 0,
@@ -666,6 +668,7 @@ impl App {
                     all: items.clone(),
                     items,
                     sel: 0,
+                    view_top: None,
                     req: 0,
                     busy: false,
                     preview_scroll: 0,

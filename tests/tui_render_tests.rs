@@ -300,8 +300,8 @@ fn context_menu_hover_moves_highlight_skips_separators_and_toggles_hover_mode() 
     let _ = f.render(160, 12);
     f.key(KeyCode::Char('G')); // jump selection to last item so menu scrolls down (`scroll > 0`)
     let _ = f.render(160, 12);
-    let (short_list, first_scrolled) = match f.region(|t| matches!(t, HitTarget::ContextMenuList { .. })) {
-        (rect, HitTarget::ContextMenuList { first }) => (rect, first),
+    let (short_list, first_scrolled) = match f.region(|t| matches!(t, HitTarget::ContextMenuList { depth: 0, .. })) {
+        (rect, HitTarget::ContextMenuList { first, .. }) => (rect, first),
         _ => unreachable!(),
     };
     assert!(first_scrolled > 0, "short viewport must scroll the Code context menu");
@@ -448,7 +448,7 @@ fn context_menu_hit_clearing_hover_edge_cases_and_scroll_clamp() {
     f.app.layout.sidebar = true;
     let _ = f.render(160, 40);
 
-    // 1. Open Code menu: verify ordering (Go to definition first, Settings last),
+    // 1. Open Code menu: verify ordering (Go to definition first, Add bookmark last),
     // `:mouse off` disables `wants_mouse_hover`, and Left-drag moves highlight.
     let (cx, cy) = f.code_cell(4, 15);
     f.right_click(cx, cy);
@@ -459,12 +459,12 @@ fn context_menu_hit_clearing_hover_edge_cases_and_scroll_clamp() {
                 .entries
                 .iter()
                 .filter_map(|e| match e {
-                    MenuEntry::Item { label, .. } => Some(*label),
+                    MenuEntry::Item { label, .. } => Some(label.as_ref()),
                     _ => None,
                 })
                 .collect();
             assert_eq!(labels.first().copied(), Some("Go to definition"));
-            assert_eq!(labels.last().copied(), Some("Settings"), "Settings should be last: {labels:?}");
+            assert_eq!(labels.last().copied(), Some("Add bookmark"), "Add bookmark should be last: {labels:?}");
         }
         _ => panic!("expected Code context menu"),
     }
@@ -524,15 +524,15 @@ fn context_menu_hit_clearing_hover_edge_cases_and_scroll_clamp() {
         "growing viewport taller must clamp menu.scroll to 0"
     );
 
-    // 5. Activating "Open in $EDITOR" with detached editor closes menu, clears menu hits,
+    // 5. Activating "Open in editor" with detached editor closes menu, clears menu hits,
     // turns wants_mouse_hover() off, and requests detached editor launch.
     f.app.cfg.editor.detached = true;
     let edit_idx = match &f.app.overlay {
         Some(Overlay::ContextMenu(m)) => m
             .entries
             .iter()
-            .position(|e| matches!(e, MenuEntry::Item { label, .. } if *label == "Open in $EDITOR"))
-            .expect("Open in $EDITOR menu item"),
+            .position(|e| matches!(e, MenuEntry::Item { label, .. } if label == "Open in editor"))
+            .expect("Open in editor menu item"),
         _ => unreachable!(),
     };
     if let Some(Overlay::ContextMenu(m)) = &mut f.app.overlay {
@@ -549,7 +549,7 @@ fn context_menu_hit_clearing_hover_edge_cases_and_scroll_clamp() {
     f.app.editor_request = None;
 
     // 6. Hovering a context menu opened over full-screen `Space G` (`prior_canvas.is_some()`),
-    // and verifying `Close canvas` sits at the very bottom of `graph_menu`.
+    // hovering a 1-level submenu (`depth: 1`), and verifying `Close` sits at the bottom of `graph_menu`.
     f.keys("3G0w"); // on `main`
     f.keys("gc");
     assert!(f.pump(|a| a.drawer.call_graph.graph.is_some() && !a.drawer.call_graph.busy, 15));
@@ -564,18 +564,37 @@ fn context_menu_hit_clearing_hover_edge_cases_and_scroll_clamp() {
             assert!(m.prior_canvas.is_some());
             assert_eq!(m.title, "Call Graph");
             let last_label = m.entries.iter().rev().find_map(|e| match e {
-                MenuEntry::Item { label, .. } => Some(*label),
+                MenuEntry::Item { label, .. } => Some(label.as_ref()),
                 _ => None,
             });
-            assert_eq!(last_label, Some("Close canvas"), "Close canvas must be last in graph_menu");
+            assert_eq!(last_label, Some("Close"), "Close must be last in graph_menu");
         }
         _ => panic!("expected Call Graph context menu over Space G"),
     }
     let _ = f.render(160, 40);
-    let (g_list, _) = f.region(|t| matches!(t, HitTarget::ContextMenuList { .. }));
+    let (g_list, _) = f.region(|t| matches!(t, HitTarget::ContextMenuList { depth: 0, .. }));
     f.mouse(MouseEventKind::Moved, g_list.x + 2, g_list.y + 1, KeyModifiers::NONE);
     assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.sel == 1));
-    f.key(KeyCode::Esc);
+    // Open `Copy as` submenu and verify hover moves selection in depth-1 submenu too.
+    let copy_idx = match &f.app.overlay {
+        Some(Overlay::ContextMenu(m)) => {
+            m.entries.iter().position(|e| matches!(e, MenuEntry::Submenu { label, .. } if label == "Copy as")).unwrap()
+        }
+        _ => unreachable!(),
+    };
+    if let Some(Overlay::ContextMenu(m)) = &mut f.app.overlay {
+        m.sel = copy_idx;
+    }
+    f.key(KeyCode::Right);
+    let _ = f.render(160, 40);
+    let (sub_list, _) = f.region(|t| matches!(t, HitTarget::ContextMenuList { depth: 1, .. }));
+    f.mouse(MouseEventKind::Moved, sub_list.x + 2, sub_list.y + 2, KeyModifiers::NONE);
+    assert!(
+        matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.sub.as_ref().is_some_and(|s| s.sel == 2)),
+        "hovering depth-1 submenu row must update sub.sel"
+    );
+    f.key(KeyCode::Esc); // close submenu
+    f.key(KeyCode::Esc); // close root menu -> back to GraphCanvas
     assert!(matches!(f.app.overlay, Some(Overlay::GraphCanvas(_))));
     assert!(!f.app.wants_mouse_hover());
     f.key(KeyCode::Esc);
@@ -626,4 +645,53 @@ fn space_g_markdown_preview_guard_blocks_empty_graph_launch() {
     );
     assert!(!app.drawer.call_graph.busy && app.drawer.call_graph.graph.is_none());
     app.shutdown();
+}
+
+#[test]
+fn hit_preview_wide_cjk_right_edge_clip_narrow_status_and_binary_preview() {
+    let mut f = common::fixture("src/main.c");
+    f.wait_parsed();
+
+    // 1. `draw_hit_preview` renders selected grep/ref result preview when drawer + preview are open at width >= 100,
+    //    and clicking `HitPreview` jumps to the hit and focuses Code.
+    f.keys("5G");
+    f.app.code.cur.col = 14; // `helper`
+    f.keys("gr");
+    assert!(f.pump(|a| !a.drawer.refs.busy && !a.drawer.refs.view.is_empty(), 10));
+    f.app.layout.preview = true;
+    let screen = f.render(160, 40);
+    let (hp_r, _) = f.region(|t| *t == HitTarget::HitPreview);
+    assert!(hp_r.width > 10 && hp_r.height > 3);
+    assert!(screen.contains("helper"), "HitPreview must render preview context");
+    // Right-click on HitPreview opens Preview context menu.
+    f.right_click(hp_r.x + 2, hp_r.y + 1);
+    assert!(matches!(&f.app.overlay, Some(Overlay::ContextMenu(m)) if m.title == "Preview"));
+    f.key(KeyCode::Esc);
+    // Left-click on HitPreview opens selected hit and focuses Code.
+    f.click(hp_r.x + 2, hp_r.y + 1);
+    assert_eq!(f.app.focus, Focus::Code);
+    f.app.layout.drawer = false;
+    f.app.layout.preview = false;
+
+    // 2. Right-edge wide CJK glyph clip in `styled_line` (`visible < w` branch at narrow widths)
+    //    and narrow status bar truncation at 20x12 and 40x12.
+    common::write(&f.root, "src/cjk_clip.c", "/* a日本語漢字テスト日本語漢字 */\nint x = 1;\n");
+    f.app.open_path(&f.root.join("src/cjk_clip.c"), None, false);
+    f.wait_parsed();
+    for w in [20u16, 21, 22, 23, 24, 40] {
+        let out = f.render(w, 12);
+        assert_eq!(out.lines().count(), 12, "render at width {w} must keep exact row count");
+    }
+
+    // 3. Binary file rendering in both Code pane and Picker preview.
+    std::fs::write(f.root.join("src/blob.bin"), b"\x00\x01\x02binary\x00data\xff").unwrap();
+    f.app.open_path(&f.root.join("src/blob.bin"), None, false);
+    let bin_screen = f.render(100, 24);
+    assert!(bin_screen.contains("binary") || bin_screen.contains("Binary"), "binary notice missing:\n{bin_screen}");
+    f.keys(" f");
+    f.keys("blob.bin");
+    assert!(f.pump(|a| matches!(&a.overlay, Some(Overlay::Picker(p)) if !p.busy), 10));
+    let _ = f.render(120, 24);
+    f.key(KeyCode::Esc);
+    f.app.shutdown();
 }

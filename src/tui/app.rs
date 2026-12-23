@@ -47,6 +47,7 @@ mod entries;
 mod graph;
 mod index;
 mod lsp;
+pub mod menu_bar;
 mod mouse;
 mod navigation;
 mod picker;
@@ -60,13 +61,15 @@ pub use self::context_menu::{ContextMenuState, MenuCommand, MenuEntry};
 pub use self::drawer::{Drawer, RefFilter, ResultList, Tab};
 pub use self::entries::EntriesState;
 pub use self::graph::{DRAWER_CANVAS_MIN_HEIGHT, GraphCanvasState, GraphPaneState, GraphViewMode, PendingExport};
-pub use self::mouse::{HitTarget, Region};
+pub use self::menu_bar::MenuBarItem;
+pub use self::mouse::{Edge, HitTarget, Region};
 pub use self::navigation::{Alternates, Hover, PreviewState, PreviewTarget};
 pub use self::picker::{CallSitePickerCtx, PickItem, Picker, PickerKind, PickerPreview, PreviewFile, preview_window};
 pub use self::search::SearchState;
 pub use self::settings::SettingsState;
 pub use self::syntax_cache::SyntaxInfo;
 pub use self::tree::{FileTree, TreeRow};
+pub use super::scrollbar::{ScrollbarHit, ScrollbarId};
 
 pub enum AppEvent {
     Input(Event),
@@ -309,6 +312,7 @@ pub enum PromptKind {
     Search(bool),
     Grep,
     Filter,
+    GotoLine,
 }
 
 pub struct Prompt {
@@ -427,6 +431,7 @@ pub struct App {
     pub focus: Focus,
     pub tree: FileTree,
     pub outline_sel: usize,
+    pub outline_top: Option<usize>,
     pub drawer: Drawer,
     pub entries: EntriesState,
     pub blame: BlameState,
@@ -582,6 +587,7 @@ impl App {
             focus: Focus::Code,
             tree: FileTree::default(),
             outline_sel: 0,
+            outline_top: None,
             drawer: Drawer::default(),
             entries: EntriesState::default(),
             blame: BlameState::default(),
@@ -703,6 +709,24 @@ impl App {
         Some(Location { path: buf.path.clone(), line: self.code.cur.line, col: self.code.cur.col, top: self.code.top })
     }
 
+    /// True when any background task (drawer search/graph/commit, blame, AI, LSP) or visual
+    /// selection can be cancelled via `Ctrl-c` / `File → Cancel running tasks`.
+    pub fn has_cancellable_work(&self) -> bool {
+        self.drawer.any_busy()
+            || self.entries.busy
+            || self.fuzzy_cancel.is_some()
+            || self.search_cancel.is_some()
+            || self.blame.busy
+            || self.ai.is_busy()
+            || self.lsp_nav.is_some()
+            || self.lsp_refs_req.is_some()
+            || self.lsp_hover.is_some()
+            || self.lsp_preview.is_some()
+            || self.local_impl_req.is_some()
+            || self.code.visual.is_some()
+            || self.drawer.commit.selection.is_some()
+    }
+
     // ----- events ----------------------------------------------------------------------
 
     pub fn handle_event(&mut self, ev: AppEvent) {
@@ -742,6 +766,7 @@ impl App {
                 {
                     p.items = items;
                     p.sel = 0;
+                    p.view_top = None;
                     p.busy = false;
                     p.preview_scroll = 0;
                     self.dirty = true;

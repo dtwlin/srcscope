@@ -217,7 +217,7 @@ pub fn sink() {}
     send_mouse(&mut app, MouseEventKind::Up(MouseButton::Right), 20, 10, KeyModifiers::NONE);
     assert!(matches!(app.overlay, Some(Overlay::ContextMenu(_))));
     let menu_screen = draw(&mut app, 140, 40);
-    assert!(menu_screen.contains("Copy Mermaid"), "{menu_screen}");
+    assert!(menu_screen.contains("Copy as"), "{menu_screen}");
     send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(_))));
     send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
@@ -251,6 +251,18 @@ impl Runner for Engine {
     );
     assert!(pump(&mut app, &rx, common::index_done, 20));
     assert!(pump(&mut app, &rx, |a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+
+    // Fresh `Space G` on a type (`Engine`) BEFORE any `gu` must auto-select UML via `cursor_is_type`.
+    assert!(app.drawer.uml.graph.is_none() && app.drawer.call_graph.graph.is_none());
+    send_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::Uml));
+    assert!(pump(&mut app, &rx, |a| a.drawer.uml.graph.is_some() && !a.drawer.uml.busy, 15));
+    let fs = draw(&mut app, 140, 40);
+    assert!(fs.contains("UML — 2D Canvas") && fs.contains("Engine"), "{fs}");
+    // Close fresh Space G and reset view mode to Tree to verify drawer `v` height>=18 check.
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    app.drawer.uml.view_mode = GraphViewMode::Tree;
 
     // Open UML drawer via `gu`.
     send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
@@ -462,5 +474,81 @@ fn gamma() {}
     send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     assert!(inside.exists(), "confirmed export must write file");
     assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(s)) if s.tab == Tab::CallGraph));
+    app.shutdown();
+}
+
+#[test]
+fn graph_method_body_uml_export_overwrite_yank_cancel_and_wide_glyph_clip() {
+    let (_ws, _data, root, mut app, rx) = make_app(
+        &[(
+            "src/types.rs",
+            "\
+pub struct 日本語引擎 {
+    pub speed: u32,
+}
+
+impl 日本語引擎 {
+    pub fn boost(&self) -> u32 {
+        self.speed + 1
+    }
+}
+",
+        )],
+        "src/types.rs:7:9", // inside `boost` method body (NOT on struct line)
+    );
+    assert!(pump(&mut app, &rx, common::index_done, 20));
+    assert!(pump(&mut app, &rx, |a| a.code.buf.as_ref().is_some_and(|b| a.syntax_for(b).is_some()), 10));
+
+    // 1. `gu` inside method body resolves enclosing owner type (`日本語引擎`).
+    send_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('u'), KeyModifiers::NONE);
+    assert!(pump(&mut app, &rx, |a| a.drawer.uml.graph.is_some() && !a.drawer.uml.busy, 15));
+    let g = app.drawer.uml.graph.as_ref().unwrap();
+    assert!(g.nodes.iter().any(|n| n.name == "日本語引擎"), "{:?}", g.nodes);
+
+    // 2. `Space G` + `y` format-key cancel via `Esc` clears `awaiting_yank_format` without closing canvas.
+    send_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    send_key(&mut app, KeyCode::Char('G'), KeyModifiers::NONE);
+    assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(_))));
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(app.drawer.uml.awaiting_yank_format);
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(!app.drawer.uml.awaiting_yank_format);
+    assert!(matches!(app.overlay, Some(Overlay::GraphCanvas(_))), "Esc cancels yank mode, not canvas");
+
+    // 3. Narrow render & horizontal pan across wide CJK card exercises right-edge wide-glyph clipping
+    //    and `WIDE_CONT` replacement without panicking.
+    let _ = draw(&mut app, 24, 16);
+    for pan_x in 0..16 {
+        app.drawer.uml.canvas_auto_center = false;
+        app.drawer.uml.canvas_pan.0 = pan_x;
+        let _ = draw(&mut app, 18, 16);
+    }
+
+    // 4. `:export-graph!` overwrites existing file after ConfirmExport, and `:export-graph` rejects bad paths/formats.
+    let dest = root.join("overwrite.mmd");
+    std::fs::write(&dest, "old content").unwrap();
+    let run_cmd = |app: &mut App, cmd: &str| {
+        send_key(app, KeyCode::Char(':'), KeyModifiers::NONE);
+        for c in cmd.chars() {
+            send_key(app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        send_key(app, KeyCode::Enter, KeyModifiers::NONE);
+    };
+    send_key(&mut app, KeyCode::Esc, KeyModifiers::NONE); // close canvas
+    run_cmd(&mut app, &format!("export-graph mermaid {}", dest.display()));
+    assert!(matches!(app.overlay, Some(Overlay::ConfirmExport(_))));
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "old content", "non-bang export must not overwrite");
+    assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("exists")));
+
+    run_cmd(&mut app, &format!("export-graph! mermaid {}", dest.display()));
+    assert!(matches!(app.overlay, Some(Overlay::ConfirmExport(_))));
+    send_key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert!(std::fs::read_to_string(&dest).unwrap().contains("classDiagram"), "bang export must overwrite");
+
+    // Invalid format error toast.
+    run_cmd(&mut app, "export-graph badfmt out.txt");
+    assert!(app.toast.as_ref().is_some_and(|t| t.text.contains("unknown format")));
     app.shutdown();
 }

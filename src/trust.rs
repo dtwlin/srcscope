@@ -122,19 +122,18 @@ impl TrustStore {
         Ok(())
     }
 
-    /// Removes `root` (canonicalized) and persists if `path` is `Some`. Returns true if removed.
+    /// Removes `root` (canonicalized) and persists if `path` is `Some`. In-memory trust is
+    /// revoked unconditionally (fail-closed) even if persisting to disk fails. Returns true if removed.
     pub fn untrust(&mut self, root: &Path, path: Option<&Path>) -> io::Result<bool> {
         let canon = canonical(root);
-        let mut next = self.roots.clone();
-        let before = next.len();
-        next.retain(|r| r != &canon);
-        let removed = next.len() != before;
+        let before = self.roots.len();
+        self.roots.retain(|r| r != &canon);
+        let removed = self.roots.len() != before;
         if removed && let Some(p) = path {
-            let file = TrustFile { version: VERSION, roots: next.clone() };
+            let file = TrustFile { version: VERSION, roots: self.roots.clone() };
             let json = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
             write_private_atomic(p, &json)?;
         }
-        self.roots = next;
         Ok(removed)
     }
 
@@ -268,5 +267,94 @@ mod tests {
 
         std::fs::write(&p, r#"{"version": 99, "roots": ["/tmp/repo"]}"#).unwrap();
         assert!(TrustStore::load(&p).roots().is_empty());
+    }
+
+    #[test]
+    fn load_filters_relative_entries_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(FILE_NAME);
+        std::fs::write(&p, r#"{"version": 1, "roots": ["relative/repo", "/tmp/b", "/tmp/a", "/tmp/b", "./dot"]}"#)
+            .unwrap();
+        let store = TrustStore::load(&p);
+        assert_eq!(store.roots(), &[PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
+    }
+
+    #[test]
+    fn trust_write_failure_preserves_state_and_untrust_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let ws_root = ws.path().canonicalize().unwrap();
+        // A path whose parent is a regular file fails atomic write on every OS/user (including root).
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let bad_path = blocker.join(FILE_NAME);
+
+        let mut store = TrustStore::default();
+        assert!(store.trust(&ws_root, Some(&bad_path)).is_err());
+        assert!(!store.is_trusted(&ws_root), "failed trust write must not mutate in-memory state");
+
+        // Grant trust in memory, then untrust with a failing persistence target: must fail closed.
+        store.trust(&ws_root, None).unwrap();
+        assert!(store.is_trusted(&ws_root));
+        assert!(store.untrust(&ws_root, Some(&bad_path)).is_err());
+        assert!(!store.is_trusted(&ws_root), "untrust must clear in-memory trust even when disk persistence fails");
+        assert!(!store.untrust(&ws_root, Some(&bad_path)).unwrap(), "already-untrusted root returns Ok(false)");
+    }
+
+    #[test]
+    fn prefix_matching_handles_tilde_missing_home_and_symlink_escape() {
+        let base = tempfile::tempdir().unwrap();
+        let home = base.path().join("home");
+        let trusted = home.join("work");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&trusted).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // Bare "~" matches subdirectories under home when home is known, and fails closed when home is None.
+        let tilde = vec!["   ".to_string(), "~".to_string()];
+        assert_eq!(matching_prefix_with_home(&trusted, &tilde, Some(&home)), Some(home.canonicalize().unwrap()));
+        assert_eq!(matching_prefix_with_home(&trusted, &tilde, None), None);
+        assert_eq!(matching_prefix_with_home(&trusted, &["~/work".to_string()], None), None);
+        assert_eq!(
+            matching_prefix_with_home(&trusted, &["/nonexistent/srcscope/prefix".to_string()], Some(&home)),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            let link = trusted.join("escape");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert_eq!(
+                matching_prefix_with_home(&link, &["~/work".to_string()], Some(&home)),
+                None,
+                "symlink under trusted prefix pointing outside must not match"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_session_prefix_and_status_helpers() {
+        let base = tempfile::tempdir().unwrap();
+        let work = base.path().join("work");
+        let repo = work.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let store = TrustStore::default();
+
+        let sess = evaluate(&repo, true, false, true, &[], &store);
+        assert_eq!(sess, TrustStatus::SessionTrusted);
+        assert!(sess.is_trusted());
+        assert_eq!(sess.label(), "trusted (session)");
+
+        let pref = evaluate(&repo, true, false, false, &[work.to_string_lossy().into_owned()], &store);
+        assert_eq!(pref, TrustStatus::PrefixTrusted(work.canonicalize().unwrap()));
+        assert!(pref.is_trusted());
+        assert_eq!(pref.label(), "trusted (prefix)");
+
+        assert!(!TrustStatus::Disabled.is_trusted());
+        assert_eq!(TrustStatus::Disabled.label(), "disabled");
+        assert!(!TrustStatus::Untrusted.is_trusted());
+        assert_eq!(TrustStatus::Untrusted.label(), "untrusted");
+        assert!(TrustStatus::Persisted.is_trusted());
+        assert_eq!(TrustStatus::Persisted.label(), "trusted");
     }
 }

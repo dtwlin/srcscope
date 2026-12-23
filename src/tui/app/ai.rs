@@ -277,6 +277,7 @@ pub struct ModelPickerState {
     pub filter: TextInput,
     pub sel: usize,
     pub scroll: usize,
+    pub manual_scroll: bool,
     /// True when opened from inside `SettingsModal` (returns the chosen ID to the draft).
     pub from_settings: bool,
     /// Snapshot of the `SettingsState` while picking a model from inside Settings.
@@ -1385,6 +1386,7 @@ impl App {
             filter: TextInput::default(),
             sel: 0,
             scroll: 0,
+            manual_scroll: false,
             from_settings,
             saved_settings,
         }));
@@ -1479,6 +1481,7 @@ impl App {
                     && len > 0
                 {
                     mp.sel = (mp.sel + 1) % len;
+                    mp.manual_scroll = false;
                 }
                 return;
             }
@@ -1487,6 +1490,7 @@ impl App {
                     && len > 0
                 {
                     mp.sel = (mp.sel + 1) % len;
+                    mp.manual_scroll = false;
                 }
                 return;
             }
@@ -1495,6 +1499,7 @@ impl App {
                     && len > 0
                 {
                     mp.sel = (mp.sel + len - 1) % len;
+                    mp.manual_scroll = false;
                 }
                 return;
             }
@@ -1503,6 +1508,7 @@ impl App {
                     && len > 0
                 {
                     mp.sel = (mp.sel + len - 1) % len;
+                    mp.manual_scroll = false;
                 }
                 return;
             }
@@ -1532,6 +1538,7 @@ impl App {
         {
             mp.sel = 0;
             mp.scroll = 0;
+            mp.manual_scroll = false;
         }
     }
 
@@ -1547,11 +1554,13 @@ impl App {
                     && len > 0
                 {
                     mp.sel = (mp.sel + 1).min(len - 1);
+                    mp.manual_scroll = false;
                 }
             }
             MouseEventKind::ScrollUp => {
                 if let Some(Overlay::ModelPicker(mp)) = &mut self.overlay {
                     mp.sel = mp.sel.saturating_sub(1);
+                    mp.manual_scroll = false;
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => match hit {

@@ -1463,4 +1463,82 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn export_guards_dir_overwrite_nul_non_utf8_git_traversal_outside_symlink_and_sanitization() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let existing_dir = root.join("existing_dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let regular_parent = root.join("not_a_dir");
+        std::fs::write(&regular_parent, "x").unwrap();
+
+        // 1. Directory overwrite refusal (S_IFDIR) even with `force = true`.
+        let err = write_export_file(&existing_dir, "data", true).unwrap_err();
+        assert!(err.contains("directory"), "{err}");
+
+        // 2. Bare `~`, trailing `/`, `.`, `..`, empty, non-dir parent, `sub/../.git/` traversal, NUL byte.
+        assert!(resolve_export_path("", &root).is_err());
+        assert!(resolve_export_path("~", &root).is_err());
+        assert!(resolve_export_path("sub/", &root).is_err());
+        assert!(resolve_export_path(".", &root).is_err());
+        assert!(resolve_export_path("..", &root).is_err());
+        assert!(resolve_export_path("not_a_dir/out.mmd", &root).is_err());
+        assert!(resolve_export_path("sub/../.git/out.mmd", &root).is_err());
+        assert!(write_export_file(&root.join("bad\0name.mmd"), "x", true).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            // Non-UTF-8 `.git` variant check (`is_git_component`).
+            assert!(is_git_component(OsStr::from_bytes(b".GIT:\xff")));
+            assert!(!is_git_component(OsStr::from_bytes(b"ok_\xff")));
+
+            // Outside-workspace symlinked parent (`walk_absolute_parent_no_symlinks`).
+            let ext = tempfile::tempdir().unwrap();
+            let ext_canon = ext.path().canonicalize().unwrap();
+            let real_dir = ext_canon.join("real");
+            let sym_dir = ext_canon.join("linkdir");
+            std::fs::create_dir(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            let abs_sym = sym_dir.join("out.mmd");
+            let err = resolve_export_path_in_workspace(abs_sym.to_str().unwrap(), &root, Some(&root)).unwrap_err();
+            assert!(err.contains("symlinked directory"), "{err}");
+            assert!(write_export_file(&abs_sym, "x", true).unwrap_err().contains("symlinked directory"));
+        }
+
+        // 3. `data:` URI, leading `click `, ANSI ESC, and BiDi override neutralization + PlantUML CallGraph & DOT solid.
+        let mut g = adversarial_graph();
+        g.kind = GraphKind::CallGraph { dir: crate::graph::model::CallDir::Callees };
+        g.nodes[0].qualified_name = "click n0 \"data:text/html,x\"\u{1b}[31m\u{202E}evil".into();
+        g.edges[0].kind = GraphEdgeKind::Calls;
+        g.edges[0].heuristic = false;
+
+        let mmd = render(&g, ExportFormat::Mermaid);
+        assert!(!mmd.to_ascii_lowercase().contains("data:"), "{mmd}");
+        assert!(!mmd.lines().any(|l| l.trim_start().starts_with("click ")), "{mmd}");
+
+        let puml = render(&g, ExportFormat::PlantUml);
+        assert!(!puml.to_ascii_lowercase().contains("data:"), "{puml}");
+        assert!(puml.contains("n0 --> n1"), "PlantUML CallGraph solid edge expected:\n{puml}");
+
+        let dot = render(&g, ExportFormat::Dot);
+        assert!(dot.contains("n0 -> n1"), "{dot}");
+        assert!(!dot.contains("style=dashed"), "non-heuristic DOT edge must be solid:\n{dot}");
+
+        let uni = render(&g, ExportFormat::Unicode);
+        assert!(!uni.contains('\x1b'), "ESC leaked in Unicode render:\n{uni}");
+        assert!(!uni.contains('\u{202E}'), "BiDi override leaked in Unicode render:\n{uni}");
+
+        // 4. `parse_export_args` variants and errors.
+        assert_eq!(parse_export_args("mermaid").unwrap(), (ExportFormat::Mermaid, None));
+        assert_eq!(parse_export_args("dot out.dot").unwrap(), (ExportFormat::Dot, Some("out.dot".into())));
+        assert!(parse_export_args("").is_err());
+        assert!(parse_export_args("unknown out.txt").is_err());
+        assert!(parse_export_args("mermaid a b").is_err());
+        assert!(parse_export_args("mermaid 'unclosed").is_err());
+    }
 }

@@ -1137,4 +1137,120 @@ mod tests {
         assert_eq!(bad.name, "ansi");
         assert!(note.unwrap().contains("unknown theme"));
     }
+
+    #[test]
+    fn custom_themes_enforce_dos_security_guards_parse_color_and_contrast_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1. Built-in shadowing, oversized (>64 KiB), symlink, non-toml, and invalid stem are excluded.
+        std::fs::write(dir.path().join("tokyonight.toml"), "base = \"nord\"\n").unwrap();
+        std::fs::write(dir.path().join("huge.toml"), "a".repeat(MAX_THEME_FILE_BYTES as usize + 1)).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "not a theme\n").unwrap();
+        std::fs::write(dir.path().join(".hidden.toml"), "base = \"nord\"\n").unwrap();
+        std::fs::write(dir.path().join("bad..name.toml"), "base = \"nord\"\n").unwrap();
+        let target = dir.path().join("real.txt");
+        std::fs::write(&target, "base = \"nord\"\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dir.path().join("linked.toml")).unwrap();
+        std::fs::write(dir.path().join("valid_one.toml"), "base = \"ansi\"\n").unwrap();
+
+        let listed = list_themes(Some(dir.path()));
+        assert!(listed.contains(&"valid_one".to_string()));
+        assert!(!listed.contains(&"huge".to_string()), ">64 KiB theme must be skipped");
+        assert!(!listed.contains(&"linked".to_string()), "symlinked theme must be skipped");
+        assert!(!listed.contains(&".hidden".to_string()));
+        assert!(!listed.contains(&"bad..name".to_string()));
+        assert_eq!(listed.iter().filter(|n| n.as_str() == "tokyonight").count(), 1);
+
+        // Oversized (>64 KiB) and non-regular (directory) themes are refused by `load_custom_theme`.
+        let (t, note) = Theme::resolve("huge", ColorMode::TrueColor, Some(dir.path()), &HashMap::new());
+        assert_eq!(t.name, "ansi");
+        assert!(note.is_some());
+        std::fs::create_dir(dir.path().join("subdir.toml")).unwrap();
+        let (t, note) = Theme::resolve("subdir", ColorMode::TrueColor, Some(dir.path()), &HashMap::new());
+        assert_eq!(t.name, "ansi");
+        assert!(note.is_some());
+
+        // >MAX_CUSTOM_THEMES (64) cap.
+        let many = tempfile::tempdir().unwrap();
+        for i in 0..80 {
+            std::fs::write(many.path().join(format!("c_{i:02}.toml")), "base = \"nord\"\n").unwrap();
+        }
+        let many_listed = list_themes(Some(many.path()));
+        assert_eq!(many_listed.len(), THEME_NAMES.len() + MAX_CUSTOM_THEMES);
+
+        // 2. Bad TOML, non-UTF-8, base = "ansi", and 4-note cap.
+        std::fs::write(dir.path().join("broken.toml"), "not = [valid toml").unwrap();
+        let (t, note) = Theme::resolve("broken", ColorMode::TrueColor, Some(dir.path()), &HashMap::new());
+        assert_eq!(t.name, "ansi");
+        assert!(note.as_deref().is_some_and(|n| n.contains("theme 'broken'")));
+
+        std::fs::write(dir.path().join("nonutf8.toml"), [0xff, 0xfe, 0xfd]).unwrap();
+        let (t, note) = Theme::resolve("nonutf8", ColorMode::TrueColor, Some(dir.path()), &HashMap::new());
+        assert_eq!(t.name, "ansi");
+        assert!(note.as_deref().is_some_and(|n| n.contains("not valid UTF-8")));
+
+        let (t, note) = Theme::resolve("valid_one", ColorMode::TrueColor, Some(dir.path()), &HashMap::new());
+        assert_eq!(t.name, "valid_one");
+        assert!(note.is_none());
+
+        std::fs::write(
+            dir.path().join("noisy.toml"),
+            concat!(
+                "base = \"nord\"\n",
+                "top_non_str = 42\n",
+                "[palette]\n",
+                "bg = \"not-a-color\"\n",
+                "bogus_pal = \"#112233\"\n",
+                "[colors]\n",
+                "bad1 = 1\n",
+                "bad2 = 2\n",
+                "bad3 = 3\n",
+                "bad4 = 4\n",
+                "bad5 = 5\n",
+            ),
+        )
+        .unwrap();
+        let (_, note) = Theme::resolve("noisy", ColorMode::TrueColor, Some(dir.path()), &HashMap::new());
+        let note_str = note.unwrap();
+        assert!(note_str.split("; ").count() <= 4, "notes must be capped at 4: {note_str}");
+
+        // 3. `parse_color` rejects remappable 0..=15 indices, accepts 16..=255, 3-digit hex, and named ANSI.
+        for bad_idx in ["0", "1", "7", "8", "15"] {
+            assert_eq!(parse_color(bad_idx), None, "index {bad_idx} must be rejected");
+        }
+        assert_eq!(parse_color("16"), Some(Color::Indexed(16)));
+        assert_eq!(parse_color("231"), Some(Color::Indexed(231)));
+        assert_eq!(parse_color("255"), Some(Color::Indexed(255)));
+        assert_eq!(parse_color("#f80"), Some(Color::Rgb(255, 136, 0)));
+        assert_eq!(parse_color("#12"), None);
+        assert_eq!(parse_color("reset"), Some(Color::Reset));
+        assert_eq!(parse_color("darkgray"), Some(Color::DarkGray));
+        assert_eq!(parse_color("light_cyan"), Some(Color::LightCyan));
+
+        // 4. Quantization contrast fallbacks: light bg -> Indexed(16), dark bg -> Indexed(231),
+        //    plus REVERSED fallback when selection/list_selected merges with base/popup bg.
+        assert!(is_light_color(Color::White));
+        assert!(is_light_color(Color::Indexed(231)));
+        assert!(!is_light_color(Color::Indexed(16)));
+        assert!(!is_light_color(Color::Blue));
+
+        let mut light_ov = HashMap::new();
+        light_ov.insert("bg".into(), "#ffffff".into());
+        light_ov.insert("fg".into(), "#fefefe".into()); // quantizes to Indexed(231) == bg
+        light_ov.insert("selection".into(), "bg:#ffffff".into());
+        light_ov.insert("popup".into(), "bg:#ffffff".into());
+        light_ov.insert("list_selected".into(), "bg:#ffffff".into());
+        let (lt, _) = Theme::resolve("tokyonight", ColorMode::Ansi256, None, &light_ov);
+        assert_eq!(lt.base.bg, Some(Color::Indexed(231)));
+        assert_eq!(lt.base.fg, Some(Color::Indexed(16)), "light bg collision must fall back to black (16)");
+        assert!(lt.selection.add_modifier.contains(Modifier::REVERSED));
+        assert!(lt.list_selected.add_modifier.contains(Modifier::REVERSED));
+
+        let mut dark_ov = HashMap::new();
+        dark_ov.insert("bg".into(), "#000000".into());
+        dark_ov.insert("fg".into(), "#010101".into()); // quantizes to Indexed(16) == bg
+        let (dt, _) = Theme::resolve("tokyonight", ColorMode::Ansi256, None, &dark_ov);
+        assert_eq!(dt.base.bg, Some(Color::Indexed(16)));
+        assert_eq!(dt.base.fg, Some(Color::Indexed(231)), "dark bg collision must fall back to white (231)");
+    }
 }

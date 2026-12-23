@@ -567,6 +567,22 @@ mod tests {
         let b = SourceBuffer::load(&p).unwrap();
         assert_eq!(b.lang, LanguageId::C);
         assert_eq!(b.disk_change(), DiskChange::Unchanged);
+        // Same-size rewrite with bumped mtime exercises the FNV-1a content re-hash branch.
+        let t_base = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::write(&p, b"int x;\n").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(t_base).unwrap();
+        assert_eq!(b.disk_change(), DiskChange::Unchanged, "same-size identical bytes with new mtime stay unchanged");
+
+        std::fs::write(&p, b"int y;\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t_base + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(b.disk_change(), DiskChange::Changed, "same-size modified bytes must be detected by FNV-1a re-hash");
+
+        // Size-changing rewrite hits the cheap stat fast-path.
         std::fs::write(&p, b"int yy;\n").unwrap();
         assert_eq!(b.disk_change(), DiskChange::Changed);
         std::fs::remove_file(&p).unwrap();
